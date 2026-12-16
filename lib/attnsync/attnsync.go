@@ -241,13 +241,14 @@ type FolderSnapshot struct {
 	Errors        []model.FileError
 }
 
+// Snapshot reads the peer's sequence before the need and the local sequence
+// after it, so an index change between the reads leaves the snapshot claiming
+// less progress, never more: its need never counts files its local sequence
+// has not recorded or a peer index its peer sequence has not reached.
 func (e *Engine) Snapshot(folder string, peer protocol.DeviceID) (FolderSnapshot, error) {
 	var snapshot FolderSnapshot
 	var err error
 	if snapshot.ScanComplete, err = e.model.ScanComplete(folder); err != nil {
-		return snapshot, err
-	}
-	if snapshot.LocalSequence, err = e.model.Sequence(folder, protocol.LocalDeviceID); err != nil {
 		return snapshot, err
 	}
 	if snapshot.PeerSequence, err = e.model.Sequence(folder, peer); err != nil {
@@ -255,6 +256,9 @@ func (e *Engine) Snapshot(folder string, peer protocol.DeviceID) (FolderSnapshot
 	}
 	local, err := e.model.Completion(e.ID, folder)
 	if err != nil {
+		return snapshot, err
+	}
+	if snapshot.LocalSequence, err = e.model.Sequence(folder, protocol.LocalDeviceID); err != nil {
 		return snapshot, err
 	}
 	if snapshot.FolderState, err = e.FolderState(folder); err != nil {

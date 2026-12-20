@@ -83,7 +83,10 @@ fn test_aggregate() {
 
     // checks whether maxFilesPerDir events in one dir are kept as is
     for i in 0..MAX_FILES_PER_DIR {
-        a.new_event(ev(&filepath::join(&["parent", &i.to_string()]), fs::NON_REMOVE), &in_progress);
+        a.new_event(
+            ev(&filepath::join(&["parent", &i.to_string()]), fs::NON_REMOVE),
+            &in_progress,
+        );
     }
     let l = get_event_paths(&a.root, ".", &a).len();
     assert_eq!(
@@ -92,19 +95,31 @@ fn test_aggregate() {
     );
 
     // checks whether maxFilesPerDir+1 events in one dir are aggregated to parent dir
-    a.new_event(ev(&filepath::join(&["parent", "new"]), fs::NON_REMOVE), &in_progress);
+    a.new_event(
+        ev(&filepath::join(&["parent", "new"]), fs::NON_REMOVE),
+        &in_progress,
+    );
     compare_batch_to_expected_direct(get_event_paths(&a.root, ".", &a), &["parent"]);
 
     // checks that adding an event below "parent" does not change anything
-    a.new_event(ev(&filepath::join(&["parent", "extra"]), fs::NON_REMOVE), &in_progress);
+    a.new_event(
+        ev(&filepath::join(&["parent", "extra"]), fs::NON_REMOVE),
+        &in_progress,
+    );
     compare_batch_to_expected_direct(get_event_paths(&a.root, ".", &a), &["parent"]);
 
     // again test aggregation in "parent" but with event in subdirs
     a = new_aggregator(ctx.clone(), folder_cfg.clone());
     for i in 0..MAX_FILES_PER_DIR {
-        a.new_event(ev(&filepath::join(&["parent", &i.to_string()]), fs::NON_REMOVE), &in_progress);
+        a.new_event(
+            ev(&filepath::join(&["parent", &i.to_string()]), fs::NON_REMOVE),
+            &in_progress,
+        );
     }
-    a.new_event(ev(&filepath::join(&["parent", "sub", "new"]), fs::NON_REMOVE), &in_progress);
+    a.new_event(
+        ev(&filepath::join(&["parent", "sub", "new"]), fs::NON_REMOVE),
+        &in_progress,
+    );
     compare_batch_to_expected_direct(get_event_paths(&a.root, ".", &a), &["parent"]);
 
     // test aggregation in root
@@ -117,7 +132,10 @@ fn test_aggregate() {
         MAX_FILES,
         "Unexpected number of events stored in root"
     );
-    a.new_event(ev(&filepath::join(&["parent", "sub", "new"]), fs::NON_REMOVE), &in_progress);
+    a.new_event(
+        ev(&filepath::join(&["parent", "sub", "new"]), fs::NON_REMOVE),
+        &in_progress,
+    );
     compare_batch_to_expected_direct(get_event_paths(&a.root, ".", &a), &["."]);
 
     // checks that adding an event when "." is already stored is a noop
@@ -131,7 +149,13 @@ fn test_aggregate() {
         .collect();
     for dir in &dirs {
         for i in 0..files_per_dir {
-            a.new_event(ev(&filepath::join(&[dir.as_str(), &i.to_string()]), fs::NON_REMOVE), &in_progress);
+            a.new_event(
+                ev(
+                    &filepath::join(&[dir.as_str(), &i.to_string()]),
+                    fs::NON_REMOVE,
+                ),
+                &in_progress,
+            );
         }
     }
     compare_batch_to_expected_direct(get_event_paths(&a.root, ".", &a), &["."]);
@@ -153,7 +177,10 @@ fn test_in_progress() {
     let test_case = move |c: Sender<fs::Event>| {
         logger.log(
             events::ITEM_STARTED,
-            events::data(HashMap::from([("item".to_string(), "inprogress".to_string())])),
+            events::data(HashMap::from([(
+                "item".to_string(),
+                "inprogress".to_string(),
+            )])),
         );
         sleep_ms(100);
         let _ = c.send(ev("inprogress", fs::NON_REMOVE));

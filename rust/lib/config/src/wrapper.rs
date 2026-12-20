@@ -383,10 +383,7 @@ impl Wrapper for WrapperImpl {
             debug.debugln(&[&"CreateAtomic:", err]);
         })?;
 
-        if let Err(err) = st
-            .cfg
-            .write_xml(&mut osutil::line_endings_writer(&mut fd))
-        {
+        if let Err(err) = st.cfg.write_xml(&mut osutil::line_endings_writer(&mut fd)) {
             debug.debugln(&[&"WriteXML:", &err]);
             let _ = fd.close();
             return Err(err);

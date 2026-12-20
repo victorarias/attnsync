@@ -3,7 +3,9 @@
 use protocol::{BlockInfo, DeviceID};
 
 use crate::testutils_test::{DEVICE1, DEVICE2, MY_ID};
-use crate::{BlockPullReorderer, InOrderBlockPullReorderer, chunk, new_standard_block_pull_reorderer};
+use crate::{
+    BlockPullReorderer, InOrderBlockPullReorderer, chunk, new_standard_block_pull_reorderer,
+};
 
 fn some_blocks() -> Vec<BlockInfo> {
     vec![
@@ -108,7 +110,11 @@ fn test_in_order_block_pull_reorderer_reorder() {
     for (name, blocks, want) in tests {
         let in_ = InOrderBlockPullReorderer;
         let got = in_.reorder(blocks);
-        assert_eq!(got, want, "{}: Reorder() = {:?}, want {:?}", name, got, want);
+        assert_eq!(
+            got, want,
+            "{}: Reorder() = {:?}, want {:?}",
+            name, got, want
+        );
     }
 }
 

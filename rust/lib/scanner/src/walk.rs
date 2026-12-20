@@ -99,7 +99,8 @@ fn new_walker(cfg: Config) -> Walker {
     w
 }
 
-static ERR_UTF8_INVALID: LazyLock<Error> = LazyLock::new(|| errors::new("item is not in UTF8 encoding"));
+static ERR_UTF8_INVALID: LazyLock<Error> =
+    LazyLock::new(|| errors::new("item is not in UTF8 encoding"));
 static ERR_UTF8_NORMALIZATION: LazyLock<Error> =
     LazyLock::new(|| errors::new("item is not in the correct UTF8 normalization form"));
 static ERR_UTF8_CONFLICT: LazyLock<Error> =
@@ -128,7 +129,10 @@ impl Walker {
     }
 
     fn current_filer(&self) -> &Arc<dyn CurrentFiler> {
-        self.config.current_filer.as_ref().expect("nil CurrentFiler")
+        self.config
+            .current_filer
+            .as_ref()
+            .expect("nil CurrentFiler")
     }
 
     fn event_logger(&self) -> &Arc<dyn events::Logger> {
@@ -145,7 +149,12 @@ impl Walker {
     /// Walk returns the list of files found in the local folder by scanning the
     /// file system. Files are blockwise hashed.
     fn walk(mut self, ctx: &Context) -> Receiver<ScanResult> {
-        self.l().debugln(&[&self, &"Walk", &fmt_list(&self.config.subs), &self.matcher_string()]);
+        self.l().debugln(&[
+            &self,
+            &"Walk",
+            &fmt_list(&self.config.subs),
+            &self.matcher_string(),
+        ]);
 
         let (to_hash_tx, to_hash_rx) = bounded::<protocol::FileInfo>(0);
         let (finished_tx, finished_rx) = bounded::<ScanResult>(0);
@@ -162,13 +171,23 @@ impl Walker {
             let w = w.clone();
             let ctx = ctx.clone();
             let finished_tx = finished_tx.clone();
-            spawn("scanner walk", move || w.scan(&ctx, to_hash_tx, finished_tx));
+            spawn("scanner walk", move || {
+                w.scan(&ctx, to_hash_tx, finished_tx)
+            });
         }
 
         // We're not required to emit scan progress events, just kick off hashers,
         // and feed inputs directly from the walker.
         if w.config.progress_tick_interval_s < 0 {
-            new_parallel_hasher(ctx, w.filesystem().clone(), w.config.hashers, finished_tx, to_hash_rx, None, None);
+            new_parallel_hasher(
+                ctx,
+                w.filesystem().clone(),
+                w.config.hashers,
+                finished_tx,
+                to_hash_rx,
+                None,
+                None,
+            );
             return finished_rx;
         }
 
@@ -240,7 +259,9 @@ impl Walker {
                         );
                     };
 
-                    let ticker = tick(Duration::from_secs(w.config.progress_tick_interval_s as u64));
+                    let ticker = tick(Duration::from_secs(
+                        w.config.progress_tick_interval_s as u64,
+                    ));
                     loop {
                         select! {
                             recv(done.chan()) -> _ => {
@@ -269,7 +290,12 @@ impl Walker {
     }
 
     fn walk_without_hashing(self, ctx: &Context) -> Receiver<ScanResult> {
-        self.l().debugln(&[&self, &"Walk without hashing", &fmt_list(&self.config.subs), &self.matcher_string()]);
+        self.l().debugln(&[
+            &self,
+            &"Walk without hashing",
+            &fmt_list(&self.config.subs),
+            &self.matcher_string(),
+        ]);
 
         let (to_hash_tx, to_hash_rx) = bounded::<protocol::FileInfo>(0);
         let (finished_tx, finished_rx) = bounded::<ScanResult>(0);
@@ -280,20 +306,30 @@ impl Walker {
         {
             let ctx = ctx.clone();
             let finished_tx = finished_tx.clone();
-            spawn("scanner walk", move || w.scan(&ctx, to_hash_tx, finished_tx));
+            spawn("scanner walk", move || {
+                w.scan(&ctx, to_hash_tx, finished_tx)
+            });
         }
 
         spawn("scanner forward", move || {
             for file in to_hash_rx.iter() {
                 // Go blocks forever once nobody receives; here the send fails.
-                let _ = finished_tx.send(ScanResult { file, ..Default::default() });
+                let _ = finished_tx.send(ScanResult {
+                    file,
+                    ..Default::default()
+                });
             }
         });
 
         finished_rx
     }
 
-    fn scan(&self, ctx: &Context, to_hash_chan: Sender<protocol::FileInfo>, finished_chan: Sender<ScanResult>) {
+    fn scan(
+        &self,
+        ctx: &Context,
+        to_hash_chan: Sender<protocol::FileInfo>,
+        finished_chan: Sender<ScanResult>,
+    ) {
         let mut hash_files = self.walk_and_hash_files(ctx, to_hash_chan, finished_chan);
         let logger = slogutil::logger(self.config.logger.as_ref());
         if self.config.subs.is_empty() {
@@ -301,20 +337,32 @@ impl Walker {
             if let Err(err) = res
                 && is_warnable_error(Some(&err))
             {
-                self.event_logger().log(events::FAILURE, events::data(WALK_FAILURE_EVENT_DESC.to_string()));
-                logger.error_context(ctx, "Aborted scan due to an unexpected error", &[slogutil::error(&err)]);
+                self.event_logger().log(
+                    events::FAILURE,
+                    events::data(WALK_FAILURE_EVENT_DESC.to_string()),
+                );
+                logger.error_context(
+                    ctx,
+                    "Aborted scan due to an unexpected error",
+                    &[slogutil::error(&err)],
+                );
             }
         } else {
             for sub in &self.config.subs {
                 if osutil::traverses_symlink(&**self.filesystem(), &filepath::dir(sub)).is_err() {
-                    self.l().debugf(format_args!("{self}: Skip walking {sub} as it is below a symlink"));
+                    self.l().debugf(format_args!(
+                        "{self}: Skip walking {sub} as it is below a symlink"
+                    ));
                     continue;
                 }
                 let res = self.filesystem().walk(sub, &mut hash_files);
                 if let Err(err) = res
                     && is_warnable_error(Some(&err))
                 {
-                    self.event_logger().log(events::FAILURE, events::data(WALK_FAILURE_EVENT_DESC.to_string()));
+                    self.event_logger().log(
+                        events::FAILURE,
+                        events::data(WALK_FAILURE_EVENT_DESC.to_string()),
+                    );
                     logger.error_context(
                         ctx,
                         "Aborted scan due to an unexpected error",
@@ -361,144 +409,179 @@ impl Walker {
         let now = go::time::now();
         let mut ignored_parent = String::new();
 
-        Box::new(move |path: &str, info: Option<Arc<dyn FileInfo>>, err: Option<Error>| -> Result<(), Error> {
-            if let Some(err) = ctx.err() {
-                return Err(err);
-            }
-
-            // Return value used when we are returning early and don't want to
-            // process the item. For directories, this means do-not-descend.
-            // info nil when error is not nil
-            let is_dir = info.as_ref().is_some_and(|i| i.is_dir());
-            let skip = || -> Result<(), Error> {
-                if is_dir { Err(fs::SKIP_DIR.clone()) } else { Ok(()) }
-            };
-
-            // Go checks utf8.ValidString(path) and reports ERR_UTF8_INVALID;
-            // a &str is always valid UTF-8, and the fs layer skips names
-            // that are not.
-            let _ = &*ERR_UTF8_INVALID;
-
-            if fs::is_temporary(path) {
-                let err_s = err.as_ref().map_or("<nil>".to_string(), |e| e.to_string());
-                self.l().debugln(&[&self, &"temporary:", &path, &"err:", &err_s]);
-                if err.is_none()
-                    && let Some(info) = &info
-                    && info.is_regular()
-                    && info.mod_time().add(self.config.temp_lifetime).before(&now)
-                {
-                    let _ = self.filesystem().remove(path);
-                    self.l().debugln(&[&self, &"removing temporary:", &path, &info.mod_time()]);
+        Box::new(
+            move |path: &str,
+                  info: Option<Arc<dyn FileInfo>>,
+                  err: Option<Error>|
+                  -> Result<(), Error> {
+                if let Some(err) = ctx.err() {
+                    return Err(err);
                 }
-                return Ok(());
-            }
 
-            if fs::is_internal(path) {
-                self.l().debugln(&[&self, &"ignored (internal):", &path]);
-                return skip();
-            }
-
-            // Just in case the filesystem doesn't produce the normalization the OS
-            // uses, and we use internally.
-            let non_norm_path = path;
-            let mut path = normalize_path(path);
-
-            let m = self.matcher().match_(&path);
-            if m.is_ignored() {
-                self.l().debugln(&[&self, &"ignored (patterns):", &path]);
-                // Only descend if matcher says so and the current file is not a symlink.
-                let info = match (&err, &info) {
-                    (None, Some(info)) => info,
-                    _ => return skip(),
+                // Return value used when we are returning early and don't want to
+                // process the item. For directories, this means do-not-descend.
+                // info nil when error is not nil
+                let is_dir = info.as_ref().is_some_and(|i| i.is_dir());
+                let skip = || -> Result<(), Error> {
+                    if is_dir {
+                        Err(fs::SKIP_DIR.clone())
+                    } else {
+                        Ok(())
+                    }
                 };
-                if m.can_skip_dir() || info.is_symlink() {
-                    return skip();
-                }
-                // If the parent wasn't ignored already, set this path as the "highest" ignored parent
-                if info.is_dir() && (ignored_parent.is_empty() || !fs::is_parent(&path, &ignored_parent)) {
-                    ignored_parent = path.clone();
-                }
-                return Ok(());
-            }
 
-            if let Some(err) = err {
-                // No need reporting errors for files that don't exist (e.g. scan
-                // due to filesystem watcher)
-                if !fs::is_not_exist(&err) {
-                    handle_error(&ctx, "scan", &path, &err, &finished_chan);
+                // Go checks utf8.ValidString(path) and reports ERR_UTF8_INVALID;
+                // a &str is always valid UTF-8, and the fs layer skips names
+                // that are not.
+                let _ = &*ERR_UTF8_INVALID;
+
+                if fs::is_temporary(path) {
+                    let err_s = err.as_ref().map_or("<nil>".to_string(), |e| e.to_string());
+                    self.l()
+                        .debugln(&[&self, &"temporary:", &path, &"err:", &err_s]);
+                    if err.is_none()
+                        && let Some(info) = &info
+                        && info.is_regular()
+                        && info.mod_time().add(self.config.temp_lifetime).before(&now)
+                    {
+                        let _ = self.filesystem().remove(path);
+                        self.l()
+                            .debugln(&[&self, &"removing temporary:", &path, &info.mod_time()]);
+                    }
+                    return Ok(());
                 }
-                return skip();
-            }
-            let info = info.expect("walk function called without info or error");
 
-            if path == "." {
-                return Ok(());
-            }
-
-            if path != non_norm_path {
-                if !self.config.auto_normalize {
-                    // We're not authorized to do anything about it, so complain and skip.
-                    handle_error(&ctx, "normalizing path", non_norm_path, &ERR_UTF8_NORMALIZATION, &finished_chan);
+                if fs::is_internal(path) {
+                    self.l().debugln(&[&self, &"ignored (internal):", &path]);
                     return skip();
                 }
 
-                match self.apply_normalization(non_norm_path, &path, &*info) {
-                    Ok(p) => path = p,
-                    Err(err) => {
-                        handle_error(&ctx, "normalizing path", non_norm_path, &err, &finished_chan);
+                // Just in case the filesystem doesn't produce the normalization the OS
+                // uses, and we use internally.
+                let non_norm_path = path;
+                let mut path = normalize_path(path);
+
+                let m = self.matcher().match_(&path);
+                if m.is_ignored() {
+                    self.l().debugln(&[&self, &"ignored (patterns):", &path]);
+                    // Only descend if matcher says so and the current file is not a symlink.
+                    let info = match (&err, &info) {
+                        (None, Some(info)) => info,
+                        _ => return skip(),
+                    };
+                    if m.can_skip_dir() || info.is_symlink() {
+                        return skip();
+                    }
+                    // If the parent wasn't ignored already, set this path as the "highest" ignored parent
+                    if info.is_dir()
+                        && (ignored_parent.is_empty() || !fs::is_parent(&path, &ignored_parent))
+                    {
+                        ignored_parent = path.clone();
+                    }
+                    return Ok(());
+                }
+
+                if let Some(err) = err {
+                    // No need reporting errors for files that don't exist (e.g. scan
+                    // due to filesystem watcher)
+                    if !fs::is_not_exist(&err) {
+                        handle_error(&ctx, "scan", &path, &err, &finished_chan);
+                    }
+                    return skip();
+                }
+                let info = info.expect("walk function called without info or error");
+
+                if path == "." {
+                    return Ok(());
+                }
+
+                if path != non_norm_path {
+                    if !self.config.auto_normalize {
+                        // We're not authorized to do anything about it, so complain and skip.
+                        handle_error(
+                            &ctx,
+                            "normalizing path",
+                            non_norm_path,
+                            &ERR_UTF8_NORMALIZATION,
+                            &finished_chan,
+                        );
+                        return skip();
+                    }
+
+                    match self.apply_normalization(non_norm_path, &path, &*info) {
+                        Ok(p) => path = p,
+                        Err(err) => {
+                            handle_error(
+                                &ctx,
+                                "normalizing path",
+                                non_norm_path,
+                                &err,
+                                &finished_chan,
+                            );
+                            return skip();
+                        }
+                    }
+                }
+
+                if ignored_parent.is_empty() {
+                    // parent isn't ignored, nothing special
+                    if let Err(err) =
+                        self.handle_item(&ctx, &path, &info, &to_hash_chan, &finished_chan)
+                    {
+                        handle_error(&ctx, "scan", &path, &err, &finished_chan);
+                        return skip();
+                    }
+                    return Ok(());
+                }
+
+                // Part of current path below the ignored (potential) parent
+                let prefix = format!("{ignored_parent}{}", fs::PATH_SEPARATOR);
+                let rel = path.strip_prefix(&prefix).unwrap_or(&path);
+
+                // ignored path isn't actually a parent of the current path
+                if rel == path {
+                    ignored_parent.clear();
+                    if let Err(err) =
+                        self.handle_item(&ctx, &path, &info, &to_hash_chan, &finished_chan)
+                    {
+                        handle_error(&ctx, "scan", &path, &err, &finished_chan);
+                        return skip();
+                    }
+                    return Ok(());
+                }
+
+                // The previously ignored parent directories of the current, not
+                // ignored path need to be handled as well.
+                // Prepend an empty string to handle ignoredParent without anything
+                // appended in the first iteration.
+                let mut names = vec![""];
+                names.extend(fs::path_components(rel));
+                for name in names {
+                    ignored_parent = filepath::join(&[ignored_parent.as_str(), name]);
+                    let info = match self.filesystem().lstat(&ignored_parent) {
+                        Ok(info) => info,
+                        // An error here would be weird as we've already gotten to this point, but act on it nonetheless
+                        Err(err) => {
+                            handle_error(&ctx, "scan", &ignored_parent, &err, &finished_chan);
+                            return skip();
+                        }
+                    };
+                    if let Err(err) = self.handle_item(
+                        &ctx,
+                        &ignored_parent,
+                        &info,
+                        &to_hash_chan,
+                        &finished_chan,
+                    ) {
+                        handle_error(&ctx, "scan", &path, &err, &finished_chan);
                         return skip();
                     }
                 }
-            }
-
-            if ignored_parent.is_empty() {
-                // parent isn't ignored, nothing special
-                if let Err(err) = self.handle_item(&ctx, &path, &info, &to_hash_chan, &finished_chan) {
-                    handle_error(&ctx, "scan", &path, &err, &finished_chan);
-                    return skip();
-                }
-                return Ok(());
-            }
-
-            // Part of current path below the ignored (potential) parent
-            let prefix = format!("{ignored_parent}{}", fs::PATH_SEPARATOR);
-            let rel = path.strip_prefix(&prefix).unwrap_or(&path);
-
-            // ignored path isn't actually a parent of the current path
-            if rel == path {
                 ignored_parent.clear();
-                if let Err(err) = self.handle_item(&ctx, &path, &info, &to_hash_chan, &finished_chan) {
-                    handle_error(&ctx, "scan", &path, &err, &finished_chan);
-                    return skip();
-                }
-                return Ok(());
-            }
 
-            // The previously ignored parent directories of the current, not
-            // ignored path need to be handled as well.
-            // Prepend an empty string to handle ignoredParent without anything
-            // appended in the first iteration.
-            let mut names = vec![""];
-            names.extend(fs::path_components(rel));
-            for name in names {
-                ignored_parent = filepath::join(&[ignored_parent.as_str(), name]);
-                let info = match self.filesystem().lstat(&ignored_parent) {
-                    Ok(info) => info,
-                    // An error here would be weird as we've already gotten to this point, but act on it nonetheless
-                    Err(err) => {
-                        handle_error(&ctx, "scan", &ignored_parent, &err, &finished_chan);
-                        return skip();
-                    }
-                };
-                if let Err(err) = self.handle_item(&ctx, &ignored_parent, &info, &to_hash_chan, &finished_chan) {
-                    handle_error(&ctx, "scan", &path, &err, &finished_chan);
-                    return skip();
-                }
-            }
-            ignored_parent.clear();
-
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     /// Returning an error does not indicate that the walk should be aborted - it
@@ -525,7 +608,10 @@ impl Walker {
             self.walk_regular(ctx, path, &**info, to_hash_chan)
         } else {
             // A special file, socket, fifo, etc. -- do nothing, just skip and continue scanning.
-            self.l().debugf(format_args!("Skipping non-regular file {path} ({})", info.mode()));
+            self.l().debugf(format_args!(
+                "Skipping non-regular file {path} ({})",
+                info.mode()
+            ));
             Ok(())
         }
     }
@@ -744,7 +830,12 @@ impl Walker {
     /// applyNormalization fixes the normalization of the file on disk, i.e. ensures
     /// the file at path ends up named normPath. It shouldn't but may happen that the
     /// file ends up with a different name, in which case that one should be scanned.
-    fn apply_normalization(&self, path: &str, norm_path: &str, info: &dyn FileInfo) -> Result<String, Error> {
+    fn apply_normalization(
+        &self,
+        path: &str,
+        norm_path: &str,
+        info: &dyn FileInfo,
+    ) -> Result<String, Error> {
         let filesystem = self.filesystem();
         let logger = slogutil::logger(self.config.logger.as_ref());
         // We will attempt to normalize it.
@@ -752,7 +843,10 @@ impl Walker {
             Err(err) if fs::is_not_exist(&err) => {
                 // Nothing exists with the normalized filename. Good.
                 filesystem.rename(path, norm_path)?;
-                logger.info("Normalized UTF8 encoding of file name", &[slogutil::file_path(path)]);
+                logger.info(
+                    "Normalized UTF8 encoding of file name",
+                    &[slogutil::file_path(path)],
+                );
                 return Ok(norm_path.to_string());
             }
             res => res,
@@ -788,7 +882,11 @@ impl Walker {
     /// updateFileInfo updates walker specific members of protocol.FileInfo that
     /// do not depend on type, and things that should be preserved from the
     /// previous version of the FileInfo.
-    fn update_file_info(&self, mut dst: protocol::FileInfo, src: &protocol::FileInfo) -> protocol::FileInfo {
+    fn update_file_info(
+        &self,
+        mut dst: protocol::FileInfo,
+        src: &protocol::FileInfo,
+    ) -> protocol::FileInfo {
         if dst.r#type == protocol::FILE_INFO_TYPE_FILE && build::IS_WINDOWS {
             // If we have an existing index entry, copy the executable bits
             // from there.
@@ -806,7 +904,13 @@ impl Walker {
     }
 }
 
-pub(crate) fn handle_error(ctx: &Context, context: &str, path: &str, err: &Error, finished_chan: &Sender<ScanResult>) {
+pub(crate) fn handle_error(
+    ctx: &Context,
+    context: &str,
+    path: &str,
+    err: &Error,
+    finished_chan: &Sender<ScanResult>,
+) {
     slogutil::adapter(None).debugf(format_args!("handle error on '{path}': {context}: {err}"));
     select! {
         send(finished_chan, ScanResult {
@@ -962,7 +1066,12 @@ pub fn create_file_info(
         ..Default::default()
     };
     if scan_ownership || scan_xattrs {
-        match filesystem.platform_data(name, scan_ownership, scan_xattrs, xattr_filter.unwrap_or(&NilXattrFilter)) {
+        match filesystem.platform_data(
+            name,
+            scan_ownership,
+            scan_xattrs,
+            xattr_filter.unwrap_or(&NilXattrFilter),
+        ) {
             Ok(plat) => f.platform = plat,
             Err(err) => return Err(errorf!(err; "reading platform data: {}", err)),
         }

@@ -561,7 +561,10 @@ fn notify(
     ));
     let mut separated_batches: HashMap<fs::EventType, Vec<String>> = HashMap::new();
     for (path, event) in old_events {
-        separated_batches.entry(event.ev_type).or_default().push(path);
+        separated_batches
+            .entry(event.ev_type)
+            .or_default()
+            .push(path);
     }
     for ev_type in [fs::NON_REMOVE, fs::MIXED, fs::REMOVE] {
         let curr_batch = separated_batches.remove(&ev_type).unwrap_or_default();

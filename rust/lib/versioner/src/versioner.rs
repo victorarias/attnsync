@@ -47,9 +47,8 @@ static FACTORIES: LazyLock<HashMap<&'static str, Factory>> = LazyLock::new(|| {
     factories
 });
 
-pub static ERR_RESTORATION_NOT_SUPPORTED: LazyLock<Error> = LazyLock::new(|| {
-    errors::new("version restoration not supported with the current versioner")
-});
+pub static ERR_RESTORATION_NOT_SUPPORTED: LazyLock<Error> =
+    LazyLock::new(|| errors::new("version restoration not supported with the current versioner"));
 
 pub const TIME_FORMAT: &str = "20060102-150405";
 pub(crate) const TIME_GLOB: &str =

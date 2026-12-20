@@ -30,7 +30,10 @@ fn test_device_activity() {
     let lb = na.least_busy(&devices);
     assert_eq!(lb, 0, "Least busy device should be n0 ({n0:?}) not {lb}");
     let lb = na.least_busy(&devices);
-    assert_eq!(lb, 0, "Least busy device should still be n0 ({n0:?}) not {lb}");
+    assert_eq!(
+        lb, 0,
+        "Least busy device should still be n0 ({n0:?}) not {lb}"
+    );
 
     let lb = na.least_busy(&devices);
     na.using(&devices[lb as usize]);
@@ -52,7 +55,10 @@ fn test_device_activity() {
 
     na.done(&n2);
     let lb = na.least_busy(&devices);
-    assert_eq!(lb, 1, "Least busy device should still be n1 ({n1:?}) not {lb}");
+    assert_eq!(
+        lb, 1,
+        "Least busy device should still be n1 ({n1:?}) not {lb}"
+    );
 
     na.done(&n0);
     let lb = na.least_busy(&devices);

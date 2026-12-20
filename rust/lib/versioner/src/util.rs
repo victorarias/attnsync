@@ -172,8 +172,12 @@ pub(crate) fn archive_file(
 
     let ver = tagger(file, &now.format(TIME_FORMAT));
     let dst = filepath::join(&[in_folder_path.as_str(), ver.as_str()]);
-    slogutil::adapter(Some(&fs::logger(src_fs)))
-        .debugln(&[&"archiving", &file_path, &"moving to", &dst]);
+    slogutil::adapter(Some(&fs::logger(src_fs))).debugln(&[
+        &"archiving",
+        &file_path,
+        &"moving to",
+        &dst,
+    ]);
     let err = osutil::rename_or_copy(method, src_fs, dst_fs, &file_path, &dst);
 
     let mut mtime = info.mod_time();
@@ -312,10 +316,16 @@ pub(crate) fn restore_file(
             source_file = tagged_file_path;
             source_mtime = info.mod_time();
         }
-        Ok(_) => slogutil::adapter(Some(&fs::logger(src)))
-            .debugln(&[&"restore:", &tagged_file_path, &"not regular"]),
-        Err(err) => slogutil::adapter(Some(&fs::logger(src)))
-            .debugln(&[&"restore:", &tagged_file_path, &err.error()]),
+        Ok(_) => slogutil::adapter(Some(&fs::logger(src))).debugln(&[
+            &"restore:",
+            &tagged_file_path,
+            &"not regular",
+        ]),
+        Err(err) => slogutil::adapter(Some(&fs::logger(src))).debugln(&[
+            &"restore:",
+            &tagged_file_path,
+            &err.error(),
+        ]),
     }
 
     // Check for untagged file
@@ -494,8 +504,10 @@ pub(crate) fn clean_versions(
     versions: Vec<String>,
     to_remove: &ToRemove<'_>,
 ) {
-    slogutil::adapter(Some(&fs::logger(versions_fs)))
-        .debugln(&[&"Versioner: Expiring versions", &format!("[{}]", versions.join(" "))]);
+    slogutil::adapter(Some(&fs::logger(versions_fs))).debugln(&[
+        &"Versioner: Expiring versions",
+        &format!("[{}]", versions.join(" ")),
+    ]);
     for file in to_remove(versions, time::now()) {
         if let Err(err) = versions_fs.remove(&file) {
             fs::logger(versions_fs).warn(

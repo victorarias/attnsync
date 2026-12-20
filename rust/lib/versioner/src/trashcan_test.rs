@@ -162,7 +162,11 @@ fn read_file(filesystem: &dyn Filesystem, name: &str) -> String {
 
 fn write_file(filesystem: &dyn Filesystem, name: &str, content: &str) {
     let fd = filesystem
-        .open_file(name, fs::OPT_READ_WRITE | fs::OPT_CREATE, fs::FileMode(0o777))
+        .open_file(
+            name,
+            fs::OPT_READ_WRITE | fs::OPT_CREATE,
+            fs::FileMode(0o777),
+        )
         .unwrap();
     go::defer!(let _ = fd.close());
     fd.truncate(content.len() as i64).unwrap();

@@ -140,18 +140,29 @@ fn test_request() {
     // Existing, shared file
     let res = must_v(m.request(&device1_conn(), request("default", "foo", 6, &foobar_hash)));
     let bs = res.data();
-    assert_eq!(bs, b"foobar", "Incorrect data from request: {:?}", String::from_utf8_lossy(bs));
+    assert_eq!(
+        bs,
+        b"foobar",
+        "Incorrect data from request: {:?}",
+        String::from_utf8_lossy(bs)
+    );
 
     // Existing, nonshared file
     let res = m.request(&device2_conn(), request("default", "foo", 6, &foobar_hash));
     assert!(res.is_err(), "Unexpected nil error on insecure file read");
 
     // Nonexistent file
-    let res = m.request(&device1_conn(), request("default", "nonexistent", 6, &foobar_hash));
+    let res = m.request(
+        &device1_conn(),
+        request("default", "nonexistent", 6, &foobar_hash),
+    );
     assert!(res.is_err(), "Unexpected nil error on insecure file read");
 
     // Shared folder, but disallowed file name
-    let res = m.request(&device1_conn(), request("default", "../walk.go", 6, &foobar_hash));
+    let res = m.request(
+        &device1_conn(),
+        request("default", "../walk.go", 6, &foobar_hash),
+    );
     assert!(res.is_err(), "Unexpected nil error on insecure file read");
 
     // Negative size
@@ -167,10 +178,16 @@ fn test_request() {
         &device1_conn(),
         request("default", "foo", 42, b"hash necessary but not checked"),
     );
-    assert!(res.is_err(), "Unexpected nil error on read past end of file");
+    assert!(
+        res.is_err(),
+        "Unexpected nil error on read past end of file"
+    );
     // Larger block than available, with the matching hash of the short read
     let res = m.request(&device1_conn(), request("default", "foo", 42, &foobar_hash));
-    assert!(res.is_ok(), "Unexpected error when large read should be permitted");
+    assert!(
+        res.is_ok(),
+        "Unexpected error when large read should be permitted"
+    );
 }
 
 pub(crate) fn gen_files(n: usize) -> Vec<FileInfo> {
@@ -186,7 +203,10 @@ pub(crate) fn gen_files(n: usize) -> Vec<FileInfo> {
                 hash: b"some hash bytes".to_vec(),
             }],
             version: Vector {
-                counters: vec![Counter { id: protocol::ShortID(42), value: 1 }],
+                counters: vec![Counter {
+                    id: protocol::ShortID(42),
+                    value: 1,
+                }],
             },
             ..Default::default()
         })
@@ -212,7 +232,10 @@ fn test_device_rename() {
 
     let m = new_test_model(&t, cfg.clone(), *MY_ID, Vec::new());
 
-    assert!(cfg.devices()[&*DEVICE1].name.is_empty(), "Device already has a name");
+    assert!(
+        cfg.devices()[&*DEVICE1].name.is_empty(),
+        "Device already has a name"
+    );
 
     let conn = new_fake_connection(*DEVICE1, as_model(&m));
 
@@ -221,19 +244,30 @@ fn test_device_rename() {
     m.serve_background();
     go::defer!(cleanup_model(&m));
 
-    assert!(cfg.devices()[&*DEVICE1].name.is_empty(), "Device already has a name");
+    assert!(
+        cfg.devices()[&*DEVICE1].name.is_empty(),
+        "Device already has a name"
+    );
 
     m.closed(&as_conn(&conn), protocol::ERR_TIMEOUT.clone());
     hello.device_name = "tester".to_string();
     m.add_connection(as_conn(&conn), hello.clone());
 
-    assert_eq!(cfg.devices()[&*DEVICE1].name, "tester", "Device did not get a name");
+    assert_eq!(
+        cfg.devices()[&*DEVICE1].name,
+        "tester",
+        "Device did not get a name"
+    );
 
     m.closed(&as_conn(&conn), protocol::ERR_TIMEOUT.clone());
     hello.device_name = "tester2".to_string();
     m.add_connection(as_conn(&conn), hello.clone());
 
-    assert_eq!(cfg.devices()[&*DEVICE1].name, "tester", "Device name got overwritten");
+    assert_eq!(
+        cfg.devices()[&*DEVICE1].name,
+        "tester",
+        "Device name got overwritten"
+    );
 
     let ffs = fs::new_filesystem(
         &fs::FILESYSTEM_TYPE_FAKE,
@@ -248,7 +282,11 @@ fn test_device_rename() {
         Ok(v) => v,
         Err(err) => panic!("{}", err),
     };
-    assert_eq!(cfgw.devices()[&*DEVICE1].name, "tester", "Device name not saved in config");
+    assert_eq!(
+        cfgw.devices()[&*DEVICE1].name,
+        "tester",
+        "Device name not saved in config"
+    );
 
     m.closed(&as_conn(&conn), protocol::ERR_TIMEOUT.clone());
 
@@ -260,7 +298,11 @@ fn test_device_rename() {
     hello.device_name = "tester2".to_string();
     m.add_connection(as_conn(&conn), hello);
 
-    assert_eq!(cfg.devices()[&*DEVICE1].name, "tester2", "Device name not overwritten");
+    assert_eq!(
+        cfg.devices()[&*DEVICE1].name,
+        "tester2",
+        "Device name not overwritten"
+    );
 }
 
 /// Adjusted copy of the original function for testing purposes
@@ -306,10 +348,17 @@ fn load_config(
 
     let (cfg, original_version) = config::read_xml(&*fd, my_id)?;
 
-    Ok((config::wrap(path, cfg, my_id, ev_logger, None), original_version))
+    Ok((
+        config::wrap(path, cfg, my_id, ev_logger, None),
+        original_version,
+    ))
 }
 
-fn folder_cfg(id: &str, path: &str, devices: &[config::FolderDeviceConfiguration]) -> config::FolderConfiguration {
+fn folder_cfg(
+    id: &str,
+    path: &str,
+    devices: &[config::FolderDeviceConfiguration],
+) -> config::FolderConfiguration {
     config::FolderConfiguration {
         filesystem_type: config::FILESYSTEM_TYPE_FAKE,
         id: id.to_string(),
@@ -408,9 +457,15 @@ fn test_cluster_config() {
         assert_eq!(r.id, id, "Incorrect folder");
         assert_eq!(r.devices.len(), 2, "Incorrect number of devices");
         assert_eq!(r.devices[0].id, *DEVICE1, "Incorrect device ID");
-        assert!(r.devices[0].introducer, "Device1 should be flagged as Introducer");
+        assert!(
+            r.devices[0].introducer,
+            "Device1 should be flagged as Introducer"
+        );
         assert_eq!(r.devices[1].id, *DEVICE2, "Incorrect device ID");
-        assert!(!r.devices[1].introducer, "Device2 should not be flagged as Introducer");
+        assert!(
+            !r.devices[1].introducer,
+            "Device2 should not be flagged as Introducer"
+        );
     }
 }
 
@@ -486,17 +541,18 @@ fn test_introducer() {
     let introduced_by_anyone = DeviceID::default();
 
     // LocalDeviceID is a magic value meaning don't check introducer
-    let contains = |cfg: &config::FolderConfiguration, id: DeviceID, introduced_by: DeviceID| -> bool {
-        for dev in &cfg.devices {
-            if dev.device_id.equals(&id) {
-                if introduced_by.equals(&introduced_by_anyone) {
-                    return true;
+    let contains =
+        |cfg: &config::FolderConfiguration, id: DeviceID, introduced_by: DeviceID| -> bool {
+            for dev in &cfg.devices {
+                if dev.device_id.equals(&id) {
+                    if introduced_by.equals(&introduced_by_anyone) {
+                        return true;
+                    }
+                    return dev.introduced_by.equals(&introduced_by);
                 }
-                return dev.introduced_by.equals(&introduced_by);
             }
-        }
-        false
-    };
+            false
+        };
 
     let (m, cancel) = new_state(
         &t,
@@ -533,7 +589,10 @@ fn test_introducer() {
     );
 
     for dev_cfg in &m.cfg.folders()["folder2"].devices {
-        assert_ne!(dev_cfg.device_id, *DEVICE2, "Device was added even though it's untrusted");
+        assert_ne!(
+            dev_cfg.device_id, *DEVICE2,
+            "Device was added even though it's untrusted"
+        );
     }
 
     cleanup_model(&m);
@@ -583,7 +642,10 @@ fn test_introducer() {
     );
     let _ = m.cluster_config(&device1_conn(), ClusterConfig::default());
 
-    assert!(m.cfg.device(*DEVICE2).is_none(), "device 2 should have been removed");
+    assert!(
+        m.cfg.device(*DEVICE2).is_none(),
+        "device 2 should have been removed"
+    );
 
     assert!(
         !contains(&m.cfg.folders()["folder1"], *DEVICE2, introduced_by_anyone),
@@ -610,7 +672,10 @@ fn test_introducer() {
     );
     let _ = m.cluster_config(&device1_conn(), ClusterConfig::default());
 
-    assert!(m.cfg.device(*DEVICE2).is_some(), "device 2 should not have been removed");
+    assert!(
+        m.cfg.device(*DEVICE2).is_some(),
+        "device 2 should not have been removed"
+    );
 
     assert!(
         contains(&m.cfg.folders()["folder1"], *DEVICE2, *DEVICE1),
@@ -651,7 +716,10 @@ fn test_introducer() {
     });
     let _ = m.cluster_config(&device1_conn(), cc);
 
-    assert!(m.cfg.device(*DEVICE2).is_some(), "device 2 should not have been removed");
+    assert!(
+        m.cfg.device(*DEVICE2).is_some(),
+        "device 2 should not have been removed"
+    );
 
     assert!(
         contains(&m.cfg.folders()["folder1"], *DEVICE2, *DEVICE1),
@@ -677,7 +745,10 @@ fn test_introducer() {
     );
     let _ = m.cluster_config(&device1_conn(), ClusterConfig::default());
 
-    assert!(m.cfg.device(*DEVICE2).is_some(), "device 2 should not have been removed");
+    assert!(
+        m.cfg.device(*DEVICE2).is_some(),
+        "device 2 should not have been removed"
+    );
 
     assert!(
         !contains(&m.cfg.folders()["folder1"], *DEVICE2, introduced_by_anyone),
@@ -705,7 +776,10 @@ fn test_introducer() {
     go::defer!(cancel.cancel());
     let _ = m.cluster_config(&device1_conn(), ClusterConfig::default());
 
-    assert!(m.cfg.device(*DEVICE2).is_some(), "device 2 should not have been removed");
+    assert!(
+        m.cfg.device(*DEVICE2).is_some(),
+        "device 2 should not have been removed"
+    );
 
     assert!(
         !contains(&m.cfg.folders()["folder1"], *DEVICE2, introduced_by_anyone),
@@ -747,8 +821,14 @@ fn test_introducer_not_shared_folder() {
     // The introducer must not have added itself to folder1, which is not
     // shared with it, and the existing sharing must be untouched.
     let folder1 = m.cfg.folders()["folder1"].clone();
-    assert!(!folder1.shared_with(*DEVICE1), "introducer added itself to a folder not shared with it");
-    assert!(folder1.shared_with(*DEVICE2), "expected folder 1 to still be shared with device 2");
+    assert!(
+        !folder1.shared_with(*DEVICE1),
+        "introducer added itself to a folder not shared with it"
+    );
+    assert!(
+        folder1.shared_with(*DEVICE2),
+        "expected folder 1 to still be shared with device 2"
+    );
 
     // Introductions must still happen for folders shared with the
     // introducer.
@@ -778,7 +858,12 @@ fn test_issue4897() {
     cancel.cancel();
 
     let (cm, _) = m.generate_cluster_config(*DEVICE1);
-    assert_eq!(cm.folders.len(), 1, "Cluster config contains {} folders, expected 1", cm.folders.len());
+    assert_eq!(
+        cm.folders.len(),
+        1,
+        "Cluster config contains {} folders, expected 1",
+        cm.folders.len()
+    );
 }
 
 /// TestIssue5063 is about a panic in connection with modifying config in quick
@@ -913,7 +998,10 @@ fn test_auto_accept_new_folder_from_two_devices() {
     let _rm = remove_all_later(&id);
     let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id]));
     assert!(shared(&m, &id, *DEVICE1), "expected shared {id}");
-    assert!(present_unshared(&m, &id, *DEVICE2), "unexpected expected shared {id}");
+    assert!(
+        present_unshared(&m, &id, *DEVICE2),
+        "unexpected expected shared {id}"
+    );
     let _ = m.cluster_config(&device2_conn(), create_cluster_config(*DEVICE2, &[&id]));
     assert!(shared(&m, &id, *DEVICE2), "expected shared {id}");
 }
@@ -930,9 +1018,15 @@ fn test_auto_accept_new_folder_from_only_one_device() {
     go::defer!(cancel.cancel());
     let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id]));
     assert!(shared(&m, &id, *DEVICE1), "expected shared {id}");
-    assert!(present_unshared(&m, &id, *DEVICE2), "unexpected expected shared {id}");
+    assert!(
+        present_unshared(&m, &id, *DEVICE2),
+        "unexpected expected shared {id}"
+    );
     let _ = m.cluster_config(&device2_conn(), create_cluster_config(*DEVICE2, &[&id]));
-    assert!(present_unshared(&m, &id, *DEVICE2), "unexpected shared {id}");
+    assert!(
+        present_unshared(&m, &id, *DEVICE2),
+        "unexpected shared {id}"
+    );
 }
 
 #[test]
@@ -1003,7 +1097,10 @@ fn test_auto_accept_multiple_folders() {
     let (m, cancel) = new_state(&t, DEFAULTS.default_auto_accept_cfg.clone());
     go::defer!(cleanup_model(&m));
     go::defer!(cancel.cancel());
-    let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id1, &id2]));
+    let _ = m.cluster_config(
+        &device1_conn(),
+        create_cluster_config(*DEVICE1, &[&id1, &id2]),
+    );
     assert!(shared(&m, &id1, *DEVICE1), "expected shared {id1}");
     assert!(shared(&m, &id2, *DEVICE1), "expected shared {id2}");
 }
@@ -1020,7 +1117,10 @@ fn test_auto_accept_existing_folder() {
     let (m, cancel) = new_state(&t, tcfg);
     go::defer!(cleanup_model(&m));
     go::defer!(cancel.cancel());
-    assert!(present_unshared(&m, &id, *DEVICE1), "missing folder, or shared {id}");
+    assert!(
+        present_unshared(&m, &id, *DEVICE1),
+        "missing folder, or shared {id}"
+    );
     let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id]));
 
     match m.cfg.folder(&id) {
@@ -1041,11 +1141,20 @@ fn test_auto_accept_new_and_existing_folder() {
     let (m, cancel) = new_state(&t, tcfg);
     go::defer!(cleanup_model(&m));
     go::defer!(cancel.cancel());
-    assert!(present_unshared(&m, &id1, *DEVICE1), "missing folder, or shared {id1}");
-    let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id1, &id2]));
+    assert!(
+        present_unshared(&m, &id1, *DEVICE1),
+        "missing folder, or shared {id1}"
+    );
+    let _ = m.cluster_config(
+        &device1_conn(),
+        create_cluster_config(*DEVICE1, &[&id1, &id2]),
+    );
 
     for (i, id) in [&id1, &id2].into_iter().enumerate() {
-        assert!(shared(&m, id, *DEVICE1), "missing folder, or unshared {i} {id}");
+        assert!(
+            shared(&m, id, *DEVICE1),
+            "missing folder, or unshared {i} {id}"
+        );
     }
 }
 
@@ -1059,10 +1168,16 @@ fn test_auto_accept_already_shared() {
     let (m, cancel) = new_state(&t, tcfg);
     go::defer!(cleanup_model(&m));
     go::defer!(cancel.cancel());
-    assert!(shared(&m, &id, *DEVICE1), "missing folder, or not shared {id}");
+    assert!(
+        shared(&m, &id, *DEVICE1),
+        "missing folder, or not shared {id}"
+    );
     let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[&id]));
 
-    assert!(shared(&m, &id, *DEVICE1), "missing folder, or not shared {id}");
+    assert!(
+        shared(&m, &id, *DEVICE1),
+        "missing folder, or not shared {id}"
+    );
 }
 
 #[test]
@@ -1139,7 +1254,10 @@ fn test_auto_accept_falls_back_to_id() {
     add_folder_devices_to_cluster_config(&mut cc, *DEVICE1);
     let _ = m.cluster_config(&device1_conn(), cc);
     let fcfg = m.cfg.folder(&id).expect("folder configuration missing");
-    assert!(fcfg.shared_with(*DEVICE1), "folder is not shared with device1");
+    assert!(
+        fcfg.shared_with(*DEVICE1),
+        "folder is not shared with device1"
+    );
 }
 
 /// The shared body of TestAutoAcceptPausedWhenFolderConfig(Not)Changed
@@ -1150,8 +1268,14 @@ fn auto_accept_paused(t: &T, id: &str, id_other: &str, fcfg: config::FolderConfi
     let (m, cancel) = new_state(t, tcfg);
     go::defer!(cleanup_model(&m));
     go::defer!(cancel.cancel());
-    assert!(shared(&m, id, *DEVICE1), "missing folder, or not shared {id}");
-    assert!(m.folder_runners.get(&id.to_string()).is_none(), "folder running?");
+    assert!(
+        shared(&m, id, *DEVICE1),
+        "missing folder, or not shared {id}"
+    );
+    assert!(
+        m.folder_runners.get(&id.to_string()).is_none(),
+        "folder running?"
+    );
 
     let _ = m.cluster_config(&device1_conn(), create_cluster_config(*DEVICE1, &[id]));
     m.generate_cluster_config(*DEVICE1);
@@ -1344,7 +1468,10 @@ fn test_ignores() {
     }
     let (_, _, err) = m.load_ignores("missing");
     assert!(err.is_some(), "missing folder accepted");
-    assert!(m.set_ignores("missing", &[]).is_err(), "missing folder accepted");
+    assert!(
+        m.set_ignores("missing", &[]).is_err(),
+        "missing folder accepted"
+    );
 }
 
 #[track_caller]
@@ -1397,7 +1524,10 @@ fn scan_recovery(t: &T, folder_type: config::FolderType, must_remove: bool) {
         &[FileInfo {
             name: "dummyfile".to_string(),
             version: Vector {
-                counters: vec![Counter { id: protocol::ShortID(42), value: 1 }],
+                counters: vec![Counter {
+                    id: protocol::ShortID(42),
+                    value: 1,
+                }],
             },
             ..Default::default()
         }],
@@ -1442,7 +1572,10 @@ fn test_rw_scan_recovery() {
 fn test_global_directory_tree() {
     let t = T::new();
     let (m, conn, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     let mut seq = 0i64;
     let mut b = |isfile: bool, path: &[&str]| -> FileInfo {
@@ -1539,7 +1672,10 @@ fn test_global_directory_tree() {
         ),
         d(
             "some",
-            vec![d("directory", vec![d("with", vec![d("a", vec![f("file")])])])],
+            vec![d(
+                "directory",
+                vec![d("with", vec![d("a", vec![f("file")])])],
+            )],
         ),
         f("zzrootfile"),
     ];
@@ -1646,12 +1782,7 @@ fn test_global_directory_tree() {
                 d("some", vec![d("directory", vec![])]),
             ],
         ),
-        (
-            "another",
-            0,
-            false,
-            vec![d("directory", vec![]), f("file")],
-        ),
+        ("another", 0, false, vec![d("directory", vec![]), f("file")]),
         ("some/directory", 0, false, vec![d("with", vec![])]),
         (
             "some/directory",
@@ -1734,8 +1865,16 @@ fn test_issue3028() {
         glob.files,
         globorigfiles - 2
     );
-    assert_eq!(loc.deleted, 2, "Incorrect local accounting; got {} deleted files, expected 2", loc.deleted);
-    assert_eq!(glob.deleted, 2, "Incorrect global accounting; got {} deleted files, expected 2", glob.deleted);
+    assert_eq!(
+        loc.deleted, 2,
+        "Incorrect local accounting; got {} deleted files, expected 2",
+        loc.deleted
+    );
+    assert_eq!(
+        glob.deleted, 2,
+        "Incorrect global accounting; got {} deleted files, expected 2",
+        glob.deleted
+    );
 }
 
 fn has_folder_cfg(m: &TestModel, id: &str) -> bool {
@@ -1766,9 +1905,15 @@ fn test_issue4357() {
 
     replace(&*wrapper, new_cfg);
 
-    assert!(!has_folder_cfg(&m, "default"), "Folder should not be running");
+    assert!(
+        !has_folder_cfg(&m, "default"),
+        "Folder should not be running"
+    );
 
-    assert!(m.cfg.folder("default").is_some(), "should still have folder in config");
+    assert!(
+        m.cfg.folder("default").is_some(),
+        "should still have folder in config"
+    );
 
     replace(
         &*wrapper,
@@ -1778,13 +1923,19 @@ fn test_issue4357() {
         },
     );
 
-    assert!(m.cfg.folder("default").is_none(), "should not have folder in config");
+    assert!(
+        m.cfg.folder("default").is_none(),
+        "should not have folder in config"
+    );
 
     // Add the folder back, should be running
     replace(&*wrapper, cfg);
 
     assert!(has_folder_cfg(&m, "default"), "Folder should be running");
-    assert!(m.cfg.folder("default").is_some(), "should still have folder in config");
+    assert!(
+        m.cfg.folder("default").is_some(),
+        "should still have folder in config"
+    );
 
     // Should not panic when removing a running folder.
     replace(
@@ -1795,8 +1946,14 @@ fn test_issue4357() {
         },
     );
 
-    assert!(!has_folder_cfg(&m, "default"), "Folder should not be running");
-    assert!(m.cfg.folder("default").is_none(), "should not have folder in config");
+    assert!(
+        !has_folder_cfg(&m, "default"),
+        "Folder should not be running"
+    );
+    assert!(
+        m.cfg.folder("default").is_none(),
+        "should not have folder in config"
+    );
 }
 
 #[test]
@@ -1877,12 +2034,24 @@ fn test_shared_with_cleared_on_disconnect() {
         "connection not closed"
     );
 
-    assert!(!wcfg.devices().contains_key(&*DEVICE2), "device still in config");
+    assert!(
+        !wcfg.devices().contains_key(&*DEVICE2),
+        "device still in config"
+    );
 
     let st = m.mut_.read();
-    assert!(!st.device_conn_ids.contains_key(&*DEVICE2), "conn not missing");
-    assert!(!st.hello_messages.contains_key(&*DEVICE2), "hello not missing");
-    assert!(!st.device_downloads.contains_key(&*DEVICE2), "downloads not missing");
+    assert!(
+        !st.device_conn_ids.contains_key(&*DEVICE2),
+        "conn not missing"
+    );
+    assert!(
+        !st.hello_messages.contains_key(&*DEVICE2),
+        "hello not missing"
+    );
+    assert!(
+        !st.device_downloads.contains_key(&*DEVICE2),
+        "downloads not missing"
+    );
 }
 
 #[test]
@@ -1937,7 +2106,10 @@ fn test_issue4573() {
     let file = m
         .test_current_folder_file("default", &file)
         .expect("File missing in db");
-    assert!(!file.deleted, "Inaccessible file has been marked as deleted.");
+    assert!(
+        !file.deleted,
+        "Inaccessible file has been marked as deleted."
+    );
 }
 
 /// TestInternalScan checks whether various fs operations are correctly represented
@@ -2196,14 +2368,14 @@ fn test_version_restore() {
 
     for file in [
         // Versions directory
-        ".stversions/file~20171210-040404.txt",  // will be restored
-        ".stversions/existing~20171210-040404",  // exists, should expect to be archived.
+        ".stversions/file~20171210-040404.txt", // will be restored
+        ".stversions/existing~20171210-040404", // exists, should expect to be archived.
         ".stversions/something~20171210-040404", // will become directory, hence error
         ".stversions/dir/file~20171210-040404.txt",
         ".stversions/dir/file~20171210-040405.txt",
         ".stversions/dir/file~20171210-040406.txt",
         ".stversions/very/very/deep/one~20171210-040406.txt", // lives deep down, no directory exists.
-        ".stversions/dir/existing~20171210-040406.txt",       // exists, should expect to be archived.
+        ".stversions/dir/existing~20171210-040406.txt", // exists, should expect to be archived.
         ".stversions/dir/cat", // untagged which was used by trashcan, supported
         // "file.txt" will be restored
         "existing",
@@ -2237,17 +2409,26 @@ fn test_version_restore() {
         expected_versions.remove(name.as_str());
     }
 
-    assert!(expected_versions.is_empty(), "not found expected {:?}", expected_versions.keys());
+    assert!(
+        expected_versions.is_empty(),
+        "not found expected {:?}",
+        expected_versions.keys()
+    );
 
     // Restoring non existing folder fails.
     assert!(
-        m.restore_folder_versions("does not exist", &HashMap::new()).is_err(),
+        m.restore_folder_versions("does not exist", &HashMap::new())
+            .is_err(),
         "expected an error"
     );
 
     let make_time = |s: &str| -> go::time::Time {
-        must_v(go::time::parse_in_location(versioner::TIME_FORMAT, s, go::time::LOCAL))
-            .truncate(Duration::from_secs(1))
+        must_v(go::time::parse_in_location(
+            versioner::TIME_FORMAT,
+            s,
+            go::time::LOCAL,
+        ))
+        .truncate(Duration::from_secs(1))
     };
 
     let mut restore: HashMap<String, go::time::Time> = HashMap::from([
@@ -2256,7 +2437,10 @@ fn test_version_restore() {
         ("something".to_string(), make_time("20171210-040404")),
         ("dir/file.txt".to_string(), make_time("20171210-040406")),
         ("dir/existing.txt".to_string(), make_time("20171210-040406")),
-        ("very/very/deep/one.txt".to_string(), make_time("20171210-040406")),
+        (
+            "very/very/deep/one.txt".to_string(),
+            make_time("20171210-040406"),
+        ),
     ]);
 
     let before_restore = go::time::now().truncate(Duration::from_secs(1));
@@ -2298,17 +2482,24 @@ fn test_version_restore() {
     // Simple versioner uses now for timestamp generation, so we can check
     // if existing stuff was correctly archived as we restored (oppose to deleteD), and version time as after beforeRestore
     let mut expect_archived: std::collections::HashSet<&str> =
-        ["existing", "dir/file.txt", "dir/existing.txt"].into_iter().collect();
+        ["existing", "dir/file.txt", "dir/existing.txt"]
+            .into_iter()
+            .collect();
 
     let all_file_versions = must_v(m.get_folder_versions("default"));
     for (file, versions) in &all_file_versions {
         let key = file.as_str();
         for version in versions {
-            if version.version_time.equal(&before_restore) || version.version_time.after(&before_restore) {
+            if version.version_time.equal(&before_restore)
+                || version.version_time.after(&before_restore)
+            {
                 let fd = must_v(filesystem.open(&format!(
                     "{}/{}",
                     versioner::DEFAULT_PATH,
-                    versioner::tag_filename(file, &version.version_time.format(versioner::TIME_FORMAT))
+                    versioner::tag_filename(
+                        file,
+                        &version.version_time.format(versioner::TIME_FORMAT)
+                    )
                 )));
                 let content = read_all(&*fd);
                 let _ = fd.close();
@@ -2331,7 +2522,10 @@ fn test_version_restore() {
         }
     }
 
-    assert!(expect_archived.is_empty(), "missed some archived files {expect_archived:?}");
+    assert!(
+        expect_archived.is_empty(),
+        "missed some archived files {expect_archived:?}"
+    );
 }
 
 /// Go's io.ReadAll on a filesystem file.
@@ -2470,7 +2664,13 @@ fn test_issue5002() {
         file.size - i64::from(block_size),
         &[1, 2, 3, 4],
     );
-    m.recheck_file(protocol::LOCAL_DEVICE_ID, "default", "foo", file.size, &[1, 2, 3, 4]); // panic
+    m.recheck_file(
+        protocol::LOCAL_DEVICE_ID,
+        "default",
+        "foo",
+        file.size,
+        &[1, 2, 3, 4],
+    ); // panic
     m.recheck_file(
         protocol::LOCAL_DEVICE_ID,
         "default",
@@ -2662,7 +2862,10 @@ fn test_conn_close_on_restart() {
 
     let (w, fcfg) = new_default_cfg_wrapper(&t);
     let m = setup_model(&t, w.clone());
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     let ci = Arc::new(protocol::mocks::ConnectionInfo::default());
     ci.connection_id_returns(rand::string(16));
@@ -2683,8 +2886,17 @@ fn test_conn_close_on_restart() {
     );
     let closed = {
         let st = m.mut_.read();
-        assert_eq!(st.closed.len(), 1, "Expected just one conn (len(m.closed) == {})", st.closed.len());
-        st.closed.values().next().cloned().expect("one closed signal")
+        assert_eq!(
+            st.closed.len(),
+            1,
+            "Expected just one conn (len(m.closed) == {})",
+            st.closed.len()
+        );
+        st.closed
+            .values()
+            .next()
+            .cloned()
+            .expect("one closed signal")
     };
 
     let waiter = must_v(w.remove_device(*DEVICE1));
@@ -2744,8 +2956,15 @@ fn test_mod_time_window() {
 
     // No change due to within window
 
-    let fi = m.test_current_folder_file("default", name).unwrap_or_default();
-    assert!(fi.version.equal(&v), "Got version {:?}, expected {:?}", fi.version, v);
+    let fi = m
+        .test_current_folder_file("default", name)
+        .unwrap_or_default();
+    assert!(
+        fi.version.equal(&v),
+        "Got version {:?}, expected {:?}",
+        fi.version,
+        v
+    );
 
     // Update to be outside window
 
@@ -2760,7 +2979,9 @@ fn test_mod_time_window() {
 
     // Version should have updated
 
-    let fi = m.test_current_folder_file("default", name).unwrap_or_default();
+    let fi = m
+        .test_current_folder_file("default", name)
+        .unwrap_or_default();
     assert_eq!(
         fi.version.compare(&v),
         protocol::Greater,
@@ -2779,7 +3000,10 @@ fn only_closed(m: &TestModel) -> Option<Arc<go::sync::Done>> {
 fn test_device_pause() {
     let t = T::new();
     let (m, _, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     let sub = m.ev_logger.subscribe(events::DEVICE_PAUSED);
     go::defer!(sub.unsubscribe());
@@ -2804,7 +3028,10 @@ fn test_device_pause() {
 fn test_device_was_seen() {
     let t = T::new();
     let (m, _, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     m.device_was_seen(*DEVICE1);
 
@@ -2830,7 +3057,11 @@ fn test_new_limited_request_response() {
     // Should take 500 bytes from any non-unlimited non-nil limiters.
     let res = crate::new_limited_request_response(500, vec![Some(l0), Some(l1.clone()), l2]);
 
-    assert_eq!(l1.available(), 1024 - 500, "should have taken bytes from limited limiter");
+    assert_eq!(
+        l1.available(),
+        1024 - 500,
+        "should have taken bytes from limited limiter"
+    );
 
     // Closing the result should return the bytes.
     res.close();
@@ -2855,9 +3086,13 @@ fn test_summary_paused_no_error() {
     let m = setup_model(&t, wcfg.clone());
     go::defer!(cleanup_model(&m));
 
-    let fss = crate::new_folder_summary_service(wcfg, as_model(&m), *MY_ID, events::NOOP_LOGGER.clone());
+    let fss =
+        crate::new_folder_summary_service(wcfg, as_model(&m), *MY_ID, events::NOOP_LOGGER.clone());
     if let Err(err) = fss.summary(&fcfg.id) {
-        panic!("Expected no error getting a summary for a paused folder: {}", err);
+        panic!(
+            "Expected no error getting a summary for a paused folder: {}",
+            err
+        );
     }
 }
 
@@ -2874,7 +3109,10 @@ fn test_folder_api_errors() {
         Box::new(|folder| m.scan_folder(folder)),
         Box::new(|folder| m.scan_folder_subdirs(folder, &[])),
         Box::new(|folder| m.get_folder_versions(folder).map(|_| ())),
-        Box::new(|folder| m.restore_folder_versions(folder, &HashMap::new()).map(|_| ())),
+        Box::new(|folder| {
+            m.restore_folder_versions(folder, &HashMap::new())
+                .map(|_| ())
+        }),
     ];
 
     for (i, method) in methods.iter().enumerate() {
@@ -2974,7 +3212,13 @@ fn test_rename_same_file() {
 
     must(ffs.rename("file", "file1"));
     for to in ["file0", "file2", "file3", "file4"] {
-        must(osutil::copy(fs::COPY_RANGE_METHOD_STANDARD, &*ffs, &*ffs, "file1", to));
+        must(osutil::copy(
+            fs::COPY_RANGE_METHOD_STANDARD,
+            &*ffs,
+            &*ffs,
+            "file1",
+            to,
+        ));
     }
 
     m.scan_folders();
@@ -3065,7 +3309,9 @@ fn test_rename_batch_flush() {
     // (src.seq == dst.seq + 1). If detection failed the sources would
     // only be deleted in a later scan phase with much higher sequences.
     let dst_seqs: std::collections::HashSet<i64> =
-        [files["dst-a"].sequence_no(), files["dst-b"].sequence_no()].into_iter().collect();
+        [files["dst-a"].sequence_no(), files["dst-b"].sequence_no()]
+            .into_iter()
+            .collect();
     for name in ["src-a", "src-b"] {
         let src_seq = files[name].sequence_no();
         assert!(
@@ -3159,7 +3405,13 @@ fn test_scan_rename_case_only() {
     itererr::zip(it, err_fn)(&mut |res| {
         let i = res.unwrap_or_else(|err| panic!("{}", err));
         assert!(!found, "got more than one file");
-        assert_eq!(i.file_name(), name, "got file {}, expected {}", i.file_name(), name);
+        assert_eq!(
+            i.file_name(),
+            name,
+            "got file {}, expected {}",
+            i.file_name(),
+            name
+        );
         found = true;
         true
     });
@@ -3178,7 +3430,13 @@ fn test_scan_rename_case_only() {
             }
             panic!("renamed file not deleted");
         }
-        assert_eq!(i.file_name(), upper, "got file {}, expected {}", i.file_name(), upper);
+        assert_eq!(
+            i.file_name(),
+            upper,
+            "got file {}, expected {}",
+            i.file_name(),
+            upper
+        );
         assert!(!found, "got more than the expected files");
         found = true;
         true
@@ -3252,13 +3510,25 @@ fn test_add_folder_completion() {
     };
 
     // Empty folders are always 100% complete.
-    let mut comp = crate::new_folder_completion(&counts(0), &counts(0), 0, crate::REMOTE_FOLDER_VALID);
-    comp.add(&crate::new_folder_completion(&counts(0), &counts(0), 0, crate::REMOTE_FOLDER_PAUSED));
+    let mut comp =
+        crate::new_folder_completion(&counts(0), &counts(0), 0, crate::REMOTE_FOLDER_VALID);
+    comp.add(&crate::new_folder_completion(
+        &counts(0),
+        &counts(0),
+        0,
+        crate::REMOTE_FOLDER_PAUSED,
+    ));
     assert_eq!(comp.completion_pct, 100.0, "{}", comp.completion_pct);
 
     // Completion is of the whole
-    let mut comp = crate::new_folder_completion(&counts(100), &counts(0), 0, crate::REMOTE_FOLDER_VALID); // 100% complete
-    comp.add(&crate::new_folder_completion(&counts(400), &counts(50), 0, crate::REMOTE_FOLDER_VALID)); // 82.5% complete
+    let mut comp =
+        crate::new_folder_completion(&counts(100), &counts(0), 0, crate::REMOTE_FOLDER_VALID); // 100% complete
+    comp.add(&crate::new_folder_completion(
+        &counts(400),
+        &counts(50),
+        0,
+        crate::REMOTE_FOLDER_VALID,
+    )); // 82.5% complete
     assert_eq!(comp.completion_pct, 90.0, "{}", comp.completion_pct); // 100 * (1 - 50/500)
 }
 
@@ -3332,7 +3602,11 @@ fn test_config_change_triggers_cluster_configs(
 
     crate::testutils_test::set_device(
         &*wcfg,
-        crate::testutils_test::new_device_configuration(&wcfg.default_device(), *DEVICE2, "device2"),
+        crate::testutils_test::new_device_configuration(
+            &wcfg.default_device(),
+            *DEVICE2,
+            "device2",
+        ),
     );
 
     if let Some(pre) = pre {
@@ -3396,14 +3670,16 @@ fn test_issue6961() {
     fcfg.r#type = config::FOLDER_TYPE_RECEIVE_ONLY;
     fcfg.devices.push(fdev(*DEVICE2));
     let modified = fcfg.clone();
-    let waiter = must_v(wcfg.modify(Box::new(move |cfg: &mut config::Configuration| {
-        cfg.set_device(crate::testutils_test::new_device_configuration(
-            &cfg.defaults.device,
-            *DEVICE2,
-            "device2",
-        ));
-        cfg.set_folder(modified);
-    })));
+    let waiter = must_v(
+        wcfg.modify(Box::new(move |cfg: &mut config::Configuration| {
+            cfg.set_device(crate::testutils_test::new_device_configuration(
+                &cfg.defaults.device,
+                *DEVICE2,
+                "device2",
+            ));
+            cfg.set_folder(modified);
+        })),
+    );
     waiter.wait();
     // Always recalc/repair when opening a fileset.
     let m = new_test_model(&t, wcfg.clone(), *MY_ID, Vec::new());
@@ -3479,7 +3755,11 @@ fn test_issue6961() {
     crate::testutils_test::pause_folder(&*wcfg, &fcfg.id, false);
 
     let comp = m.test_completion(*DEVICE2, &fcfg.id);
-    assert_eq!(comp.need_deletes, 0, "Expected 0 needed deletes, got {}", comp.need_deletes);
+    assert_eq!(
+        comp.need_deletes, 0,
+        "Expected 0 needed deletes, got {}",
+        comp.need_deletes
+    );
     println!("{comp:?}");
 }
 
@@ -3487,7 +3767,10 @@ fn test_issue6961() {
 fn test_completion_empty_global() {
     let t = T::new();
     let (m, _, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     // Insert a local file
     let mut files = vec![FileInfo {
@@ -3496,7 +3779,10 @@ fn test_completion_empty_global() {
         sequence: 1,
         ..Default::default()
     }];
-    must(m.sdb.update(&fcfg.id, protocol::LOCAL_DEVICE_ID, &files, &[]));
+    must(
+        m.sdb
+            .update(&fcfg.id, protocol::LOCAL_DEVICE_ID, &files, &[]),
+    );
 
     // A remote announces it deleted
     files[0].deleted = true;
@@ -3505,7 +3791,11 @@ fn test_completion_empty_global() {
 
     // Our completion should be 95%
     let comp = m.test_completion(protocol::LOCAL_DEVICE_ID, &fcfg.id);
-    assert_eq!(comp.completion_pct, 95.0, "Expected completion of 95%, got {}", comp.completion_pct);
+    assert_eq!(
+        comp.completion_pct, 95.0,
+        "Expected completion of 95%, got {}",
+        comp.completion_pct
+    );
 }
 
 #[test]
@@ -3554,12 +3844,20 @@ fn test_need_meta_after_index_reset() {
     must(m.index_update(&as_conn(&conn1), index_update(&files)));
 
     let comp = m.test_completion(*DEVICE2, &fcfg.id);
-    assert_eq!(comp.need_items, 1, "Expected one needed item for device2, got {}", comp.need_items);
+    assert_eq!(
+        comp.need_items, 1,
+        "Expected one needed item for device2, got {}",
+        comp.need_items
+    );
 
     // Pretend we had an index reset on device 1
     must(m.index(&as_conn(&conn1), index(&files)));
     let comp = m.test_completion(*DEVICE2, &fcfg.id);
-    assert_eq!(comp.need_items, 1, "Expected one needed item for device2, got {}", comp.need_items);
+    assert_eq!(
+        comp.need_items, 1,
+        "Expected one needed item for device2, got {}",
+        comp.need_items
+    );
 }
 
 #[test]
@@ -3602,16 +3900,52 @@ fn test_cc_check_encryption() {
         expected_err: expected_err.map(|e| (**e).clone()),
     };
     let test_cases = vec![
-        tc(&token, &token, false, false, Some(&crate::ERR_ENCRYPTION_INV_CONFIG_REMOTE)),
-        tc(&[], &[], true, true, Some(&crate::ERR_ENCRYPTION_INV_CONFIG_LOCAL)),
-        tc(&token, &[], false, false, Some(&crate::ERR_ENCRYPTION_NOT_ENCRYPTED_LOCAL)),
+        tc(
+            &token,
+            &token,
+            false,
+            false,
+            Some(&crate::ERR_ENCRYPTION_INV_CONFIG_REMOTE),
+        ),
+        tc(
+            &[],
+            &[],
+            true,
+            true,
+            Some(&crate::ERR_ENCRYPTION_INV_CONFIG_LOCAL),
+        ),
+        tc(
+            &token,
+            &[],
+            false,
+            false,
+            Some(&crate::ERR_ENCRYPTION_NOT_ENCRYPTED_LOCAL),
+        ),
         tc(&token, &[], true, false, None),
         tc(&token, &[], false, true, None),
         tc(&[], &token, true, false, None),
         tc(&[], &token, false, true, None),
-        tc(&[], &token, false, false, Some(&crate::ERR_ENCRYPTION_NOT_ENCRYPTED_LOCAL)),
-        tc(&[], &[], true, false, Some(&crate::ERR_ENCRYPTION_PLAIN_FOR_REMOTE_ENCRYPTED)),
-        tc(&[], &[], false, true, Some(&crate::ERR_ENCRYPTION_PLAIN_FOR_RECEIVE_ENCRYPTED)),
+        tc(
+            &[],
+            &token,
+            false,
+            false,
+            Some(&crate::ERR_ENCRYPTION_NOT_ENCRYPTED_LOCAL),
+        ),
+        tc(
+            &[],
+            &[],
+            true,
+            false,
+            Some(&crate::ERR_ENCRYPTION_PLAIN_FOR_REMOTE_ENCRYPTED),
+        ),
+        tc(
+            &[],
+            &[],
+            false,
+            true,
+            Some(&crate::ERR_ENCRYPTION_PLAIN_FOR_RECEIVE_ENCRYPTED),
+        ),
         tc(&[], &[], false, false, None),
     ];
 
@@ -3638,13 +3972,24 @@ fn test_cc_check_encryption() {
                 ..Default::default()
             },
         };
-        let err = m.cc_check_encryption(&tfcfg, &dcfg, &device_infos, false).err();
-        assert_eq!(err, tc.expected_err, "Testcase {i}: Expected error {:?}, got {:?}", tc.expected_err, err);
+        let err = m
+            .cc_check_encryption(&tfcfg, &dcfg, &device_infos, false)
+            .err();
+        assert_eq!(
+            err, tc.expected_err,
+            "Testcase {i}: Expected error {:?}, got {:?}",
+            tc.expected_err, err
+        );
 
         if tc.expected_err.is_none() {
-            let err = m.cc_check_encryption(&tfcfg, &dcfg, &device_infos, true).err();
+            let err = m
+                .cc_check_encryption(&tfcfg, &dcfg, &device_infos, true)
+                .err();
             if tc.is_encrypted_remote || tc.is_encrypted_local {
-                assert!(err.is_none(), "Testcase {i}: Expected no error, got {err:?}");
+                assert!(
+                    err.is_none(),
+                    "Testcase {i}: Expected no error, got {err:?}"
+                );
             } else {
                 assert!(
                     err.as_ref() == Some(&*crate::ERR_ENCRYPTION_NOT_ENCRYPTED_UNTRUSTED),
@@ -3663,7 +4008,9 @@ fn test_cc_check_encryption() {
         } else {
             dcfg.encryption_password = "notAMatch".to_string();
         }
-        let err = m.cc_check_encryption(&tfcfg, &dcfg, &device_infos, false).err();
+        let err = m
+            .cc_check_encryption(&tfcfg, &dcfg, &device_infos, false)
+            .err();
         assert!(
             err.as_ref() == Some(&*crate::ERR_ENCRYPTION_PASSWORD),
             "Testcase {i}: Expected error {}, got {err:?}",
@@ -3683,16 +4030,31 @@ fn test_cc_folder_not_running() {
 
     // A connection can happen before all the folders are started.
     let (cc, _) = m.generate_cluster_config(*DEVICE1);
-    assert_eq!(cc.folders.len(), 1, "Expected 1 folder in CC, got {}", cc.folders.len());
+    assert_eq!(
+        cc.folders.len(),
+        1,
+        "Expected 1 folder in CC, got {}",
+        cc.folders.len()
+    );
     let folder = &cc.folders[0];
-    assert_eq!(folder.id, fcfg.id, "Expected folder {}, got {}", fcfg.id, folder.id);
-    assert_eq!(folder.devices.len(), 2, "Expected 2 devices in CC, got {}", folder.devices.len());
+    assert_eq!(
+        folder.id, fcfg.id,
+        "Expected folder {}, got {}",
+        fcfg.id, folder.id
+    );
+    assert_eq!(
+        folder.devices.len(),
+        2,
+        "Expected 2 devices in CC, got {}",
+        folder.devices.len()
+    );
     let mut local = &folder.devices[1];
     if local.id != *MY_ID {
         local = &folder.devices[0];
     }
     assert!(
-        !(folder.stop_reason != protocol::FOLDER_STOP_REASON_PAUSED && local.index_id == protocol::IndexID(0)),
+        !(folder.stop_reason != protocol::FOLDER_STOP_REASON_PAUSED
+            && local.index_id == protocol::IndexID(0)),
         "Folder isn't paused, but index-id is zero"
     );
 }
@@ -3711,7 +4073,10 @@ fn test_pending_folder() {
         label: pfolder.to_string(),
         ..Default::default()
     };
-    must(m.observed.add_or_update_pending_folder(pfolder, &of, *DEVICE2));
+    must(
+        m.observed
+            .add_or_update_pending_folder(pfolder, &of, *DEVICE2),
+    );
     let device_folders = must_v(m.pending_folders(protocol::EMPTY_DEVICE_ID));
     let pf = device_folders
         .get(pfolder)
@@ -3731,7 +4096,10 @@ fn test_pending_folder() {
         "AIBAEAQ-CAIBAEC-AQCAIBA-EAQCAIA-BAEAQCA-IBAEAQC-CAIBAEA-QCAIBA7",
     ));
     crate::testutils_test::set_device(&*w, dev(device3));
-    must(m.observed.add_or_update_pending_folder(pfolder, &of, device3));
+    must(
+        m.observed
+            .add_or_update_pending_folder(pfolder, &of, device3),
+    );
     let device_folders = must_v(m.pending_folders(*DEVICE2));
     let pf = device_folders
         .get(pfolder)
@@ -3790,7 +4158,10 @@ fn deleted_not_locally_changed(ft: config::FolderType) {
     must(m.scan_folder(&fcfg.id));
 
     let fi = must_v(m.current_folder_file(&fcfg.id, name)).expect("File hasn't been added");
-    assert!(fi.is_receive_only_changed(), "File isn't receive-only-changed");
+    assert!(
+        fi.is_receive_only_changed(),
+        "File isn't receive-only-changed"
+    );
 
     must(tfs.remove(name));
     must(m.scan_folder(&fcfg.id));
@@ -3825,7 +4196,12 @@ impl fs::Filesystem for ModtimeTruncatingFS {
     fn lchown(&self, name: &str, uid: &str, gid: &str) -> Result<(), Error> {
         self.filesystem.lchown(name, uid, gid)
     }
-    fn chtimes(&self, name: &str, atime: go::time::Time, mtime: go::time::Time) -> Result<(), Error> {
+    fn chtimes(
+        &self,
+        name: &str,
+        atime: go::time::Time,
+        mtime: go::time::Time,
+    ) -> Result<(), Error> {
         self.filesystem.chtimes(name, atime, mtime)
     }
     fn create(&self, name: &str) -> Result<Arc<dyn fs::File>, Error> {
@@ -3854,7 +4230,12 @@ impl fs::Filesystem for ModtimeTruncatingFS {
     fn open(&self, name: &str) -> Result<Arc<dyn fs::File>, Error> {
         self.filesystem.open(name)
     }
-    fn open_file(&self, name: &str, flags: i64, mode: fs::FileMode) -> Result<Arc<dyn fs::File>, Error> {
+    fn open_file(
+        &self,
+        name: &str,
+        flags: i64,
+        mode: fs::FileMode,
+    ) -> Result<Arc<dyn fs::File>, Error> {
         self.filesystem.open_file(name, flags, mode)
     }
     fn read_symlink(&self, name: &str) -> Result<String, Error> {
@@ -4043,7 +4424,10 @@ fn test_index_for_a_folder_without_an_index_handler() {
                 ..Default::default()
             },
         );
-        assert!(res.is_ok(), "Index for {folder} folder: {res:?}, want dropped");
+        assert!(
+            res.is_ok(),
+            "Index for {folder} folder: {res:?}, want dropped"
+        );
         let res = m.index_update(
             &conn,
             protocol::IndexUpdate {
@@ -4051,7 +4435,10 @@ fn test_index_for_a_folder_without_an_index_handler() {
                 ..Default::default()
             },
         );
-        assert!(res.is_ok(), "IndexUpdate for {folder} folder: {res:?}, want dropped");
+        assert!(
+            res.is_ok(),
+            "IndexUpdate for {folder} folder: {res:?}, want dropped"
+        );
     }
     let res = m.index(
         &conn,

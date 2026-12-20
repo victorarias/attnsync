@@ -96,7 +96,10 @@ fn test_index_for_a_folder_the_receiver_removed_keeps_the_connection() {
     let (a_id, b_id) = (protocol::new_device_id(b"a"), protocol::new_device_id(b"b"));
     let (a_cfg, a_root) = configuration(&t, a_id, b_id);
     let (b_cfg, b_root) = configuration(&t, b_id, a_id);
-    let (a_log, b_log) = (Capture::new(Some(Level::DEBUG)), Capture::new(Some(Level::DEBUG)));
+    let (a_log, b_log) = (
+        Capture::new(Some(Level::DEBUG)),
+        Capture::new(Some(Level::DEBUG)),
+    );
     let a = start(&t, a_cfg, a_id, Some(&a_log.logger()));
     let dropped = LogSignal {
         handler: Arc::new(b_log.clone()),
@@ -104,10 +107,19 @@ fn test_index_for_a_folder_the_receiver_removed_keeps_the_connection() {
         once: Arc::new(Once::new()),
         seen: Arc::new(Done::new()),
     };
-    let b = start(&t, b_cfg.clone(), b_id, Some(&Logger::new(Arc::new(dropped.clone()))));
+    let b = start(
+        &t,
+        b_cfg.clone(),
+        b_id,
+        Some(&Logger::new(Arc::new(dropped.clone()))),
+    );
     let dump_logs = (a_log.clone(), b_log.clone());
     go::defer!(if std::thread::panicking() {
-        eprintln!("A log:\n{}\nB log:\n{}", dump_logs.0.string(), dump_logs.1.string());
+        eprintln!(
+            "A log:\n{}\nB log:\n{}",
+            dump_logs.0.string(),
+            dump_logs.1.string()
+        );
     });
     let b_events = b.subscribe(events::ITEM_FINISHED);
     go::defer!(b_events.unsubscribe());

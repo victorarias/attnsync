@@ -61,10 +61,13 @@ impl Versioner for External {
             panic!("bug: attempting to version a symlink");
         }
 
-        slogutil::adapter(Some(&fs::logger(&*self.filesystem))).debugln(&[&"archiving", &file_path]);
+        slogutil::adapter(Some(&fs::logger(&*self.filesystem)))
+            .debugln(&[&"archiving", &file_path]);
 
         if self.command.is_empty() {
-            return Err(errors::new("command is empty, please enter a valid command"));
+            return Err(errors::new(
+                "command is empty, please enter a valid command",
+            ));
         }
 
         let cmd = self.prepare_command(file_path)?;

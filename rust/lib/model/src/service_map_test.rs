@@ -37,8 +37,14 @@ fn test_service_map() {
 
         // Remove them. They should stop.
 
-        assert!(sm.remove(&"d1".to_string()), "SimpleAddRemove: Remove failed");
-        assert!(sm.remove(&"d2".to_string()), "SimpleAddRemove: Remove failed");
+        assert!(
+            sm.remove(&"d1".to_string()),
+            "SimpleAddRemove: Remove failed"
+        );
+        assert!(
+            sm.remove(&"d2".to_string()),
+            "SimpleAddRemove: Remove failed"
+        );
 
         d1.stopped.wait();
         d2.stopped.wait();

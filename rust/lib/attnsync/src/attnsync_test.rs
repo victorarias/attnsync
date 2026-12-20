@@ -55,8 +55,8 @@ impl Drop for T {
 /// The string of an event payload's field: Go's `ev.Data.(map[string]any)[key]`
 /// and `ev.Data.(map[string]string)[key]`.
 pub(crate) fn event_field(ev: &events::Event, key: &str) -> Option<String> {
-    use std::collections::{BTreeMap, HashMap};
     use serde_json::Value;
+    use std::collections::{BTreeMap, HashMap};
     fn json(v: Option<&Value>) -> Option<String> {
         v.and_then(Value::as_str).map(str::to_string)
     }
@@ -93,28 +93,45 @@ fn test_caller_owned_stream_and_memory_ignores() {
     write(&filepath::join(&[&a_root, ".stignore"]), "shared.md\n");
     write(&filepath::join(&[&a_root, "shared.md"]), "hello");
     write(&filepath::join(&[&a_root, "private.md"]), "ignored");
-    a_cfg.folders[0].ignore_patterns.extend(["/private.md".to_string(), "/.stignore".to_string()]);
-    b_cfg.folders[0].ignore_patterns.extend(["/private.md".to_string(), "/.stignore".to_string()]);
+    a_cfg.folders[0]
+        .ignore_patterns
+        .extend(["/private.md".to_string(), "/.stignore".to_string()]);
+    b_cfg.folders[0]
+        .ignore_patterns
+        .extend(["/private.md".to_string(), "/.stignore".to_string()]);
     let a = start(&t, a_cfg.clone(), a_id, None);
     let b = start(&t, b_cfg, b_id, None);
-    let (a_events, b_events) = (a.subscribe(events::ALL_EVENTS), b.subscribe(events::ALL_EVENTS));
+    let (a_events, b_events) = (
+        a.subscribe(events::ALL_EVENTS),
+        b.subscribe(events::ALL_EVENTS),
+    );
     go::defer!(b_events.unsubscribe());
     // Drain A, while waiting on B, so event delivery never depends on a timeout.
     let drained = {
         let a_events = a_events.clone();
         std::thread::spawn(move || for _ in a_events.c().iter() {})
     };
-    write(&filepath::join(&[&a_root, "later-private.md"]), "configured ignore");
-    a_cfg.folders[0].ignore_patterns.push("/later-private.md".to_string());
+    write(
+        &filepath::join(&[&a_root, "later-private.md"]),
+        "configured ignore",
+    );
+    a_cfg.folders[0]
+        .ignore_patterns
+        .push("/later-private.md".to_string());
     a.configure(a_cfg.clone()).unwrap();
     let mut invalid = a_cfg.copy();
     invalid.folders[0].ignore_patterns = vec!["foo\n#include outside".to_string()];
-    assert!(a.configure(invalid).is_err(), "included disk file through Configure");
+    assert!(
+        a.configure(invalid).is_err(),
+        "included disk file through Configure"
+    );
     let (left, right) = UnixStream::pair().unwrap();
     let (conn_ctx, cancel) = context::with_cancel(&context::background());
     let ended = serve_pair(&a, left, b_id, &b, right, a_id, &conn_ctx);
     for event in b_events.c().iter() {
-        if event.r#type == events::ITEM_FINISHED && event_field(&event, "item").as_deref() == Some("shared.md") {
+        if event.r#type == events::ITEM_FINISHED
+            && event_field(&event, "item").as_deref() == Some("shared.md")
+        {
             break;
         }
     }
@@ -130,12 +147,24 @@ fn test_caller_owned_stream_and_memory_ignores() {
             "{what}: {err:?}"
         );
     };
-    not_exist(filepath::join(&[&b_root, "private.md"]), "ignored file arrived");
-    not_exist(filepath::join(&[&b_root, "later-private.md"]), "configured ignore arrived");
+    not_exist(
+        filepath::join(&[&b_root, "private.md"]),
+        "ignored file arrived",
+    );
+    not_exist(
+        filepath::join(&[&b_root, "later-private.md"]),
+        "configured ignore arrived",
+    );
     for root in [&a_root, &b_root] {
-        not_exist(filepath::join(&[root, ".stfolder"]), "default marker created");
+        not_exist(
+            filepath::join(&[root, ".stfolder"]),
+            "default marker created",
+        );
     }
-    not_exist(filepath::join(&[&b_root, ".stignore"]), "disk ignores created");
+    not_exist(
+        filepath::join(&[&b_root, ".stignore"]),
+        "disk ignores created",
+    );
     cancel.cancel();
     for e in ended {
         let _ = e.join();
@@ -170,18 +199,28 @@ fn test_unknown_peer_and_cancelled_hello() {
     let (cfg, _) = configuration(&t, id, peer);
     let engine = start(&t, cfg, id, None);
     let (a, mut b) = UnixStream::pair().unwrap();
-    let err = engine.serve_conn(&context::background(), a, protocol::new_device_id(b"unknown"));
+    let err = engine.serve_conn(
+        &context::background(),
+        a,
+        protocol::new_device_id(b"unknown"),
+    );
     assert!(
         matches!(&err, Err(e) if e.to_string().contains("unknown peer")),
         "unknown peer: {err:?}"
     );
     let read = b.read(&mut [0u8; 1]);
-    assert!(matches!(read, Ok(0)), "refused connection remains open: {read:?}");
+    assert!(
+        matches!(read, Ok(0)),
+        "refused connection remains open: {read:?}"
+    );
     drop(b);
     let (a, _b) = UnixStream::pair().unwrap();
     let (ctx, cancel) = context::with_cancel(&context::background());
     cancel.cancel();
-    assert!(engine.serve_conn(&ctx, a, peer).is_err(), "cancelled hello succeeded");
+    assert!(
+        engine.serve_conn(&ctx, a, peer).is_err(),
+        "cancelled hello succeeded"
+    );
 }
 
 #[test]
@@ -203,7 +242,11 @@ fn test_reject_include_before_opening_state() {
     );
 }
 
-pub(crate) fn configuration(t: &T, id: DeviceID, peer: DeviceID) -> (config::Configuration, String) {
+pub(crate) fn configuration(
+    t: &T,
+    id: DeviceID,
+    peer: DeviceID,
+) -> (config::Configuration, String) {
     let root = t.temp_dir();
     write(&filepath::join(&[&root, ".attn/notebook-sync"]), "");
     let mut cfg = crate::configuration(id);
@@ -227,7 +270,12 @@ pub(crate) fn configuration(t: &T, id: DeviceID, peer: DeviceID) -> (config::Con
     (cfg, root)
 }
 
-pub(crate) fn start(t: &T, cfg: config::Configuration, id: DeviceID, logger: Option<&Logger>) -> Arc<Engine> {
+pub(crate) fn start(
+    t: &T,
+    cfg: config::Configuration,
+    id: DeviceID,
+    logger: Option<&Logger>,
+) -> Arc<Engine> {
     let engine = crate::new(&filepath::join(&[&t.temp_dir(), "index"]), cfg, id, logger)
         .unwrap_or_else(|err| panic!("{err}"));
     let (ctx, cancel) = context::with_cancel(&context::background());
@@ -281,7 +329,11 @@ impl Capture {
 fn format_attr(out: &mut String, prefix: &str, a: &Attr) {
     let value = a.value.resolve();
     if value.kind() == slog::Kind::Group {
-        let prefix = if a.key.is_empty() { prefix.to_string() } else { format!("{prefix}{}.", a.key) };
+        let prefix = if a.key.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}{}.", a.key)
+        };
         for a in value.as_group() {
             format_attr(out, &prefix, a);
         }
@@ -313,7 +365,11 @@ impl Handler for Capture {
     fn with_attrs(&self, attrs: Vec<Attr>) -> Arc<dyn Handler> {
         let prefix: String = self.groups.iter().map(|g| format!("{g}.")).collect();
         let mut c = self.clone();
-        c.attrs.extend(attrs.into_iter().map(|a| Attr::new(format!("{prefix}{}", a.key), a.value)));
+        c.attrs.extend(
+            attrs
+                .into_iter()
+                .map(|a| Attr::new(format!("{prefix}{}", a.key), a.value)),
+        );
         Arc::new(c)
     }
 
@@ -352,7 +408,13 @@ fn test_configure_after_shutdown() {
     let t = T::default();
     let (id, peer) = (protocol::new_device_id(b"a"), protocol::new_device_id(b"b"));
     let (cfg, _) = configuration(&t, id, peer);
-    let engine = crate::new(&filepath::join(&[&t.temp_dir(), "index"]), cfg.clone(), id, None).unwrap();
+    let engine = crate::new(
+        &filepath::join(&[&t.temp_dir(), "index"]),
+        cfg.clone(),
+        id,
+        None,
+    )
+    .unwrap();
     let (ctx, cancel) = context::with_cancel(&context::background());
     let done = {
         let engine = engine.clone();
@@ -361,7 +423,10 @@ fn test_configure_after_shutdown() {
     let _ = engine.ready().recv();
     cancel.cancel();
     let _ = done.join();
-    assert!(engine.configure(cfg).is_err(), "stopped engine accepted configuration");
+    assert!(
+        engine.configure(cfg).is_err(),
+        "stopped engine accepted configuration"
+    );
 }
 
 #[test]
@@ -417,7 +482,10 @@ fn test_snapshot_distinguishes_an_empty_scan_from_an_unknown_folder_and_keeps_er
         }
     };
     let failed = wait(&|s| s.error.is_some());
-    assert!(!failed.scan_complete, "missing marker counted as a completed scan");
+    assert!(
+        !failed.scan_complete,
+        "missing marker counted as a completed scan"
+    );
     let restart_folder = |cfg: &mut config::Configuration| {
         cfg.folders[0].paused = true;
         engine.configure(cfg.clone()).unwrap();
@@ -447,7 +515,8 @@ fn test_snapshot_distinguishes_an_empty_scan_from_an_unknown_folder_and_keeps_er
     restart_folder(&mut cfg);
     let failure = wait(&|s| !s.errors.is_empty());
     assert!(
-        failure.errors[0].path == "blocked.md" && failure.errors[0].err.contains("permission denied"),
+        failure.errors[0].path == "blocked.md"
+            && failure.errors[0].err.contains("permission denied"),
         "file error missing its reason: {failure:?}"
     );
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -479,7 +548,9 @@ fn test_subscription_cancellation_before_serve_and_after_shutdown() {
         std::thread::spawn(move || engine.serve(&serving))
     };
     let _ = engine.ready().recv();
-    let sub = engine.subscribe_context(&serving, events::ALL_EVENTS).unwrap();
+    let sub = engine
+        .subscribe_context(&serving, events::ALL_EVENTS)
+        .unwrap();
     stop.cancel();
     if let Err(err) = ended.join().unwrap()
         && !errors::is(&err, &context::CANCELED)

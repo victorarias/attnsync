@@ -13,7 +13,15 @@ use std::process::Command;
 #[test]
 fn test_import_links_no_metrics_library() {
     let output = Command::new(env!("CARGO"))
-        .args(["tree", "-e", "normal", "--prefix", "none", "-p", "st-attnsync"])
+        .args([
+            "tree",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "-p",
+            "st-attnsync",
+        ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo tree");

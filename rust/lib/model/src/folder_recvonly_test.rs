@@ -6,8 +6,8 @@ use std::time::Duration;
 use go::chan::{after, select};
 use go::context::{CancelFunc, Context};
 use protocol::{
-    Counter, FILE_INFO_TYPE_DIRECTORY, FILE_INFO_TYPE_FILE, FileInfo, LOCAL_DEVICE_ID,
-    Model as _, ShortID, Vector,
+    Counter, FILE_INFO_TYPE_DIRECTORY, FILE_INFO_TYPE_FILE, FileInfo, LOCAL_DEVICE_ID, Model as _,
+    ShortID, Vector,
 };
 
 use crate::Model as _;
@@ -53,7 +53,12 @@ fn test_recv_only_revert_deletes() {
         must(ffs.mkdir_all(dir, fs::FileMode(0o755)));
     }
     write_file_perm(&ffs, "ignDir/ignFile", b"hello\n", fs::FileMode(0o644));
-    write_file_perm(&ffs, "unknownDir/unknownFile", b"hello\n", fs::FileMode(0o644));
+    write_file_perm(
+        &ffs,
+        "unknownDir/unknownFile",
+        b"hello\n",
+        fs::FileMode(0o644),
+    );
     must(f.folder().ignores.parse_memory(&["ignDir".to_string()]));
 
     let known_files = setup_known_files(&t, &ffs, b"hello\n");
@@ -503,7 +508,11 @@ fn test_recv_only_revert_own_id() {
         .unix() as u64;
 
     // Monitor the outcome
-    let sub = f.folder().state_tracker.ev_logger.subscribe(events::LOCAL_INDEX_UPDATED);
+    let sub = f
+        .folder()
+        .state_tracker
+        .ev_logger
+        .subscribe(events::LOCAL_INDEX_UPDATED);
     go::defer!(sub.unsubscribe());
     let (ctx, cancel) = go::context::with_cancel(&t.context());
     go::defer!(cancel.cancel());
@@ -595,7 +604,12 @@ fn test_recv_only_local_change_does_not_cause_conflict() {
 
     // Modify the file
 
-    write_file_perm(&ffs, "knownDir/knownFile", b"change1\n", fs::FileMode(0o644));
+    write_file_perm(
+        &ffs,
+        "knownDir/knownFile",
+        b"change1\n",
+        fs::FileMode(0o644),
+    );
 
     must(m.scan_folder("ro"));
 
@@ -608,7 +622,12 @@ fn test_recv_only_local_change_does_not_cause_conflict() {
     // This is a regression test: Previously on scan the file version was changed to conflict with the global
     // version, thus being needed and creating a conflict copy on next pull.
 
-    write_file_perm(&ffs, "knownDir/knownFile", b"change2\n", fs::FileMode(0o644));
+    write_file_perm(
+        &ffs,
+        "knownDir/knownFile",
+        b"change2\n",
+        fs::FileMode(0o644),
+    );
 
     must(m.scan_folder("ro"));
 
@@ -707,7 +726,10 @@ fn setup_ro_folder(t: &T) -> (Arc<TestModel>, Arc<ReceiveOnlyFolder>, CancelFunc
     must(m.scan_folder("ro"));
 
     let _st = m.mut_.read();
-    let r = m.folder_runners.get(&"ro".to_string()).expect("ro folder runner");
+    let r = m
+        .folder_runners
+        .get(&"ro".to_string())
+        .expect("ro folder runner");
     let f = runner_as::<ReceiveOnlyFolder>(r);
 
     (m.clone(), f, cancel)

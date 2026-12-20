@@ -45,10 +45,22 @@ pub(crate) fn new_staggered(cfg: &config::FolderConfiguration) -> Staggered {
         folder_fs: cfg.filesystem(&[]),
         versions_fs,
         interval: [
-            Interval { step: 30, end: 60 * 60 },                     // first hour -> 30 sec between versions
-            Interval { step: 60 * 60, end: 24 * 60 * 60 },           // next day -> 1 h between versions
-            Interval { step: 24 * 60 * 60, end: 30 * 24 * 60 * 60 }, // next 30 days -> 1 day between versions
-            Interval { step: 7 * 24 * 60 * 60, end: max_age },       // next year -> 1 week between versions
+            Interval {
+                step: 30,
+                end: 60 * 60,
+            }, // first hour -> 30 sec between versions
+            Interval {
+                step: 60 * 60,
+                end: 24 * 60 * 60,
+            }, // next day -> 1 h between versions
+            Interval {
+                step: 24 * 60 * 60,
+                end: 30 * 24 * 60 * 60,
+            }, // next 30 days -> 1 day between versions
+            Interval {
+                step: 7 * 24 * 60 * 60,
+                end: max_age,
+            }, // next year -> 1 week between versions
         ],
         copy_range_method: cfg.copy_range_method.to_fs(),
     };

@@ -21,8 +21,16 @@ fn test_tagged_filename() {
         ["foo/bar.baz", "tag", "foo/bar~tag.baz"],
         ["bar.baz", "tag", "bar~tag.baz"],
         ["bar", "tag", "bar~tag"],
-        ["~$ufheft2.docx", "20140612-200554", "~$ufheft2~20140612-200554.docx"],
-        ["alle~4.mgz", "20141106-094415", "alle~4~20141106-094415.mgz"],
+        [
+            "~$ufheft2.docx",
+            "20140612-200554",
+            "~$ufheft2~20140612-200554.docx",
+        ],
+        [
+            "alle~4.mgz",
+            "20141106-094415",
+            "alle~4~20141106-094415.mgz",
+        ],
         // Parsing test only
         ["", "tag-only", "foo/bar.baz~tag-only"],
         ["", "tag-only", "bar.baz~tag-only"],
@@ -124,14 +132,24 @@ fn path_tildes_child() {
     // Check that there are no entries in the folder directory; this is
     // specifically to check that there is no directory named "~" there.
     let mut names = fs.dir_names(".").unwrap();
-    assert_eq!(names.len(), 0, "found {} files in folder dir, want 0", names.len());
+    assert_eq!(
+        names.len(),
+        0,
+        "found {} files in folder dir, want 0",
+        names.len()
+    );
 
     // Check that the versions directory contains one file that begins with
     // our test path.
     for de in std::fs::read_dir(format!("{home}/versions")).unwrap() {
         names.push(de.unwrap().file_name().to_string_lossy().into_owned());
     }
-    assert_eq!(names.len(), 1, "found {} files in versions dir, want 1", names.len());
+    assert_eq!(
+        names.len(),
+        1,
+        "found {} files in versions dir, want 1",
+        names.len()
+    );
     assert!(
         names[0].starts_with(TEST_PATH),
         "found versioned file {:?}, want one that begins with {:?}",
@@ -160,16 +178,22 @@ fn test_archive_folders_creation_permission() {
     let folder1_versions_path = format!("{versions_dir}/folder1");
     std::fs::create_dir(&folder1_path).unwrap();
     // chmod incase umask changes the create permissions
-    std::fs::set_permissions(&folder1_path, std::fs::Permissions::from_mode(folder1_perms))
-        .unwrap();
+    std::fs::set_permissions(
+        &folder1_path,
+        std::fs::Permissions::from_mode(folder1_perms),
+    )
+    .unwrap();
 
     let folder2_path = format!("{folder1_path}/földer2");
     let folder2_versions_path = format!("{folder1_versions_path}/földer2");
     let folder2_perms = 0o744;
     std::fs::create_dir(&folder2_path).unwrap();
     // chmod incase umask changes the create permissions
-    std::fs::set_permissions(&folder2_path, std::fs::Permissions::from_mode(folder2_perms))
-        .unwrap();
+    std::fs::set_permissions(
+        &folder2_path,
+        std::fs::Permissions::from_mode(folder2_perms),
+    )
+    .unwrap();
 
     // create a file
     let file_path = "folder1/földer2/testFile";
@@ -179,8 +203,16 @@ fn test_archive_folders_creation_permission() {
     let check = || {
         // check permissions of the created version folders
         let perm = |p: &str| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(perm(&folder1_versions_path), folder1_perms, "folder1 permissions");
-        assert_eq!(perm(&folder2_versions_path), folder2_perms, "földer2 permissions");
+        assert_eq!(
+            perm(&folder1_versions_path),
+            folder1_perms,
+            "folder1 permissions"
+        );
+        assert_eq!(
+            perm(&folder2_versions_path),
+            folder2_perms,
+            "földer2 permissions"
+        );
     };
 
     v.archive(file_path).unwrap();
@@ -218,7 +250,12 @@ fn test_dup_dir_tree_write_permissions() {
     // the user
     for (path, want) in [("foo", 0o744), ("foo/bar", 0o755), ("foo/bar/baz", 0o700)] {
         let info = dst_fs.lstat(path).unwrap();
-        assert_eq!(info.mode(), fs::FileMode(want), "{path}: 0o{:o}", info.mode().0);
+        assert_eq!(
+            info.mode(),
+            fs::FileMode(want),
+            "{path}: 0o{:o}",
+            info.mode().0
+        );
     }
 }
 
@@ -242,5 +279,10 @@ fn test_dup_dir_fast_path() {
     // differs from what would have been created by the duplication of the
     // 0o000 dir in the src, because it already existed.)
     let info = dst_fs.lstat("foo/bar/baz").unwrap();
-    assert_eq!(info.mode(), fs::FileMode(0o755), "foo/bar/baz: 0o{:o}", info.mode().0);
+    assert_eq!(
+        info.mode(),
+        fs::FileMode(0o755),
+        "foo/bar/baz: 0o{:o}",
+        info.mode().0
+    );
 }

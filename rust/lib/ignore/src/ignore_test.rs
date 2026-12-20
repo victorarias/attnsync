@@ -7,7 +7,9 @@ use std::time::Duration;
 use fs::{FileMode, Filesystem};
 use go::errors::Error;
 
-use crate::ignore::{self, DEFAULT_ESCAPE_CHAR, Matcher, is_parse_error, native_unicode_norm, parse_line};
+use crate::ignore::{
+    self, DEFAULT_ESCAPE_CHAR, Matcher, is_parse_error, native_unicode_norm, parse_line,
+};
 
 const ESCAPE_PREFIX: &str = "#escape";
 const ESCAPE_PREFIX_EQUAL: &str = "#escape=";
@@ -83,7 +85,11 @@ fn test_ignore() {
 
     for (i, (f, r)) in tests.iter().enumerate() {
         let res = pats.match_(f);
-        assert_eq!(res.is_ignored(), *r, "Incorrect ignoreFile() #{i} ({f}); E: {r}, A: {res}");
+        assert_eq!(
+            res.is_ignored(),
+            *r,
+            "Incorrect ignoreFile() #{i} ({f}); E: {r}, A: {res}"
+        );
     }
 }
 
@@ -117,7 +123,11 @@ fn test_excludes() {
 
     for (f, r) in tests {
         let res = pats.match_(f);
-        assert_eq!(res.is_ignored(), *r, "Incorrect match for {f}: {res} != {r}");
+        assert_eq!(
+            res.is_ignored(),
+            *r,
+            "Incorrect match for {f}: {res} != {r}"
+        );
     }
 }
 
@@ -197,13 +207,26 @@ fn test_deletables() {
 fn test_bad_patterns() {
     let test_fs = new_test_fs();
 
-    let bad_patterns = ["[", "/[", "**/[", "#include nonexistent", "#include .stignore"];
+    let bad_patterns = [
+        "[",
+        "/[",
+        "**/[",
+        "#include nonexistent",
+        "#include .stignore",
+    ];
 
     for pat in bad_patterns {
-        let err = parse(&new(&test_fs), pat, ".stignore").expect_err(&format!("No error for pattern {pat:?}"));
-        assert!(is_parse_error(&err), "Should have been a parse error: {err}");
+        let err = parse(&new(&test_fs), pat, ".stignore")
+            .expect_err(&format!("No error for pattern {pat:?}"));
+        assert!(
+            is_parse_error(&err),
+            "Should have been a parse error: {err}"
+        );
         if pat.starts_with("#include") {
-            assert!(!fs::is_not_exist(&err), "Includes should not toss a regular isNotExist error");
+            assert!(
+                !fs::is_not_exist(&err),
+                "Includes should not toss a regular isNotExist error"
+            );
         }
     }
 }
@@ -225,11 +248,17 @@ fn test_case_sensitivity() {
     }
 
     for tc in matches {
-        assert!(ign.match_(tc).is_ignored(), "Incorrect match for {tc:?}: should be matched");
+        assert!(
+            ign.match_(tc).is_ignored(),
+            "Incorrect match for {tc:?}: should be matched"
+        );
     }
 
     for tc in dont_match {
-        assert!(!ign.match_(tc).is_ignored(), "Incorrect match for {tc:?}: should not be matched");
+        assert!(
+            !ign.match_(tc).is_ignored(),
+            "Incorrect match for {tc:?}: should not be matched"
+        );
     }
 }
 
@@ -265,7 +294,11 @@ fn test_negated_globstar_only() {
 
 #[test]
 fn test_cache_reload() {
-    let fs = fs::new_filesystem(&fs::FILESYSTEM_TYPE_FAKE, &format!("{}?content=true", rand::string(32)), &[]);
+    let fs = fs::new_filesystem(
+        &fs::FILESYSTEM_TYPE_FAKE,
+        &format!("{}?content=true", rand::string(32)),
+        &[],
+    );
 
     let fd = osutil::temp_file(&*fs, "", "").unwrap();
 
@@ -281,8 +314,14 @@ fn test_cache_reload() {
 
     // Verify that both are ignored
 
-    assert!(pats.match_("f1").is_ignored(), "Unexpected non-match for f1");
-    assert!(pats.match_("f2").is_ignored(), "Unexpected non-match for f2");
+    assert!(
+        pats.match_("f1").is_ignored(),
+        "Unexpected non-match for f1"
+    );
+    assert!(
+        pats.match_("f2").is_ignored(),
+        "Unexpected non-match for f2"
+    );
     assert!(!pats.match_("f3").is_ignored(), "Unexpected match for f3");
 
     // Rewrite file to match f1 and f3
@@ -298,9 +337,15 @@ fn test_cache_reload() {
 
     // Verify that the new patterns are in effect
 
-    assert!(pats.match_("f1").is_ignored(), "Unexpected non-match for f1");
+    assert!(
+        pats.match_("f1").is_ignored(),
+        "Unexpected non-match for f1"
+    );
     assert!(!pats.match_("f2").is_ignored(), "Unexpected match for f2");
-    assert!(pats.match_("f3").is_ignored(), "Unexpected non-match for f3");
+    assert!(
+        pats.match_("f3").is_ignored(),
+        "Unexpected non-match for f3"
+    );
 }
 
 #[test]
@@ -365,7 +410,10 @@ fn test_hash_of_empty() {
         second_hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "second hash is not hash of empty string"
     );
-    assert!(p1.lock().patterns.is_empty(), "there are more than zero patterns");
+    assert!(
+        p1.lock().patterns.is_empty(),
+        "there are more than zero patterns"
+    );
 }
 
 #[test]
@@ -437,7 +485,12 @@ fn test_commas() {
     ];
 
     for (name, m) in tests {
-        assert_eq!(pats.match_(name).is_ignored(), *m, "Match of {name} was {}, should be {m}", !m);
+        assert_eq!(
+            pats.match_(name).is_ignored(),
+            *m,
+            "Match of {name} was {}, should be {m}",
+            !m
+        );
     }
 }
 
@@ -468,10 +521,20 @@ fn test_issue3164() {
         "(?d)(?i)bar/**",
     ];
 
-    assert_eq!(expanded.len(), expected.len(), "Unmatched count: {} != {}", expanded.len(), expected.len());
+    assert_eq!(
+        expanded.len(),
+        expected.len(),
+        "Unmatched count: {} != {}",
+        expanded.len(),
+        expected.len()
+    );
 
     for i in 0..expanded.len() {
-        assert_eq!(expanded[i], expected[i], "Pattern {i} does not match: {} != {}", expanded[i], expected[i]);
+        assert_eq!(
+            expanded[i], expected[i],
+            "Pattern {i} does not match: {} != {}",
+            expanded[i], expected[i]
+        );
     }
 }
 
@@ -489,7 +552,10 @@ fn test_issue3174() {
     // The pattern above is normalized when parsing, and in order for this
     // string to match the pattern, it needs to use the same normalization. And
     // Go always uses NFC regardless of OS, while we use NFD on macos.
-    assert!(pats.match_(&native_unicode_norm("åäö")).is_ignored(), "Should match");
+    assert!(
+        pats.match_(&native_unicode_norm("åäö")).is_ignored(),
+        "Should match"
+    );
 }
 
 #[test]
@@ -503,14 +569,20 @@ fn test_issue3639() {
 
     parse(&pats, stignore, ".stignore").unwrap();
 
-    assert!(pats.match_("foo/bar").is_ignored(), "Should match 'foo/bar'");
+    assert!(
+        pats.match_("foo/bar").is_ignored(),
+        "Should match 'foo/bar'"
+    );
     assert!(!pats.match_("foo").is_ignored(), "Should not match 'foo'");
 }
 
 fn check_matches(pats: &Matcher, testcases: &[(&str, bool)]) {
     for (file, matches) in testcases {
         let res = pats.match_(file).is_ignored();
-        assert_eq!(res, *matches, "Matches({file:?}) == {res}, expected {matches}");
+        assert_eq!(
+            res, *matches,
+            "Matches({file:?}) == {res}, expected {matches}"
+        );
     }
 }
 
@@ -601,9 +673,19 @@ fn test_lines() {
     let expected_lines = ["", "#include excludes", "", "!/a", "/*", "!/a", ""];
 
     let lines = pats.lines();
-    assert_eq!(lines.len(), expected_lines.len(), "len(Lines()) == {}, expected {}", lines.len(), expected_lines.len());
+    assert_eq!(
+        lines.len(),
+        expected_lines.len(),
+        "len(Lines()) == {}, expected {}",
+        lines.len(),
+        expected_lines.len()
+    );
     for i in 0..lines.len() {
-        assert_eq!(lines[i], expected_lines[i], "Lines()[{i}] == {}, expected {}", lines[i], expected_lines[i]);
+        assert_eq!(
+            lines[i], expected_lines[i],
+            "Lines()[{i}] == {}, expected {}",
+            lines[i], expected_lines[i]
+        );
     }
 }
 
@@ -663,14 +745,20 @@ fn test_issue4689() {
     parse(&pats, stignore, ".stignore").unwrap();
 
     let lines = pats.lines();
-    assert!(lines.len() == 1 && lines[0] == "// orig", "wrong lines parsing original comment:\n{lines:?}");
+    assert!(
+        lines.len() == 1 && lines[0] == "// orig",
+        "wrong lines parsing original comment:\n{lines:?}"
+    );
 
     let stignore = "// new";
 
     parse(&pats, stignore, ".stignore").unwrap();
 
     let lines = pats.lines();
-    assert!(lines.len() == 1 && lines[0] == "// new", "wrong lines parsing changed comment:\n{lines:?}");
+    assert!(
+        lines.len() == 1 && lines[0] == "// new",
+        "wrong lines parsing changed comment:\n{lines:?}"
+    );
 }
 
 #[test]
@@ -691,7 +779,10 @@ fn test_issue4901() {
     for _ in 0..2 {
         let err = pats.load(".stignore").expect_err("expected an error");
         assert!(err != *fs::ERR_NOT_EXIST, "unexpected error type: {err}");
-        assert!(is_parse_error(&err), "failure to load included file should be a parse error");
+        assert!(
+            is_parse_error(&err),
+            "failure to load included file should be a parse error"
+        );
     }
 
     let fd = pats.fs.create("unicorn-lazor-death").unwrap();
@@ -715,7 +806,10 @@ fn test_issue5009() {
 	i*2
 	";
     parse(&pats, stignore, ".stignore").unwrap();
-    assert!(pats.match_("ign2").can_skip_dir(), "CanSkipDir should be true without excludes");
+    assert!(
+        pats.match_("ign2").can_skip_dir(),
+        "CanSkipDir should be true without excludes"
+    );
 
     let stignore = "
 	!iex2
@@ -727,7 +821,10 @@ fn test_issue5009() {
 
     parse(&pats, stignore, ".stignore").unwrap();
 
-    assert!(!pats.match_("ign2").can_skip_dir(), "CanSkipDir should not be true with excludes");
+    assert!(
+        !pats.match_("ign2").can_skip_dir(),
+        "CanSkipDir should not be true with excludes"
+    );
 }
 
 #[test]
@@ -743,7 +840,11 @@ fn test_special_chars() {
 (?i)/System Volume Information";
     parse(&pats, stignore, ".stignore").unwrap();
 
-    let cases = ["#nosync", "$RECYCLE.BIN", "$RECYCLE.BIN/S-1-5-18/desktop.ini"];
+    let cases = [
+        "#nosync",
+        "$RECYCLE.BIN",
+        "$RECYCLE.BIN/S-1-5-18/desktop.ini",
+    ];
 
     for c in cases {
         assert!(pats.match_(c).is_ignored(), "{c:?} should be ignored");
@@ -777,11 +878,20 @@ fn test_partial_include_line() {
 
     let pats = new(&test_fs);
 
-    let cases = ["#include", "#include\n", "#include ", "#include \n", "#include   \n\n\n"];
+    let cases = [
+        "#include",
+        "#include\n",
+        "#include ",
+        "#include \n",
+        "#include   \n\n\n",
+    ];
 
     for tc in cases {
         let err = parse(&pats, tc, ".stignore").expect_err("should error out");
-        assert!(is_parse_error(&err), "failure to load included file should be a parse error");
+        assert!(
+            is_parse_error(&err),
+            "failure to load included file should be a parse error"
+        );
     }
 }
 
@@ -813,7 +923,10 @@ fn test_skip_ignored_dirs() {
         let pats = parse_line(pattern).unwrap();
         for pat in pats {
             let got = pat.allows_skipping_ignored_dirs();
-            assert_eq!(got, *expected, "Pattern \"{pat}\": got {got}, expected {expected}");
+            assert_eq!(
+                got, *expected,
+                "Pattern \"{pat}\": got {got}, expected {expected}"
+            );
         }
     }
 
@@ -826,14 +939,20 @@ fn test_skip_ignored_dirs() {
 	*
 	";
     parse(&pats, stignore, ".stignore").unwrap();
-    assert!(pats.match_("whatever").can_skip_dir(), "CanSkipDir should be true");
+    assert!(
+        pats.match_("whatever").can_skip_dir(),
+        "CanSkipDir should be true"
+    );
 
     let stignore = "
 	!/foo/ign*
 	*
 	";
     parse(&pats, stignore, ".stignore").unwrap();
-    assert!(!pats.match_("whatever").can_skip_dir(), "CanSkipDir should be false");
+    assert!(
+        !pats.match_("whatever").can_skip_dir(),
+        "CanSkipDir should be false"
+    );
 }
 
 #[test]
@@ -845,7 +964,8 @@ fn test_empty_patterns() {
 
     for tc in tcs {
         let m = new(&test_fs);
-        let err = parse(&m, tc, ".stignore").expect_err(&format!("Should reject invalid pattern {tc}"));
+        let err =
+            parse(&m, tc, ".stignore").expect_err(&format!("Should reject invalid pattern {tc}"));
         assert!(is_parse_error(&err), "bad pattern should be a parse error");
     }
 }
@@ -1079,7 +1199,10 @@ fn test_escape_override_pipe() {
     for (pattern, match_, want) in pipe_tests() {
         for escape_char in escape_chars {
             tests.push(EscapeTest {
-                pattern: format!("{ESCAPE_PREFIX_EQUAL}{escape_char}\n{}", pattern.replace('|', escape_char)),
+                pattern: format!(
+                    "{ESCAPE_PREFIX_EQUAL}{escape_char}\n{}",
+                    pattern.replace('|', escape_char)
+                ),
                 match_,
                 want,
             });
@@ -1227,7 +1350,12 @@ fn test_escape(tests: &[EscapeTest], no_errors: bool) {
                 panic!("{:?}: err={err} (test {})", test.pattern, i + 1);
             }
         } else {
-            assert!(res.is_err(), "{:?}: got nil, want error (test {})", test.pattern, i + 1);
+            assert!(
+                res.is_err(),
+                "{:?}: got nil, want error (test {})",
+                test.pattern,
+                i + 1
+            );
             continue;
         }
 
@@ -1252,7 +1380,11 @@ fn test_escape(tests: &[EscapeTest], no_errors: bool) {
 #[test]
 fn test_ignore_through_symlink() {
     let dir = tempfile::tempdir().unwrap();
-    let test_fs = fs::new_filesystem(&fs::FILESYSTEM_TYPE_BASIC, dir.path().to_str().unwrap(), &[]);
+    let test_fs = fs::new_filesystem(
+        &fs::FILESYSTEM_TYPE_BASIC,
+        dir.path().to_str().unwrap(),
+        &[],
+    );
 
     // The real ignore file lives under a different name, and .stignore is a
     // symlink pointing at it.
@@ -1263,5 +1395,8 @@ fn test_ignore_through_symlink() {
     pats.load(".stignore").unwrap();
 
     assert!(pats.match_("bfile").is_ignored(), "bfile should be ignored");
-    assert!(!pats.match_("afile").is_ignored(), "afile should not be ignored");
+    assert!(
+        !pats.match_("afile").is_ignored(),
+        "afile should not be ignored"
+    );
 }

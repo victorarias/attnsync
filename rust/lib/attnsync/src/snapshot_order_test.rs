@@ -440,13 +440,29 @@ fn test_snapshot_never_pairs_a_need_with_a_sequence_it_did_not_count() {
     let changes = [
         (
             "the folder records the files it pulled",
-            IndexState { local: 0, peer: 16, need: 16 },
-            IndexState { local: 32, peer: 16, need: 0 },
+            IndexState {
+                local: 0,
+                peer: 16,
+                need: 16,
+            },
+            IndexState {
+                local: 32,
+                peer: 16,
+                need: 0,
+            },
         ),
         (
             "the peer's index arrives",
-            IndexState { local: 0, peer: 0, need: 0 },
-            IndexState { local: 0, peer: 16, need: 16 },
+            IndexState {
+                local: 0,
+                peer: 0,
+                need: 0,
+            },
+            IndexState {
+                local: 0,
+                peer: 16,
+                need: 16,
+            },
         ),
     ];
     let dir = tempfile::tempdir().unwrap();

@@ -122,8 +122,8 @@ fn run(path: &str) -> Result<(), Error> {
             err: Error::from(err),
         })
     })?;
-    let cfg: PeerConfig = serde_json::from_slice(&data)
-        .map_err(|err| errors::new(format!("config: {err}")))?;
+    let cfg: PeerConfig =
+        serde_json::from_slice(&data).map_err(|err| errors::new(format!("config: {err}")))?;
     let id = protocol::device_id_from_string(&cfg.device_id)
         .map_err(|err| go::errorf!(err; "device_id: {}", err))?;
     let other = protocol::device_id_from_string(&cfg.peer_device_id)
@@ -131,7 +131,12 @@ fn run(path: &str) -> Result<(), Error> {
     // attn logs the engine at warn level (internal/daemon/notebook_sync.go).
     let logger = Logger::new(Arc::new(TextHandler::new(Level::WARN)))
         .with(&[go::attr!("peer", cfg.role.clone())]);
-    let engine = attnsync::new(&cfg.index_dir, engine_config(&cfg, id, other), id, Some(&logger))?;
+    let engine = attnsync::new(
+        &cfg.index_dir,
+        engine_config(&cfg, id, other),
+        id,
+        Some(&logger),
+    )?;
     let p = Arc::new(Peer {
         cfg,
         other,
@@ -178,7 +183,10 @@ fn run(path: &str) -> Result<(), Error> {
         let err = Error::from(err);
         return Err(go::errorf!(err; "fd 3: {}", err));
     }
-    p.emit(Line::from([("kind", json!("ready")), ("device_id", json!(id.to_string()))]));
+    p.emit(Line::from([
+        ("kind", json!("ready")),
+        ("device_id", json!(id.to_string())),
+    ]));
     p.serve(conn);
 
     let stdin = std::io::stdin();
@@ -334,7 +342,8 @@ impl Peer {
                     }
                 }
                 cancel.cancel();
-                let mut ended = Line::from([("kind", json!("conn_ended")), ("conn", json!(serial))]);
+                let mut ended =
+                    Line::from([("kind", json!("conn_ended")), ("conn", json!(serial))]);
                 if let Err(err) = err {
                     ended.insert("error", json!(err.to_string()));
                 }
@@ -452,8 +461,9 @@ impl TextHandler {
 /// Go's text handler quotes a value that is empty or holds a space, '=',
 /// '"' or a character that is not printable.
 fn text_value(s: &str) -> String {
-    let needs_quoting =
-        s.is_empty() || s.chars().any(|c| c == ' ' || c == '=' || c == '"' || c.is_control());
+    let needs_quoting = s.is_empty()
+        || s.chars()
+            .any(|c| c == ' ' || c == '=' || c == '"' || c.is_control());
     if needs_quoting {
         go::strconv::quote(s)
     } else {

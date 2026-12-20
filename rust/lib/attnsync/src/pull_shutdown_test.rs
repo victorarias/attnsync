@@ -30,12 +30,24 @@ fn test_shutdown_during_a_pull_leaves_no_background_work() {
     );
     let (mut a_cfg, a_root) = configuration(&t, a_id, b_id);
     let (mut b_cfg, _) = configuration(&t, b_id, a_id);
-    (a_cfg.folders[0].fs_watcher_enabled, b_cfg.folders[0].fs_watcher_enabled) = (false, false);
+    (
+        a_cfg.folders[0].fs_watcher_enabled,
+        b_cfg.folders[0].fs_watcher_enabled,
+    ) = (false, false);
     for i in 0..FILES {
-        write(&filepath::join(&[&a_root, &format!("note-{i:03}.md")]), "note");
+        write(
+            &filepath::join(&[&a_root, &format!("note-{i:03}.md")]),
+            "note",
+        );
     }
     let a = start(&t, a_cfg, a_id, None);
-    let b = crate::new(&filepath::join(&[&t.temp_dir(), "index"]), b_cfg, b_id, None).unwrap();
+    let b = crate::new(
+        &filepath::join(&[&t.temp_dir(), "index"]),
+        b_cfg,
+        b_id,
+        None,
+    )
+    .unwrap();
     let (serving, shutdown) = context::with_cancel(&context::background());
     let stopped = {
         let b = b.clone();

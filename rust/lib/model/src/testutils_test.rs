@@ -154,12 +154,14 @@ fn init() -> Defaults {
     let default_folder_config = new_folder_config_from(&*default_cfg_wrapper);
 
     let fcfg = default_folder_config.clone();
-    if let Ok(waiter) = default_cfg_wrapper.modify(Box::new(move |cfg: &mut config::Configuration| {
-        let dev = new_device_configuration(&cfg.defaults.device, *DEVICE1, "device1");
-        cfg.set_device(dev);
-        cfg.set_folder(fcfg);
-        cfg.options.keep_temporaries_h = 1;
-    })) {
+    if let Ok(waiter) =
+        default_cfg_wrapper.modify(Box::new(move |cfg: &mut config::Configuration| {
+            let dev = new_device_configuration(&cfg.defaults.device, *DEVICE1, "device1");
+            cfg.set_device(dev);
+            cfg.set_folder(fcfg);
+            cfg.options.keep_temporaries_h = 1;
+        }))
+    {
         waiter.wait();
     }
 

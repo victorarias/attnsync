@@ -156,18 +156,33 @@ fn test_real_index_engine() {
     }
     let home = std::env::var("HOME").expect("HOME");
     let attn = filepath::join(&[&home, ".attn"]);
-    let daemon_id = read(&filepath::join(&[&attn, "daemon-id"])).trim().to_string();
+    let daemon_id = read(&filepath::join(&[&attn, "daemon-id"]))
+        .trim()
+        .to_string();
     let enrollment: Enrollment =
         serde_json::from_str(&read(&filepath::join(&[&attn, "enrollment.json"]))).unwrap();
     // A home lists its outposts from attn.db; this check covers an outpost,
     // whose one peer is its home (notebookSyncPeers).
-    assert_eq!(enrollment.role, "outpost", "the check supports an outpost's index");
-    let state: SyncState =
-        serde_json::from_str(&read(&filepath::join(&[&attn, "notebook-sync", "state.json"]))).unwrap();
+    assert_eq!(
+        enrollment.role, "outpost",
+        "the check supports an outpost's index"
+    );
+    let state: SyncState = serde_json::from_str(&read(&filepath::join(&[
+        &attn,
+        "notebook-sync",
+        "state.json",
+    ])))
+    .unwrap();
     assert_eq!(state.folders.len(), 1, "one notebook folder");
     let (folder_id, folder) = state.folders.iter().next().unwrap();
-    assert!(folder.initialized, "the folder is prepared, so attn serves it unpaused");
-    let (id, other) = (notebook_device(&daemon_id), notebook_device(&enrollment.home_daemon_id));
+    assert!(
+        folder.initialized,
+        "the folder is prepared, so attn serves it unpaused"
+    );
+    let (id, other) = (
+        notebook_device(&daemon_id),
+        notebook_device(&enrollment.home_daemon_id),
+    );
 
     let cache = filepath::join(&[&home, ".cache"]);
     std::fs::create_dir_all(&cache).unwrap();
@@ -178,16 +193,27 @@ fn test_real_index_engine() {
     let work = work.path().to_str().unwrap().to_string();
     let at = |name: &str| filepath::join(&[&work, name]);
     let copying = Instant::now();
-    cp(&["-a", &filepath::join(&[&attn, "notebook-sync", "index"]), &at("index-rust")]);
+    cp(&[
+        "-a",
+        &filepath::join(&[&attn, "notebook-sync", "index"]),
+        &at("index-rust"),
+    ]);
     cp(&["-a", "--reflink=always", &folder.root, &at("notebook-rust")]);
     cp(&["-a", &at("index-rust"), &at("index-go")]);
     cp(&["-a", &at("index-rust"), &at("index-probe")]);
-    cp(&["-a", "--reflink=always", &at("notebook-rust"), &at("notebook-go")]);
+    cp(&[
+        "-a",
+        "--reflink=always",
+        &at("notebook-rust"),
+        &at("notebook-go"),
+    ]);
     eprintln!("copied index and folder twice in {:?}", copying.elapsed());
 
     let stored = {
         let probe = sqlite::open(&at("index-probe"), &[]).unwrap();
-        let seq = probe.get_device_sequence(folder_id, protocol::LOCAL_DEVICE_ID).unwrap();
+        let seq = probe
+            .get_device_sequence(folder_id, protocol::LOCAL_DEVICE_ID)
+            .unwrap();
         let _ = probe.close();
         seq
     };
@@ -204,7 +230,13 @@ fn test_real_index_engine() {
 
     let rust_setup = setup("rust");
     let opening = Instant::now();
-    let engine = crate::new(&rust_setup.index_dir, engine_config(&rust_setup, id, other), id, None).unwrap();
+    let engine = crate::new(
+        &rust_setup.index_dir,
+        engine_config(&rust_setup, id, other),
+        id,
+        None,
+    )
+    .unwrap();
     let (ctx, cancel) = context::with_cancel(&context::background());
     let served = {
         let (engine, ctx) = (engine.clone(), ctx.clone());
@@ -221,7 +253,9 @@ fn test_real_index_engine() {
             break s.clone();
         }
         if let Err(err) = sub.c().recv_timeout(FIRST_SCAN_DEADLINE) {
-            panic!("no first scan within {FIRST_SCAN_DEADLINE:?}: {err}; last snapshot {snapshot:?}");
+            panic!(
+                "no first scan within {FIRST_SCAN_DEADLINE:?}: {err}; last snapshot {snapshot:?}"
+            );
         }
     };
     let rust_took = opening.elapsed();
@@ -245,7 +279,10 @@ fn test_real_index_engine() {
     let go_config = at("go.json");
     std::fs::write(&go_config, serde_json::to_vec(&go_setup).unwrap()).unwrap();
     let opening = Instant::now();
-    let output = Command::new(&go_program).arg(&go_config).output().expect("run the Go program");
+    let output = Command::new(&go_program)
+        .arg(&go_config)
+        .output()
+        .expect("run the Go program");
     let go_took = opening.elapsed();
     assert!(
         output.status.success(),
@@ -254,7 +291,8 @@ fn test_real_index_engine() {
         String::from_utf8_lossy(&output.stderr)
     );
     let line = String::from_utf8_lossy(&output.stdout);
-    let go: Reported = serde_json::from_str(line.trim()).unwrap_or_else(|err| panic!("{err}: {line}"));
+    let go: Reported =
+        serde_json::from_str(line.trim()).unwrap_or_else(|err| panic!("{err}: {line}"));
     eprintln!("go engine, first scan after {go_took:?}: {go:?}");
     assert!(
         go.local_sequence >= stored,

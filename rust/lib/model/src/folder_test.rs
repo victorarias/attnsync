@@ -292,7 +292,9 @@ fn test_changes_made_before_the_watch_starts_are_scanned_once_it_does() {
     );
     fs::release_fake_watch(&fcfg.path);
     loop {
-        if m.test_current_folder_file(&fcfg.id, "before-watch.md").is_some() {
+        if m.test_current_folder_file(&fcfg.id, "before-watch.md")
+            .is_some()
+        {
             return;
         }
         select! {

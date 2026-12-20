@@ -26,7 +26,11 @@ fn test_job_queue() {
 
     for i in 1..5 {
         let n = q.pop();
-        assert_eq!(n.as_deref(), Some(format!("f{i}").as_str()), "Wrong element");
+        assert_eq!(
+            n.as_deref(),
+            Some(format!("f{i}").as_str()),
+            "Wrong element"
+        );
         let n = n.unwrap();
         let (progress, queued, _) = q.jobs(1, 100);
         assert!(
@@ -54,7 +58,10 @@ fn test_job_queue() {
 
     {
         let st = q.mut_.lock();
-        assert!(st.progress.is_empty() && st.queued.len() == 4, "Wrong length");
+        assert!(
+            st.progress.is_empty() && st.queued.len() == 4,
+            "Wrong length"
+        );
     }
 
     for i in (1..=4usize).rev() {
@@ -70,11 +77,17 @@ fn test_job_queue() {
         let n = q.pop();
         assert_eq!(n.as_deref(), Some(s.as_str()), "Wrong element");
         let (progress, queued, _) = q.jobs(1, 100);
-        assert!(progress.len() == 5 - i && queued.len() == i - 1, "Wrong length");
+        assert!(
+            progress.len() == 5 - i && queued.len() == i - 1,
+            "Wrong length"
+        );
 
         q.done("f5"); // Does not exist
         let (progress, queued, _) = q.jobs(1, 100);
-        assert!(progress.len() == 5 - i && queued.len() == i - 1, "Wrong length");
+        assert!(
+            progress.len() == 5 - i && queued.len() == i - 1,
+            "Wrong length"
+        );
     }
 
     let ok = q.pop().is_some();

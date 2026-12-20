@@ -24,12 +24,16 @@ pub fn hash_file(
     block_size: i64,
     counter: Option<&dyn Counter>,
 ) -> Result<Vec<BlockInfo>, Error> {
-    let fd = fs.open(path).inspect_err(|err| l().debugln(&[&"open:", err]))?;
+    let fd = fs
+        .open(path)
+        .inspect_err(|err| l().debugln(&[&"open:", err]))?;
     go::defer!(let _ = fd.close());
 
     // Get the size and modtime of the file before we start hashing it.
 
-    let fi = fd.stat().inspect_err(|err| l().debugln(&[&"stat before:", err]))?;
+    let fi = fd
+        .stat()
+        .inspect_err(|err| l().debugln(&[&"stat before:", err]))?;
     let size = fi.size();
     let mod_time = fi.mod_time();
 
@@ -41,7 +45,9 @@ pub fn hash_file(
     // Recheck the size and modtime again. If they differ, the file changed
     // while we were reading it and our hash results are invalid.
 
-    let fi = fd.stat().inspect_err(|err| l().debugln(&[&"stat after:", err]))?;
+    let fi = fd
+        .stat()
+        .inspect_err(|err| l().debugln(&[&"stat after:", err]))?;
     if size != fi.size() || !mod_time.equal(&fi.mod_time()) {
         return Err(errors::new("file changed during hashing"));
     }

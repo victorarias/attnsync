@@ -8,9 +8,9 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,8 +45,12 @@ pub fn configuration(id: DeviceID) -> config::Configuration {
     o.ur_accepted = -1;
     o.cr_enabled = false;
     o.auto_upgrade_interval_h = 0;
-    (o.global_ann_enabled, o.local_ann_enabled, o.relays_enabled, o.nat_enabled) =
-        (false, false, false, false);
+    (
+        o.global_ann_enabled,
+        o.local_ann_enabled,
+        o.relays_enabled,
+        o.nat_enabled,
+    ) = (false, false, false, false);
     (o.raw_listen_addresses, o.raw_stun_servers) = (Vec::new(), Vec::new());
     cfg.defaults.device.raw_num_connections = 1;
     let f = &mut cfg.defaults.folder;
@@ -105,7 +109,11 @@ pub fn new(
     }))
 }
 
-fn prepare(cfg: &mut config::Configuration, id: DeviceID, logger: Option<&Logger>) -> Result<(), Error> {
+fn prepare(
+    cfg: &mut config::Configuration,
+    id: DeviceID,
+    logger: Option<&Logger>,
+) -> Result<(), Error> {
     cfg.set_logger(logger);
     for f in &mut cfg.folders {
         if !filepath::is_abs(&f.path) {
@@ -125,7 +133,9 @@ fn prepare(cfg: &mut config::Configuration, id: DeviceID, logger: Option<&Logger
                 strconv::quote(&f.marker_name)
             )));
         }
-        if let Err(err) = ignore::new(f.filesystem(&[]), Vec::new()).parse_memory(&f.ignore_patterns) {
+        if let Err(err) =
+            ignore::new(f.filesystem(&[]), Vec::new()).parse_memory(&f.ignore_patterns)
+        {
             return Err(go::errorf!(err; "folder {} ignores: {}", f.id, err));
         }
     }
@@ -161,7 +171,9 @@ impl Engine {
         prepare(&mut cfg, self.id, Some(&self.logger))?;
         let waiter = self
             .cfg
-            .modify(Box::new(move |current: &mut config::Configuration| *current = cfg))?;
+            .modify(Box::new(move |current: &mut config::Configuration| {
+                *current = cfg
+            }))?;
         waiter.wait();
         Ok(())
     }
@@ -201,7 +213,11 @@ impl Engine {
         })
     }
 
-    pub fn completion(&self, peer: DeviceID, folder: &str) -> Result<model::FolderCompletion, Error> {
+    pub fn completion(
+        &self,
+        peer: DeviceID,
+        folder: &str,
+    ) -> Result<model::FolderCompletion, Error> {
         self.model.completion(peer, folder)
     }
 
@@ -240,7 +256,8 @@ impl Engine {
             hello.device_name = me.name;
         }
         let theirs = protocol::exchange_hello(&conn, hello.clone())?;
-        self.model.on_hello(peer, conn.0.remote_addr(), theirs.clone())?;
+        self.model
+            .on_hello(peer, conn.0.remote_addr(), theirs.clone())?;
         let info = Arc::new(ConnectionInfoImpl {
             conn: conn.clone(),
             id: format!("{:x}-{:x}", hello.timestamp, theirs.timestamp),
@@ -386,7 +403,10 @@ impl ConnectionInfo for ConnectionInfoImpl {
         0
     }
     fn string(&self) -> String {
-        let addr = self.remote_addr().map(|a| a.to_string()).unwrap_or_else(|| "<nil>".to_string());
+        let addr = self
+            .remote_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "<nil>".to_string());
         format!("attn-bridge {addr}")
     }
     fn crypto(&self) -> String {

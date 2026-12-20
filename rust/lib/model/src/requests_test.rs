@@ -62,7 +62,8 @@ fn as_conn<C: Connection + 'static>(c: &Arc<C>) -> Arc<dyn Connection> {
 /// Go's `r.(*sendReceiveFolder)` on a folder runner.
 pub(crate) fn runner_as<F: Send + Sync + 'static>(r: Arc<dyn crate::Service>) -> Arc<F> {
     let r: Arc<dyn std::any::Any + Send + Sync> = r;
-    r.downcast::<F>().expect("folder runner of the expected type")
+    r.downcast::<F>()
+        .expect("folder runner of the expected type")
 }
 
 #[test]
@@ -126,7 +127,10 @@ fn test_symlink_traversal_read() {
     let errs = TErrors::default();
     go::defer!(errs.check());
     let (m, fc, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     // We listen for incoming index updates and trigger when we see one for
     // the expected test file.
@@ -180,7 +184,10 @@ fn test_symlink_traversal_write() {
 
     let t = T::new();
     let (m, fc, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     // We listen for incoming index updates and trigger when we see one for
     // the expected names.
@@ -201,14 +208,15 @@ fn test_symlink_traversal_write() {
         Ok(())
     });
     let fcw = Arc::downgrade(&fc);
-    fc.connection.request_calls(move |(_ctx, req): (Context, protocol::Request)| {
-        if req.name != "symlink" && req.name.starts_with("symlink") {
-            let _ = bad_req_tx.send(req.name.clone());
-        }
-        let fc = fcw.upgrade().expect("fake connection alive");
-        let data = fc.mut_.lock().file_data.get(&req.name).cloned();
-        Ok(data.unwrap_or_default())
-    });
+    fc.connection
+        .request_calls(move |(_ctx, req): (Context, protocol::Request)| {
+            if req.name != "symlink" && req.name.starts_with("symlink") {
+                let _ = bad_req_tx.send(req.name.clone());
+            }
+            let fc = fcw.upgrade().expect("fake connection alive");
+            let data = fc.mut_.lock().file_data.get(&req.name).cloned();
+            Ok(data.unwrap_or_default())
+        });
 
     // Send an update for the symlink, wait for it to sync and be reported back.
     let contents = b"..";
@@ -244,7 +252,10 @@ fn test_request_create_tmp_symlink() {
     let errs = TErrors::default();
     go::defer!(errs.check());
     let (m, fc, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     // We listen for incoming index updates and trigger when we see one for
     // the expected test file. (Go sends on, or closes, an unbuffered
@@ -365,7 +376,9 @@ fn pull_invalid_ignored(ft: config::FolderType) {
 
     let done = Arc::new(Done::new());
     let expected: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(
-        [ign.to_string(), ign_existing.to_string()].into_iter().collect(),
+        [ign.to_string(), ign_existing.to_string()]
+            .into_iter()
+            .collect(),
     ));
     // The indexes will normally arrive in one update, but it is possible
     // that they arrive in separate ones.
@@ -443,7 +456,10 @@ fn pull_invalid_ignored(ft: config::FolderType) {
 fn test_issue4841() {
     let t = T::new();
     let (m, fc, fcfg) = setup_model_with_connection(&t);
-    go::defer!(cleanup_model_and_remove_dir(&m, &fcfg.filesystem(&[]).uri()));
+    go::defer!(cleanup_model_and_remove_dir(
+        &m,
+        &fcfg.filesystem(&[]).uri()
+    ));
 
     let (received_tx, received) = bounded::<Vec<FileInfo>>(0);
     fc.set_index_fn(move |_: &Context, _: &str, fs: &[FileInfo]| {
@@ -693,7 +709,9 @@ fn test_request_remote_rename_changed() {
     // setup
     let a = "a";
     let b = "b";
-    let data: HashMap<&str, &[u8]> = [(a, &b"aData"[..]), (b, &b"bData"[..])].into_iter().collect();
+    let data: HashMap<&str, &[u8]> = [(a, &b"aData"[..]), (b, &b"bData"[..])]
+        .into_iter()
+        .collect();
     for n in [a, b] {
         fc.add_file(n, 0o644, FILE_INFO_TYPE_FILE, data[n]);
     }
@@ -831,7 +849,9 @@ fn test_request_remote_rename_conflict() {
     // setup
     let a = "a";
     let b = "b";
-    let data: HashMap<&str, &[u8]> = [(a, &b"aData"[..]), (b, &b"bData"[..])].into_iter().collect();
+    let data: HashMap<&str, &[u8]> = [(a, &b"aData"[..]), (b, &b"bData"[..])]
+        .into_iter()
+        .collect();
     for n in [a, b] {
         fc.add_file(n, 0o644, FILE_INFO_TYPE_FILE, data[n]);
     }
@@ -1336,11 +1356,7 @@ fn test_request_index_sender_cluster_config_before_start() {
     go::defer!(cleanup_model_and_remove_dir(&m, &tfs.uri()));
     m.serve_background();
     m.scan_folders();
-    m.cancel
-        .lock()
-        .as_ref()
-        .expect("model was served")
-        .cancel();
+    m.cancel.lock().as_ref().expect("model was served").cancel();
     m.stopped.wait();
 
     // Add connection (sends incoming cluster config) before starting the new model
@@ -1379,13 +1395,14 @@ fn test_request_index_sender_cluster_config_before_start() {
     }
     {
         let done = done.clone();
-        fc.connection
-            .cluster_config_calls(move |(cc, _): (protocol::ClusterConfig, HashMap<String, String>)| {
+        fc.connection.cluster_config_calls(
+            move |(cc, _): (protocol::ClusterConfig, HashMap<String, String>)| {
                 select! {
                     send(cc_tx, cc) -> _ => {}
                     recv(done.chan()) -> _ => {}
                 }
-            });
+            },
+        );
     }
 
     m.serve_background();
@@ -1521,9 +1538,15 @@ fn test_request_receive_encrypted() {
 
     let changed = must_v(m.local_changed_folder_files(&fcfg.id, 1, 10));
     if changed.len() != 1 {
-        errs.error(format!("Expected one locally changed file, got {}", changed.len()));
+        errs.error(format!(
+            "Expected one locally changed file, got {}",
+            changed.len()
+        ));
     } else if changed[0].name != files[0].name {
-        errs.error(format!("Expected {}, got {}", files[0].name, changed[0].name));
+        errs.error(format!(
+            "Expected {}, got {}",
+            files[0].name, changed[0].name
+        ));
     }
 }
 
@@ -1540,15 +1563,18 @@ fn test_request_global_invalid_to_valid() {
     });
     {
         let mut fcfg = fcfg.clone();
-        let waiter = must_v(m.cfg.modify(Box::new(move |cfg: &mut config::Configuration| {
-            let dev = new_device_configuration(&cfg.defaults.device, *DEVICE2, "device2");
-            cfg.set_device(dev);
-            fcfg.devices.push(config::FolderDeviceConfiguration {
-                device_id: *DEVICE2,
-                ..Default::default()
-            });
-            cfg.set_folder(fcfg);
-        })));
+        let waiter = must_v(
+            m.cfg
+                .modify(Box::new(move |cfg: &mut config::Configuration| {
+                    let dev = new_device_configuration(&cfg.defaults.device, *DEVICE2, "device2");
+                    cfg.set_device(dev);
+                    fcfg.devices.push(config::FolderDeviceConfiguration {
+                        device_id: *DEVICE2,
+                        ..Default::default()
+                    });
+                    cfg.set_folder(fcfg);
+                })),
+        );
         waiter.wait();
     }
     let conn = add_fake_conn(&m, *DEVICE2, &fcfg.id);

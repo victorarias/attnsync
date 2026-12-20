@@ -3,7 +3,10 @@
 use std::io::SeekFrom;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use fs::{Event, File, FileInfo, FileMode, Filesystem, FilesystemType, Matcher, Usage, WalkFunc, XattrFilter};
+use fs::{
+    Event, File, FileInfo, FileMode, Filesystem, FilesystemType, Matcher, Usage, WalkFunc,
+    XattrFilter,
+};
 use go::chan::Receiver;
 use go::context::Context;
 use go::errors::{self, Error};
@@ -39,7 +42,12 @@ macro_rules! embedded_methods {
         fn mkdir_all(&self, name: &str, perm: FileMode) -> Result<(), Error> {
             self.embedded().mkdir_all(name, perm)
         }
-        fn open_file(&self, name: &str, flags: i64, mode: FileMode) -> Result<Arc<dyn File>, Error> {
+        fn open_file(
+            &self,
+            name: &str,
+            flags: i64,
+            mode: FileMode,
+        ) -> Result<Arc<dyn File>, Error> {
             self.embedded().open_file(name, flags, mode)
         }
         fn read_symlink(&self, name: &str) -> Result<String, Error> {
@@ -90,10 +98,19 @@ macro_rules! embedded_methods {
         fn same_file(&self, fi1: &dyn FileInfo, fi2: &dyn FileInfo) -> bool {
             self.embedded().same_file(fi1, fi2)
         }
-        fn get_xattr(&self, name: &str, xattr_filter: &dyn XattrFilter) -> Result<Vec<Xattr>, Error> {
+        fn get_xattr(
+            &self,
+            name: &str,
+            xattr_filter: &dyn XattrFilter,
+        ) -> Result<Vec<Xattr>, Error> {
             self.embedded().get_xattr(name, xattr_filter)
         }
-        fn set_xattr(&self, path: &str, xattrs: &[Xattr], xattr_filter: &dyn XattrFilter) -> Result<(), Error> {
+        fn set_xattr(
+            &self,
+            path: &str,
+            xattrs: &[Xattr],
+            xattr_filter: &dyn XattrFilter,
+        ) -> Result<(), Error> {
             self.embedded().set_xattr(path, xattrs, xattr_filter)
         }
     };
@@ -101,9 +118,9 @@ macro_rules! embedded_methods {
 
 pub(crate) struct InfiniteFS {
     pub(crate) filesystem: Arc<dyn Filesystem>,
-    pub(crate) width: i64,     // number of files and directories per level
-    pub(crate) depth: usize,   // number of tree levels to simulate
-    pub(crate) filesize: i64,  // size of each file in bytes
+    pub(crate) width: i64,    // number of files and directories per level
+    pub(crate) depth: usize,  // number of tree levels to simulate
+    pub(crate) filesize: i64, // size of each file in bytes
 }
 
 static ERR_NOT_SUPP: LazyLock<Error> = LazyLock::new(|| errors::new("not supported"));
@@ -118,11 +135,17 @@ impl Filesystem for InfiniteFS {
     embedded_methods!();
 
     fn lstat(&self, name: &str) -> Result<Arc<dyn FileInfo>, Error> {
-        Ok(Arc::new(FakeInfo { name: name.to_string(), size: self.filesize }))
+        Ok(Arc::new(FakeInfo {
+            name: name.to_string(),
+            size: self.filesize,
+        }))
     }
 
     fn stat(&self, name: &str) -> Result<Arc<dyn FileInfo>, Error> {
-        Ok(Arc::new(FakeInfo { name: name.to_string(), size: self.filesize }))
+        Ok(Arc::new(FakeInfo {
+            name: name.to_string(),
+            size: self.filesize,
+        }))
     }
 
     fn dir_names(&self, name: &str) -> Result<Vec<String>, Error> {
@@ -149,7 +172,13 @@ impl Filesystem for InfiniteFS {
         self.embedded().options()
     }
 
-    fn platform_data(&self, _: &str, _: bool, _: bool, _: &dyn XattrFilter) -> Result<PlatformData, Error> {
+    fn platform_data(
+        &self,
+        _: &str,
+        _: bool,
+        _: bool,
+        _: &dyn XattrFilter,
+    ) -> Result<PlatformData, Error> {
         Ok(PlatformData::default())
     }
 }
@@ -171,16 +200,28 @@ impl Filesystem for SingleFileFS {
 
     fn lstat(&self, name: &str) -> Result<Arc<dyn FileInfo>, Error> {
         match name {
-            "." => Ok(Arc::new(FakeInfo { name: ".".to_string(), size: 0 })),
-            _ if name == self.name => Ok(Arc::new(FakeInfo { name: self.name.clone(), size: self.filesize })),
+            "." => Ok(Arc::new(FakeInfo {
+                name: ".".to_string(),
+                size: 0,
+            })),
+            _ if name == self.name => Ok(Arc::new(FakeInfo {
+                name: self.name.clone(),
+                size: self.filesize,
+            })),
             _ => Err(errors::new("no such file")),
         }
     }
 
     fn stat(&self, name: &str) -> Result<Arc<dyn FileInfo>, Error> {
         match name {
-            "." => Ok(Arc::new(FakeInfo { name: ".".to_string(), size: 0 })),
-            _ if name == self.name => Ok(Arc::new(FakeInfo { name: self.name.clone(), size: self.filesize })),
+            "." => Ok(Arc::new(FakeInfo {
+                name: ".".to_string(),
+                size: 0,
+            })),
+            _ if name == self.name => Ok(Arc::new(FakeInfo {
+                name: self.name.clone(),
+                size: self.filesize,
+            })),
             _ => Err(errors::new("no such file")),
         }
     }
@@ -203,7 +244,13 @@ impl Filesystem for SingleFileFS {
         Vec::new()
     }
 
-    fn platform_data(&self, _: &str, _: bool, _: bool, _: &dyn XattrFilter) -> Result<PlatformData, Error> {
+    fn platform_data(
+        &self,
+        _: &str,
+        _: bool,
+        _: bool,
+        _: &dyn XattrFilter,
+    ) -> Result<PlatformData, Error> {
         Ok(PlatformData::default())
     }
 }
@@ -255,7 +302,11 @@ struct FakeFile {
 
 impl FakeFile {
     fn new(name: &str, size: i64) -> FakeFile {
-        FakeFile { name: name.to_string(), size, read_offset: Mutex::new(0) }
+        FakeFile {
+            name: name.to_string(),
+            size,
+            read_offset: Mutex::new(0),
+        }
     }
 }
 
@@ -279,7 +330,10 @@ impl File for FakeFile {
     }
 
     fn stat(&self) -> Result<Arc<dyn FileInfo>, Error> {
-        Ok(Arc::new(FakeInfo { name: self.name.clone(), size: self.size }))
+        Ok(Arc::new(FakeInfo {
+            name: self.name.clone(),
+            size: self.size,
+        }))
     }
 
     fn write(&self, _: &[u8]) -> Result<usize, Error> {

@@ -193,9 +193,19 @@ impl Matcher {
         self.parse_locked(&mut m, r, file)
     }
 
-    fn parse_locked(&self, m: &mut MatcherState, r: &mut dyn Read, file: &str) -> Result<(), Error> {
-        let (lines, patterns, err) =
-            parse_ignore_file(&self.fs, r, file, &mut *m.change_detector, &mut HashSet::new());
+    fn parse_locked(
+        &self,
+        m: &mut MatcherState,
+        r: &mut dyn Read,
+        file: &str,
+    ) -> Result<(), Error> {
+        let (lines, patterns, err) = parse_ignore_file(
+            &self.fs,
+            r,
+            file,
+            &mut *m.change_detector,
+            &mut HashSet::new(),
+        );
         // Error is saved and returned at the end. We process the patterns
         // (possibly blank) anyway.
         let res = match err {
@@ -437,25 +447,45 @@ pub(crate) fn parse_line(line: &str) -> Result<Vec<Pattern>, Error> {
     if let Some(rooted) = line.strip_prefix('/') {
         // Pattern is rooted in the current dir only
         let match_ = compile(rooted)?;
-        return Ok(vec![Pattern { pattern: line, match_, result }]);
+        return Ok(vec![Pattern {
+            pattern: line,
+            match_,
+            result,
+        }]);
     }
     if let Some(rest) = line.strip_prefix("**/") {
         // Add the pattern as is, and without **/ so it matches in current dir
-        let first = Pattern { match_: compile(&line)?, pattern: line.clone(), result };
+        let first = Pattern {
+            match_: compile(&line)?,
+            pattern: line.clone(),
+            result,
+        };
 
         if rest.is_empty() {
             // Pattern was exactly "**/", already covered by patterns[0].
             return Ok(vec![first]);
         }
-        let second = Pattern { match_: compile(rest)?, pattern: rest.to_string(), result };
+        let second = Pattern {
+            match_: compile(rest)?,
+            pattern: rest.to_string(),
+            result,
+        };
         return Ok(vec![first, second]);
     }
     // Path name or pattern, add it so it matches files both in
     // current directory and subdirs.
-    let first = Pattern { match_: compile(&line)?, pattern: line.clone(), result };
+    let first = Pattern {
+        match_: compile(&line)?,
+        pattern: line.clone(),
+        result,
+    };
 
     let line = format!("**/{line}");
-    let second = Pattern { match_: compile(&line)?, pattern: line, result };
+    let second = Pattern {
+        match_: compile(&line)?,
+        pattern: line,
+        result,
+    };
     Ok(vec![first, second])
 }
 
@@ -527,12 +557,17 @@ fn parse_ignore_file(
                 patterns.extend(new_patterns);
                 None
             }
-            Err(err) => Some(errorf!(err; "invalid pattern {} in ignore file: {}", strconv::quote(line), err)),
+            Err(err) => Some(
+                errorf!(err; "invalid pattern {} in ignore file: {}", strconv::quote(line), err),
+            ),
         }
     };
 
     let lines: Vec<String> = match scan_lines(fd) {
-        Ok(lines) => lines.iter().map(|l| strings::trim_space(l).to_string()).collect(),
+        Ok(lines) => lines
+            .iter()
+            .map(|l| strings::trim_space(l).to_string())
+            .collect(),
         Err(err) => return (Vec::new(), Vec::new(), Some(err)),
     };
 
@@ -543,11 +578,21 @@ fn parse_ignore_file(
     for line in &lines {
         if let Some(after) = line.strip_prefix(ESCAPE_PREFIX) {
             if escape_prefix_seen {
-                return (Vec::new(), Vec::new(), Some(errors::new("mutiple #escape= lines found in ignore file")));
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Some(errors::new("mutiple #escape= lines found in ignore file")),
+                );
             }
 
             if patterns.len() - included_patterns > 0 {
-                return (Vec::new(), Vec::new(), Some(errors::new("#escape= line found after patterns in ignore file")));
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Some(errors::new(
+                        "#escape= line found after patterns in ignore file",
+                    )),
+                );
             }
 
             escape_prefix_seen = true;
@@ -594,11 +639,18 @@ fn parse_ignore_file(
 
         let err = if line.starts_with("#include") {
             let fields = strings::split_n(&line, " ", 2);
-            let include_rel = if fields.len() == 2 { strings::trim_space(fields[1]) } else { "" };
-            if include_rel.is_empty() {
-                Some(parse_error(errors::new("failed to parse #include line: no file?")))
+            let include_rel = if fields.len() == 2 {
+                strings::trim_space(fields[1])
             } else {
-                let include_file = filepath::join(&[filepath::dir(current_file).as_str(), include_rel]);
+                ""
+            };
+            if include_rel.is_empty() {
+                Some(parse_error(errors::new(
+                    "failed to parse #include line: no file?",
+                )))
+            } else {
+                let include_file =
+                    filepath::join(&[filepath::dir(current_file).as_str(), include_rel]);
                 match load_parse_include_file(fs, &include_file, cd, lines_seen) {
                     Ok(include_patterns) => {
                         included_patterns += include_patterns.len();
@@ -609,7 +661,9 @@ fn parse_ignore_file(
                     // IsNotExists(err) == true error, which we use to check
                     // existence of the .stignore file, and just end up assuming
                     // there is none, rather than a broken include.
-                    Err(err) => Some(parse_error(errorf!(err; "failed to load include file {}: {}", include_file, err))),
+                    Err(err) => Some(parse_error(
+                        errorf!(err; "failed to load include file {}: {}", include_file, err),
+                    )),
                 }
             }
         } else if line.ends_with("/**") {
@@ -617,7 +671,8 @@ fn parse_ignore_file(
         } else if line.ends_with('/') {
             add_pattern(&mut patterns, &format!("{line}**"))
         } else {
-            add_pattern(&mut patterns, &line).or_else(|| add_pattern(&mut patterns, &format!("{line}/**")))
+            add_pattern(&mut patterns, &line)
+                .or_else(|| add_pattern(&mut patterns, &format!("{line}/**")))
         };
         if let Some(err) = err {
             return (lines, Vec::new(), Some(err));
@@ -628,7 +683,11 @@ fn parse_ignore_file(
 }
 
 /// WriteIgnores is a convenience function to avoid code duplication
-pub fn write_ignores(filesystem: &Arc<dyn Filesystem>, path: &str, content: &[String]) -> Result<(), Error> {
+pub fn write_ignores(
+    filesystem: &Arc<dyn Filesystem>,
+    path: &str,
+    content: &[String],
+) -> Result<(), Error> {
     if content.is_empty() {
         return match filesystem.remove(path) {
             Err(err) if fs::is_not_exist(&err) => Ok(()),

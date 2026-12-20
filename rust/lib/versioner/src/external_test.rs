@@ -49,11 +49,7 @@ fn test_external() {
     let cmd = format!("{EXTERNAL_SH} %FOLDER_PATH% %FILE_PATH%");
 
     let testdata = tempfile::tempdir().unwrap();
-    let file = go::filepath::join(&[
-        "folder path",
-        "dir (parens)",
-        "/long filename (parens).txt",
-    ]);
+    let file = go::filepath::join(&["folder path", "dir (parens)", "/long filename (parens).txt"]);
     prep_for_removal(testdata.path(), &file);
 
     // The file should exist before the versioner run.

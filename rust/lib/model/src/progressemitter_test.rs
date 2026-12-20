@@ -18,8 +18,7 @@ use protocol::{
 use crate::fakeconns_test::{FakeConnection, new_fake_connection};
 use crate::testutils_test::new_config_wrapper;
 use crate::{
-    ProgressEmitter, PullerProgress, SharedPullerState, SharedPullerStateMut,
-    new_progress_emitter,
+    ProgressEmitter, PullerProgress, SharedPullerState, SharedPullerStateMut, new_progress_emitter,
 };
 
 const TIMEOUT: Duration = Duration::from_millis(100);
@@ -281,7 +280,10 @@ fn test_send_download_progress_messages() {
     waiter.wait();
 
     // Go passes a nil model; the fake connection only uses it on Close.
-    let fc = new_fake_connection(DeviceID::default(), Arc::new(crate::mocks::Model::default()));
+    let fc = new_fake_connection(
+        DeviceID::default(),
+        Arc::new(crate::mocks::Model::default()),
+    );
     let conn: Arc<dyn protocol::Connection> = fc.clone();
 
     let (ctx, cancel) = go::context::with_cancel(&go::context::background());
@@ -339,7 +341,15 @@ fn test_send_download_progress_messages() {
     set_available(&state1, &[1]);
     send_msgs(&p);
 
-    expect(&fc, 0, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1], true);
+    expect(
+        &fc,
+        0,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1],
+        true,
+    );
     expect_empty(&fc);
 
     // Does nothing if nothing changes
@@ -363,7 +373,15 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, 0, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[2], true);
+    expect(
+        &fc,
+        0,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[2],
+        true,
+    );
     expect_empty(&fc);
 
     // Returns forget and update if puller version has changed
@@ -371,8 +389,24 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, 0, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v1, &[], false);
-    expect(&fc, 1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v2, &[1, 2], true);
+    expect(
+        &fc,
+        0,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v1,
+        &[],
+        false,
+    );
+    expect(
+        &fc,
+        1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v2,
+        &[1, 2],
+        true,
+    );
     expect_empty(&fc);
 
     // Returns forget and append if sharedPullerState creation timer changes.
@@ -389,8 +423,24 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, 0, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v2, &[], false);
-    expect(&fc, 1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v2, &[1], true);
+    expect(
+        &fc,
+        0,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v2,
+        &[],
+        false,
+    );
+    expect(
+        &fc,
+        1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v2,
+        &[1],
+        true,
+    );
     expect_empty(&fc);
 
     // Sends an empty update if new file exists, but does not have any blocks yet. (To indicate that the old blocks are no longer available)
@@ -400,8 +450,24 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, 0, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v2, &[], false);
-    expect(&fc, 1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[], true);
+    expect(
+        &fc,
+        0,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v2,
+        &[],
+        false,
+    );
+    expect(
+        &fc,
+        1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[],
+        true,
+    );
     expect_empty(&fc);
 
     // Updates for multiple files and folders can be combined
@@ -435,10 +501,42 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, -1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], false);
-    expect(&fc, -1, &state3, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], true);
-    expect(&fc, -1, &state2, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], false);
-    expect(&fc, -1, &state4, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], true);
+    expect(
+        &fc,
+        -1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state3,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        true,
+    );
+    expect(
+        &fc,
+        -1,
+        &state2,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state4,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        true,
+    );
     expect_empty(&fc);
 
     // Returns forget if puller no longer exists, as well as updates if it has been updated.
@@ -452,10 +550,42 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, -1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[4, 5], false);
-    expect(&fc, -1, &state3, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v1, &[], true);
-    expect(&fc, -1, &state2, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[4, 5], false);
-    expect(&fc, -1, &state4, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v1, &[], true);
+    expect(
+        &fc,
+        -1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[4, 5],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state3,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v1,
+        &[],
+        true,
+    );
+    expect(
+        &fc,
+        -1,
+        &state2,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[4, 5],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state4,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v1,
+        &[],
+        true,
+    );
     expect_empty(&fc);
 
     // Deletions are sent only once (actual bug I found writing the tests)
@@ -516,8 +646,24 @@ fn test_send_download_progress_messages() {
     registry_delete(&p, "folder2", "2"); // Clean up first
 
     send_msgs(&p);
-    expect(&fc, -1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v1, &[], true);
-    expect(&fc, -1, &state2, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET, &v1, &[], true);
+    expect(
+        &fc,
+        -1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v1,
+        &[],
+        true,
+    );
+    expect(
+        &fc,
+        -1,
+        &state2,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_FORGET,
+        &v1,
+        &[],
+        true,
+    );
 
     expect_empty(&fc);
 
@@ -528,10 +674,42 @@ fn test_send_download_progress_messages() {
 
     send_msgs(&p);
 
-    expect(&fc, -1, &state1, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3, 4, 5], false);
-    expect(&fc, -1, &state3, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], true);
-    expect(&fc, -1, &state2, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3, 4, 5], false);
-    expect(&fc, -1, &state4, FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND, &v1, &[1, 2, 3], true);
+    expect(
+        &fc,
+        -1,
+        &state1,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3, 4, 5],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state3,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        true,
+    );
+    expect(
+        &fc,
+        -1,
+        &state2,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3, 4, 5],
+        false,
+    );
+    expect(
+        &fc,
+        -1,
+        &state4,
+        FILE_DOWNLOAD_PROGRESS_UPDATE_TYPE_APPEND,
+        &v1,
+        &[1, 2, 3],
+        true,
+    );
     expect_empty(&fc);
 
     p.temporary_index_unsubscribe(&conn);

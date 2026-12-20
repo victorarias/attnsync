@@ -78,7 +78,14 @@ pub(crate) fn hex(b: &[u8]) -> String {
 #[test]
 fn test_blocks() {
     for (test_no, test) in BLOCKS_TEST_DATA.iter().enumerate() {
-        let blocks = blocks(&context::todo(), &mut &test.data[..], test.blocksize, -1, None).unwrap();
+        let blocks = blocks(
+            &context::todo(),
+            &mut &test.data[..],
+            test.blocksize,
+            -1,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             blocks.len(),
@@ -90,12 +97,24 @@ fn test_blocks() {
         let mut i = 0;
         let mut off: i64 = 0;
         while off < test.data.len() as i64 {
-            assert_eq!(blocks[i].offset, off, "{test_no}/{i}: Incorrect offset {} != {off}", blocks[i].offset);
+            assert_eq!(
+                blocks[i].offset, off,
+                "{test_no}/{i}: Incorrect offset {} != {off}",
+                blocks[i].offset
+            );
 
             let bs = test.blocksize.min(test.data.len() as i64 - off);
-            assert_eq!(blocks[i].size, bs, "{test_no}/{i}: Incorrect length {} != {bs}", blocks[i].size);
+            assert_eq!(
+                blocks[i].size, bs,
+                "{test_no}/{i}: Incorrect length {} != {bs}",
+                blocks[i].size
+            );
             let h = hex(&blocks[i].hash);
-            assert_eq!(h, test.hash[i], "{test_no}/{i}: Incorrect block hash {h:?} != {:?}", test.hash[i]);
+            assert_eq!(
+                h, test.hash[i],
+                "{test_no}/{i}: Incorrect block hash {h:?} != {:?}",
+                test.hash[i]
+            );
 
             i += 1;
             off += test.blocksize;
@@ -109,7 +128,9 @@ fn lcg(n: usize) -> Vec<u8> {
     let mut x: u64 = 0x9E3779B97F4A7C15;
     (0..n)
         .map(|_| {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (x >> 56) as u8
         })
         .collect()
@@ -124,16 +145,33 @@ fn test_hashes_match_go() {
     let expected = include_str!("../testdata/go_hashes.txt");
 
     let dir = tempfile::tempdir().unwrap();
-    let ffs: Arc<dyn Filesystem> = fs::new_filesystem(&fs::FILESYSTEM_TYPE_BASIC, dir.path().to_str().unwrap(), &[]);
+    let ffs: Arc<dyn Filesystem> = fs::new_filesystem(
+        &fs::FILESYSTEM_TYPE_BASIC,
+        dir.path().to_str().unwrap(),
+        &[],
+    );
     let data = lcg(3 * 1048576 + 3);
 
     let mut got = String::new();
-    for size in [0usize, 1, 4, 1000, 131071, 131072, 131073, 3 * 131072 + 17, 2 * 1048576 + 5] {
+    for size in [
+        0usize,
+        1,
+        4,
+        1000,
+        131071,
+        131072,
+        131073,
+        3 * 131072 + 17,
+        2 * 1048576 + 5,
+    ] {
         let name = format!("f{size}");
         std::fs::write(dir.path().join(&name), lcg(size)).unwrap();
         let bs = protocol::block_size(size as i64);
         let blocks = crate::hash_file(&context::background(), &*ffs, &name, bs, None).unwrap();
-        got += &format!("file {size} {bs} {}\n", hex(&protocol::blocks_hash(&blocks)));
+        got += &format!(
+            "file {size} {bs} {}\n",
+            hex(&protocol::blocks_hash(&blocks))
+        );
         for b in &blocks {
             got += &format!("  {} {} {}\n", b.offset, b.size, hex(&b.hash));
         }
@@ -141,7 +179,10 @@ fn test_hashes_match_go() {
     for bs in [256i64 << 10, 1 << 20] {
         for hint in [data.len() as i64, -1] {
             let blocks = blocks(&context::background(), &mut &data[..], bs, hint, None).unwrap();
-            got += &format!("blocks {bs} {hint} {}\n", hex(&protocol::blocks_hash(&blocks)));
+            got += &format!(
+                "blocks {bs} {hint} {}\n",
+                hex(&protocol::blocks_hash(&blocks))
+            );
             for b in &blocks {
                 got += &format!("  {} {} {}\n", b.offset, b.size, hex(&b.hash));
             }

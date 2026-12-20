@@ -31,13 +31,33 @@ fn testdata() -> Vec<Testfile> {
         hash: hash.to_string(),
     };
     vec![
-        t("afile", 4, "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"),
+        t(
+            "afile",
+            4,
+            "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c",
+        ),
         t("dir1", 0, ""),
-        t("dir1/dfile", 5, "49ae93732fcf8d63fe1cce759664982dbd5b23161f007dba8561862adc96d063"),
+        t(
+            "dir1/dfile",
+            5,
+            "49ae93732fcf8d63fe1cce759664982dbd5b23161f007dba8561862adc96d063",
+        ),
         t("dir2", 0, ""),
-        t("dir2/cfile", 4, "bf07a7fbb825fc0aae7bf4a1177b2b31fcf8a3feeaf7092761e18c859ee52a9c"),
-        t("excludes", 37, "df90b52f0c55dba7a7a940affe482571563b1ac57bd5be4d8a0291e7de928e06"),
-        t("further-excludes", 5, "7eb0a548094fa6295f7fd9200d69973e5f5ec5c04f2a86d998080ac43ecf89f1"),
+        t(
+            "dir2/cfile",
+            4,
+            "bf07a7fbb825fc0aae7bf4a1177b2b31fcf8a3feeaf7092761e18c859ee52a9c",
+        ),
+        t(
+            "excludes",
+            37,
+            "df90b52f0c55dba7a7a940affe482571563b1ac57bd5be4d8a0291e7de928e06",
+        ),
+        t(
+            "further-excludes",
+            5,
+            "7eb0a548094fa6295f7fd9200d69973e5f5ec5c04f2a86d998080ac43ecf89f1",
+        ),
     ]
 }
 
@@ -73,7 +93,10 @@ fn new_test_fs(opts: &[Arc<dyn fs::Option>]) -> Arc<dyn Filesystem> {
         ("dir3/dfile", "quux\n"),
         ("afile", "foo\n"),
         ("bfile", "bar\n"),
-        (".stignore", "#include excludes\n\nbfile\ndir1/cfile\n/dir2/dir21\n"),
+        (
+            ".stignore",
+            "#include excludes\n\nbfile\ndir1/cfile\n/dir2/dir21\n",
+        ),
         ("excludes", "dir2/dfile\n#include further-excludes\n"),
         ("further-excludes", "dir3\n"),
     ];
@@ -100,7 +123,12 @@ fn test_walk_sub() {
     let fchan = walk(&context::todo(), cfg);
     let mut files = Vec::new();
     for f in fchan.iter() {
-        assert!(f.err.is_none(), "Error while scanning {:?}: {}", f.err, f.path);
+        assert!(
+            f.err.is_none(),
+            "Error while scanning {:?}: {}",
+            f.err,
+            f.path
+        );
         files.push(f.file);
     }
 
@@ -109,7 +137,11 @@ fn test_walk_sub() {
 
     assert_eq!(files.len(), 2, "Incorrect length {} != 2", files.len());
     assert_eq!(files[0].name, "dir2", "Incorrect file {} != dir2", files[0]);
-    assert_eq!(files[1].name, "dir2/cfile", "Incorrect file {} != dir2/cfile", files[1]);
+    assert_eq!(
+        files[1].name, "dir2/cfile",
+        "Incorrect file {} != dir2/cfile",
+        files[1]
+    );
 }
 
 #[test]
@@ -125,7 +157,12 @@ fn test_walk() {
 
     let mut tmp = Vec::new();
     for f in fchan.iter() {
-        assert!(f.err.is_none(), "Error while scanning {:?}: {}", f.err, f.path);
+        assert!(
+            f.err.is_none(),
+            "Error while scanning {:?}: {}",
+            f.err,
+            f.path
+        );
         tmp.push(f.file);
     }
     tmp.sort_by(|a, b| a.name.cmp(&b.name));
@@ -142,23 +179,50 @@ fn test_verify() {
     let progress = new_byte_counter();
     go::defer!(progress.close());
 
-    let blocks = blocks(&context::todo(), &mut &data[..], blocksize, -1, Some(&*progress)).unwrap();
+    let blocks = blocks(
+        &context::todo(),
+        &mut &data[..],
+        blocksize,
+        -1,
+        Some(&*progress),
+    )
+    .unwrap();
     let exp = data.len() / blocksize as usize;
-    assert_eq!(blocks.len(), exp, "Incorrect number of blocks {} != {exp}", blocks.len());
+    assert_eq!(
+        blocks.len(),
+        exp,
+        "Incorrect number of blocks {} != {exp}",
+        blocks.len()
+    );
 
-    assert_eq!(data.len() as i64, progress.total(), "Incorrect counter value {} != {}", data.len(), progress.total());
+    assert_eq!(
+        data.len() as i64,
+        progress.total(),
+        "Incorrect counter value {} != {}",
+        data.len(),
+        progress.total()
+    );
 
     let res = verify(&mut &data[..], blocksize, &blocks);
     assert!(res.is_ok(), "Unexpected verify failure {res:?}");
 
     let mut longer = data.clone();
     longer.push(b'\n');
-    assert!(verify(&mut &longer[..], blocksize, &blocks).is_err(), "Unexpected verify success");
+    assert!(
+        verify(&mut &longer[..], blocksize, &blocks).is_err(),
+        "Unexpected verify success"
+    );
 
-    assert!(verify(&mut &data[..data.len() - 1], blocksize, &blocks).is_err(), "Unexpected verify success");
+    assert!(
+        verify(&mut &data[..data.len() - 1], blocksize, &blocks).is_err(),
+        "Unexpected verify success"
+    );
 
     data[42] = 42;
-    assert!(verify(&mut &data[..], blocksize, &blocks).is_err(), "Unexpected verify success");
+    assert!(
+        verify(&mut &data[..], blocksize, &blocks).is_err(),
+        "Unexpected verify success"
+    );
 }
 
 #[test]
@@ -174,12 +238,12 @@ fn test_normalization() {
     // and ignored. A Rust path is always UTF-8 and the fs layer skips names
     // that are not, so it cannot be created here.
     let tests = [
-        "0-A",            // ASCII A -- accepted
-        "1-\u{C4}",       // NFC 'Ä' -- conflicts with the entry below, accepted
+        "0-A",             // ASCII A -- accepted
+        "1-\u{C4}",        // NFC 'Ä' -- conflicts with the entry below, accepted
         "1-\u{41}\u{308}", // NFD 'Ä' -- conflicts with the entry above, ignored
-        "2-\u{C5}",       // NFC 'Å' -- accepted
+        "2-\u{C5}",        // NFC 'Å' -- accepted
         "3-\u{41}\u{303}", // NFD 'Ã' -- converted to NFC
-        "4-\u{2615}",     // U+2615 HOT BEVERAGE (☕) -- accepted
+        "4-\u{2615}",      // U+2615 HOT BEVERAGE (☕) -- accepted
     ];
     let num_invalid = 1;
 
@@ -187,7 +251,9 @@ fn test_normalization() {
 
     for s1 in tests {
         // Create a directory for each of the interesting strings above
-        test_fs.mkdir_all(&format!("normalization/{s1}"), FileMode(0o755)).unwrap();
+        test_fs
+            .mkdir_all(&format!("normalization/{s1}"), FileMode(0o755))
+            .unwrap();
 
         for s2 in tests {
             // Within each dir, create a file with each of the interesting
@@ -220,12 +286,21 @@ fn test_normalization() {
     // themselves, plus the "testdata/normalization" directory
 
     let expected_num = num_valid * num_valid + num_valid + 1;
-    assert_eq!(files.len(), expected_num, "Expected {expected_num} files, got {}, numvalid {num_valid}", files.len());
+    assert_eq!(
+        files.len(),
+        expected_num,
+        "Expected {expected_num} files, got {}, numvalid {num_valid}",
+        files.len()
+    );
 
     // The file names should all be in NFC form.
 
     for f in &files {
-        assert!(is_nfc(&f.name), "File name {:?} is not NFC normalized", f.name);
+        assert!(
+            is_nfc(&f.name),
+            "File name {:?} is not NFC normalized",
+            f.name
+        );
     }
 }
 
@@ -248,10 +323,14 @@ fn test_normalization_darwin_case_fs() {
     const IN_NFD: &str = "\u{41}\u{308}";
 
     // Create dir in NFC
-    test_fs.mkdir(&format!("normalization/dir-{IN_NFC}"), FileMode(0o755)).unwrap();
+    test_fs
+        .mkdir(&format!("normalization/dir-{IN_NFC}"), FileMode(0o755))
+        .unwrap();
 
     // Create file in NFC
-    let fd = test_fs.create(&format!("normalization/dir-{IN_NFC}/file-{IN_NFC}")).unwrap();
+    let fd = test_fs
+        .create(&format!("normalization/dir-{IN_NFC}/file-{IN_NFC}"))
+        .unwrap();
     let _ = fd.close();
 
     // Walk, which should normalize and return
@@ -272,7 +351,10 @@ fn test_normalization_darwin_case_fs() {
             continue;
         }
     }
-    assert!(found_file && found_dir, "Didn't find expected normalization form");
+    assert!(
+        found_file && found_dir,
+        "Didn't find expected normalization form"
+    );
 }
 
 #[test]
@@ -303,14 +385,22 @@ fn test_walk_symlink_unix() {
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("../testdata", dir.path().join("link")).unwrap();
 
-    let fs = fs::new_filesystem(&fs::FILESYSTEM_TYPE_BASIC, dir.path().to_str().unwrap(), &[]);
+    let fs = fs::new_filesystem(
+        &fs::FILESYSTEM_TYPE_BASIC,
+        dir.path().to_str().unwrap(),
+        &[],
+    );
     for path in [".", "link"] {
         // Scan it
         let files = walk_dir(fs.clone(), path, None, None, FlagLocal(0));
 
         // Verify that we got one symlink and with the correct attributes
         assert_eq!(files.len(), 1, "expected 1 symlink, not {}", files.len());
-        assert!(files[0].blocks.is_empty(), "expected zero blocks for symlink, not {}", files[0].blocks.len());
+        assert!(
+            files[0].blocks.is_empty(),
+            "expected zero blocks for symlink, not {}",
+            files[0].blocks.len()
+        );
         assert_eq!(
             files[0].symlink_target,
             b"../testdata",
@@ -334,10 +424,19 @@ fn test_blocksize_hysteresis() {
     let mut current: HashMap<String, protocol::FileInfo> = HashMap::new();
 
     let run_test = |current: &HashMap<String, protocol::FileInfo>, expected_block_size: i64| {
-        let files = walk_dir(sf.clone(), ".", Some(fake_current_filer(current)), None, FlagLocal(0));
+        let files = walk_dir(
+            sf.clone(),
+            ".",
+            Some(fake_current_filer(current)),
+            None,
+            FlagLocal(0),
+        );
         assert_eq!(files.len(), 1, "expected one file, not {}", files.len());
         let s = files[0].block_size();
-        assert_eq!(s, expected_block_size, "incorrect block size {s} != expected {expected_block_size}");
+        assert_eq!(
+            s, expected_block_size,
+            "incorrect block size {s} != expected {expected_block_size}"
+        );
     };
 
     // Scan with no previous knowledge. We should get a 512 KiB block size.
@@ -347,7 +446,12 @@ fn test_blocksize_hysteresis() {
     // Scan on the assumption that previous size was 256 KiB. Retain 256 KiB
     // block size.
 
-    for (raw_block_size, expected) in [(256 << 10, 256 << 10), (1 << 20, 1 << 20), (128 << 10, 512 << 10), (2 << 20, 512 << 10)] {
+    for (raw_block_size, expected) in [
+        (256 << 10, 256 << 10),
+        (1 << 20, 1 << 20),
+        (128 << 10, 512 << 10),
+        (2 << 20, 512 << 10),
+    ] {
         current.insert(
             "testfile.dat".to_string(),
             protocol::FileInfo {
@@ -374,10 +478,20 @@ fn test_walk_receive_only() {
     // set the ReceiveOnly flag on it, because that's the flag we give the
     // walker to set.
 
-    let files = walk_dir(sf.clone(), ".", Some(fake_current_filer(&current)), None, protocol::FLAG_LOCAL_RECEIVE_ONLY);
+    let files = walk_dir(
+        sf.clone(),
+        ".",
+        Some(fake_current_filer(&current)),
+        None,
+        protocol::FLAG_LOCAL_RECEIVE_ONLY,
+    );
     assert_eq!(files.len(), 1, "Should have scanned one file");
 
-    assert_eq!(files[0].local_flags, protocol::FLAG_LOCAL_RECEIVE_ONLY, "Should have set the ReceiveOnly flag");
+    assert_eq!(
+        files[0].local_flags,
+        protocol::FLAG_LOCAL_RECEIVE_ONLY,
+        "Should have set the ReceiveOnly flag"
+    );
 
     // Update the CurrentFiler and scan again. It should not return
     // anything, because the file has not changed. This verifies that the
@@ -387,7 +501,13 @@ fn test_walk_receive_only() {
     let mut cur = files[0].clone();
     current.insert(cur.name.clone(), cur.clone());
 
-    let files = walk_dir(sf.clone(), ".", Some(fake_current_filer(&current)), None, protocol::FLAG_LOCAL_RECEIVE_ONLY);
+    let files = walk_dir(
+        sf.clone(),
+        ".",
+        Some(fake_current_filer(&current)),
+        None,
+        protocol::FLAG_LOCAL_RECEIVE_ONLY,
+    );
     assert!(files.is_empty(), "Should not have scanned anything");
 
     // Now pretend the file was previously ignored instead. We should pick up
@@ -396,10 +516,20 @@ fn test_walk_receive_only() {
     cur.local_flags = protocol::FLAG_LOCAL_IGNORED;
     current.insert(cur.name.clone(), cur);
 
-    let files = walk_dir(sf.clone(), ".", Some(fake_current_filer(&current)), None, protocol::FLAG_LOCAL_RECEIVE_ONLY);
+    let files = walk_dir(
+        sf.clone(),
+        ".",
+        Some(fake_current_filer(&current)),
+        None,
+        protocol::FLAG_LOCAL_RECEIVE_ONLY,
+    );
     assert_eq!(files.len(), 1, "Should have scanned one file");
 
-    assert_eq!(files[0].local_flags, protocol::FLAG_LOCAL_RECEIVE_ONLY, "Should have set the ReceiveOnly flag");
+    assert_eq!(
+        files[0].local_flags,
+        protocol::FLAG_LOCAL_RECEIVE_ONLY,
+        "Should have set the ReceiveOnly flag"
+    );
 }
 
 #[test]
@@ -415,14 +545,38 @@ fn test_scan_ownership_posix() {
     let _ = fake_fs.mkdir("user-owned-dir", FileMode(0o755));
     let _ = fake_fs.lchown("user-owned-dir", "2345", "6789");
 
-    let expected: &[(&str, i64, i64)] = &[("root-owned", 0, 0), ("user-owned", 1234, 5678), ("user-owned-dir", 2345, 6789)];
+    let expected: &[(&str, i64, i64)] = &[
+        ("root-owned", 0, 0),
+        ("user-owned", 1234, 5678),
+        ("user-owned-dir", 2345, 6789),
+    ];
 
-    let files = walk_dir(fake_fs.clone(), ".", Some(fake_current_filer(&current)), None, FlagLocal(0));
-    assert_eq!(files.len(), expected.len(), "expected {} items, not {}", expected.len(), files.len());
+    let files = walk_dir(
+        fake_fs.clone(),
+        ".",
+        Some(fake_current_filer(&current)),
+        None,
+        FlagLocal(0),
+    );
+    assert_eq!(
+        files.len(),
+        expected.len(),
+        "expected {} items, not {}",
+        expected.len(),
+        files.len()
+    );
     for (i, (name, uid, gid)) in expected.iter().enumerate() {
-        assert_eq!(files[i].name, *name, "expected {name}, got {}", files[i].name);
+        assert_eq!(
+            files[i].name, *name,
+            "expected {name}, got {}",
+            files[i].name
+        );
 
-        let unix = files[i].platform.unix.as_ref().unwrap_or_else(|| panic!("failed to load POSIX data on {}", files[i].name));
+        let unix = files[i]
+            .platform
+            .unix
+            .as_ref()
+            .unwrap_or_else(|| panic!("failed to load POSIX data on {}", files[i].name));
         assert_eq!(unix.uid, *uid, "expected {uid}, got {}", unix.uid);
         assert_eq!(unix.gid, *gid, "expected {gid}, got {}", unix.gid);
     }
@@ -453,7 +607,11 @@ fn walk_dir(
     cfg.scan_ownership = true;
     let fchan = walk(&context::todo(), cfg);
 
-    let mut tmp: Vec<protocol::FileInfo> = fchan.iter().filter(|f| f.err.is_none()).map(|f| f.file).collect();
+    let mut tmp: Vec<protocol::FileInfo> = fchan
+        .iter()
+        .filter(|f| f.err.is_none())
+        .map(|f| f.file)
+        .collect();
     tmp.sort_by(|a, b| a.name.cmp(&b.name));
 
     tmp
@@ -509,13 +667,24 @@ fn test_stop_walk() {
     let mut files = 0;
     loop {
         let res = fchan.recv().expect("channel closed early");
-        assert!(res.err.is_none(), "Error while scanning {:?}: {}", res.err, res.path);
+        assert!(
+            res.err.is_none(),
+            "Error while scanning {:?}: {}",
+            res.err,
+            res.path
+        );
         let f = res.file;
         if f.is_directory() {
-            assert!(!f.name.is_empty() && f.permissions != 0, "Bad directory entry {f}");
+            assert!(
+                !f.name.is_empty() && f.permissions != 0,
+                "Bad directory entry {f}"
+            );
             dirs += 1;
         } else {
-            assert!(!f.name.is_empty() && !f.blocks.is_empty() && f.permissions != 0, "Bad file entry {f}");
+            assert!(
+                !f.name.is_empty() && !f.blocks.is_empty() && f.permissions != 0,
+                "Bad file entry {f}"
+            );
             files += 1;
         }
         if dirs > 5 && files > 5 {
@@ -533,7 +702,10 @@ fn test_stop_walk() {
     // goroutine can also have one directory entry in-flight on finishedChan
     // (directories bypass the hashers).
     let extra = fchan.iter().count();
-    assert!(extra <= NUM_HASHERS + 1, "unexpected extra entries received after cancel: {extra}");
+    assert!(
+        extra <= NUM_HASHERS + 1,
+        "unexpected extra entries received after cancel: {extra}"
+    );
 }
 
 #[test]
@@ -544,7 +716,10 @@ fn test_issue4799() {
     let _ = fd.close();
 
     let files = walk_dir(fs.clone(), "/foo", None, None, FlagLocal(0));
-    assert!(files.len() == 1 && files[0].name == "foo", "Received unexpected file infos when walking \"/foo\" {files:?}");
+    assert!(
+        files.len() == 1 && files[0].name == "foo",
+        "Received unexpected file infos when walking \"/foo\" {files:?}"
+    );
 }
 
 #[test]
@@ -557,7 +732,9 @@ fn test_recurse_include() {
 	";
     let test_fs = new_test_fs(&[]);
     let ignores = new_ignores(&test_fs);
-    ignores.parse(&mut stignore.as_bytes(), ".stignore").unwrap();
+    ignores
+        .parse(&mut stignore.as_bytes(), ".stignore")
+        .unwrap();
 
     let files = walk_dir(test_fs.clone(), ".", None, Some(ignores), FlagLocal(0));
 
@@ -579,9 +756,19 @@ fn test_recurse_include() {
         "dir2/dir21/efile/ign/efile",
     ];
     let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names.len(), expected.len(), "Got {} files {names:?}, expected {} files at {expected:?}", names.len(), expected.len());
+    assert_eq!(
+        names.len(),
+        expected.len(),
+        "Got {} files {names:?}, expected {} files at {expected:?}",
+        names.len(),
+        expected.len()
+    );
     for i in 0..files.len() {
-        assert_eq!(files[i].name, expected[i], "Got {}, expected file at {}", files[i], expected[i]);
+        assert_eq!(
+            files[i].name, expected[i],
+            "Got {}, expected file at {}",
+            files[i], expected[i]
+        );
     }
 }
 
@@ -613,14 +800,28 @@ fn test_issue4841() {
 
     let mut files = Vec::new();
     for f in fchan.iter() {
-        assert!(f.err.is_none(), "Error while scanning {:?}: {}", f.err, f.path);
+        assert!(
+            f.err.is_none(),
+            "Error while scanning {:?}: {}",
+            f.err,
+            f.path
+        );
         files.push(f.file);
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
 
-    assert_eq!(files.len(), 1, "Expected 1 file, got {}: {files:?}", files.len());
+    assert_eq!(
+        files.len(),
+        1,
+        "Expected 1 file, got {}: {files:?}",
+        files.len()
+    );
     let expected = protocol::Vector::default().update(protocol::LOCAL_DEVICE_ID.short());
-    assert!(files[0].version == expected, "Expected Version == {expected:?}, got {:?}", files[0].version);
+    assert!(
+        files[0].version == expected,
+        "Expected Version == {expected:?}, got {:?}",
+        files[0].version
+    );
 }
 
 /// TestNotExistingError reproduces https://github.com/syncthing/syncthing/issues/5385
@@ -710,7 +911,12 @@ fn test_included_subdir() {
 
     let mut found = false;
     for f in fchan.iter() {
-        assert!(f.err.is_none(), "Error while scanning {:?}: {}", f.err, f.path);
+        assert!(
+            f.err.is_none(),
+            "Error while scanning {:?}: {}",
+            f.err,
+            f.path
+        );
         assert!(!f.file.is_ignored(), "File is ignored: {}", f.file.name);
         if f.file.name == name {
             found = true;
@@ -725,12 +931,18 @@ fn test_included_subdir() {
 fn verify(r: &mut dyn Read, blocksize: i64, blocks: &[protocol::BlockInfo]) -> Result<(), Error> {
     for (i, block) in blocks.iter().enumerate() {
         let mut buf = Vec::new();
-        r.take(blocksize as u64).read_to_end(&mut buf).map_err(Error::from)?;
+        r.take(blocksize as u64)
+            .read_to_end(&mut buf)
+            .map_err(Error::from)?;
 
         let hash = Sha256::digest(&buf);
 
         if hash.as_slice() != block.hash.as_slice() {
-            return Err(errors::new(format!("hash mismatch {} != {} for block {i}", hex(&hash), hex(&block.hash))));
+            return Err(errors::new(format!(
+                "hash mismatch {} != {} for block {i}",
+                hex(&hash),
+                hex(&block.hash)
+            )));
         }
     }
 

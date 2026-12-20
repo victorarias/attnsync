@@ -13,3 +13,10 @@ slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
 config = { package = "st-config", path = "../../lib/config" }
 events = { package = "st-events", path = "../../lib/events" }
 fs = { package = "st-fs", path = "../../lib/fs" }
+parking_lot = "0.12"
+serde_json = "1"
+
+[dev-dependencies]
+build = { package = "st-build", path = "../../lib/build" }
+protocol = { package = "st-protocol", path = "../../lib/protocol" }
+suture = { path = "../../third_party/suture" }

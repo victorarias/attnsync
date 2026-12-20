@@ -15,3 +15,9 @@ config = { package = "st-config", path = "../../lib/config" }
 fs = { package = "st-fs", path = "../../lib/fs" }
 osutil = { package = "st-osutil", path = "../../lib/osutil" }
 stringutil = { package = "st-stringutil", path = "../../lib/stringutil" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+shell-words = "1"
+
+[dev-dependencies]
+tempfile = "3"

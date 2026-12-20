@@ -10,3 +10,8 @@ path = "src/lib.rs"
 [dependencies]
 go = { package = "st-go", path = "../../go" }
 db = { package = "st-db", path = "../../internal/db" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+sqlite = { package = "st-db-sqlite", path = "../../internal/db/sqlite" }
+tempfile = "3"

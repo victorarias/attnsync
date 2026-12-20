@@ -1086,6 +1086,7 @@ dependencies = [
  "st-go",
  "st-protocol",
  "suture",
+ "tempfile",
 ]
 
 [[package]]
@@ -1424,8 +1425,11 @@ dependencies = [
 name = "st-stats"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "st-db",
+ "st-db-sqlite",
  "st-go",
+ "tempfile",
 ]
 
 [[package]]

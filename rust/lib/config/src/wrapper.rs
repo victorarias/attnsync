@@ -379,13 +379,13 @@ impl Wrapper for WrapperImpl {
         let st = self.mut_.lock();
         let debug = slogutil::adapter(Some(&self.sl));
 
-        let mut fd = tmp_osutil::create_atomic(&self.path).inspect_err(|err| {
+        let mut fd = osutil::create_atomic(&self.path).inspect_err(|err| {
             debug.debugln(&[&"CreateAtomic:", err]);
         })?;
 
         if let Err(err) = st
             .cfg
-            .write_xml(&mut tmp_osutil::line_endings_writer(&mut fd))
+            .write_xml(&mut osutil::line_endings_writer(&mut fd))
         {
             debug.debugln(&[&"WriteXML:", &err]);
             let _ = fd.close();
@@ -574,31 +574,4 @@ struct ModifyEntry {
 struct ModifyResult {
     w: Arc<dyn Waiter>,
     err: Option<Error>,
-}
-
-// TEMP-OSUTIL: stand-in for osutil's CreateAtomic and LineEndingsWriter until
-// lib/osutil is converted. It writes in place, not atomically. To remove:
-// change `tmp_osutil::` to `osutil::` in `save` and delete this module.
-mod tmp_osutil {
-    use go::errors::Error;
-    pub struct AtomicWriter(std::fs::File);
-    impl AtomicWriter {
-        pub fn close(self) -> Result<(), Error> {
-            Ok(())
-        }
-    }
-    impl std::io::Write for AtomicWriter {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.write(b)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
-        }
-    }
-    pub fn create_atomic(p: &str) -> Result<AtomicWriter, Error> {
-        Ok(AtomicWriter(std::fs::File::create(p).map_err(Error::from)?))
-    }
-    pub fn line_endings_writer<W: std::io::Write>(w: W) -> W {
-        w
-    }
 }

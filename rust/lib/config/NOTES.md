@@ -6,17 +6,6 @@ passes except the ones listed at the end. Reading every file in
 error texts to Go's, and so does a JSON round trip (checked against the Go
 package with a scratch program, not committed).
 
-## Temporary: osutil
-
-`lib/osutil` is not converted yet. `Wrapper::save` calls a private
-stand-in module `tmp_osutil` at the end of `wrapper.rs` (marked
-`TEMP-OSUTIL`). It writes the file in place, not atomically, and does not
-convert line endings. When osutil exists, change `tmp_osutil::` to
-`osutil::` in `save` and delete the module. Save needs
-`osutil::create_atomic(path) -> Result<AtomicWriter, Error>` with
-`AtomicWriter: io::Write` and `close(self) -> Result<(), Error>`, and
-`osutil::line_endings_writer(w: impl io::Write) -> impl io::Write`.
-
 ## Extra files
 
 - `encoding.rs` stands in for the reflection-driven parts of Go's

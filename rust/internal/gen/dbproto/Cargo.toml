@@ -8,5 +8,10 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../../go" }
 bep = { package = "st-gen-bep", path = "../../../internal/gen/bep" }
+prost = "0.14"
+prost-types = "0.14"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"

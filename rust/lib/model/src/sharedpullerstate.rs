@@ -80,21 +80,42 @@ pub(crate) fn new_shared_puller_state(
     fsync: bool,
     loggers: Option<&Logger>,
 ) -> Arc<SharedPullerState> {
-    let _ = (
-        file,
-        filesystem,
-        folder_id,
-        temp_name,
-        blocks,
-        reused,
+    // Map the existing blocks by hash to block index in the current file
+    let mut blocks_map = HashMap::with_capacity(cur_file.blocks.len());
+    for (idx, block) in cur_file.blocks.iter().enumerate() {
+        blocks_map.insert(block.hash.clone(), idx as i64);
+    }
+
+    let real_name = file.name.clone();
+    Arc::new(SharedPullerState {
+        sl: slogutil::logger(loggers),
+        fs: filesystem,
+        folder: folder_id.to_string(),
+        temp_name: temp_name.to_string(),
+        real_name,
+        reused: reused.len() as i64,
         ignore_perms,
         has_cur_file,
         cur_file,
+        cur_file_blocks: blocks_map,
         sparse,
+        created: go::time::now(),
         fsync,
-        loggers,
-    );
-    todo!("sharedpullerstate.go:newSharedPullerState")
+        mut_: RwLock::new(SharedPullerStateMut {
+            file,
+            err: None,
+            writer: None,
+            copy_total: blocks.len() as i64,
+            pull_total: 0,
+            copy_origin: 0,
+            copy_needed: blocks.len() as i64,
+            pull_needed: 0,
+            updated: go::time::now(),
+            closed: false,
+            available: reused,
+            available_updated: go::time::now(),
+        }),
+    })
 }
 
 /// A momentary state representing the progress of the puller
@@ -151,12 +172,33 @@ impl SharedPullerState {
     /// tempFile returns the fd for the temporary file, reusing an open fd
     /// or creating the file as necessary.
     pub(crate) fn temp_file(&self) -> Result<Arc<LockedWriterAt>, Error> {
-        todo!("sharedpullerstate.go:sharedPullerState.tempFile")
+        let mut st = self.mut_.write();
+
+        // If we've already hit an error, return early
+        if let Some(err) = &st.err {
+            return Err(err.clone());
+        }
+
+        // If the temp file is already open, return the file descriptor
+        if let Some(writer) = &st.writer {
+            return Ok(writer.clone());
+        }
+
+        if let Err(err) = self.add_writer_locked(&mut st) {
+            Self::fail_locked(&mut st, Some(err.clone()));
+            return Err(err);
+        }
+
+        Ok(st.writer.clone().expect("addWriterLocked sets the writer"))
     }
 
     pub(crate) fn add_writer_locked(&self, st: &mut SharedPullerStateMut) -> Result<(), Error> {
-        let _ = st;
-        todo!("sharedpullerstate.go:sharedPullerState.addWriterLocked")
+        crate::in_writable_dir(
+            &mut |path| self.temp_file_in_writable_dir(st, path),
+            &self.fs,
+            &self.temp_name,
+            self.ignore_perms,
+        )
     }
 
     /// tempFileInWritableDir should only be called from tempFile.
@@ -165,8 +207,86 @@ impl SharedPullerState {
         st: &mut SharedPullerStateMut,
         _path: &str,
     ) -> Result<(), Error> {
-        let _ = st;
-        todo!("sharedpullerstate.go:sharedPullerState.tempFileInWritableDir")
+        // The permissions to use for the temporary file should be those of the
+        // final file, except we need user read & write at minimum. The
+        // permissions will be set to the final value later, but in the meantime
+        // we don't want to have a temporary file with looser permissions than
+        // the final outcome.
+        let mut mode = fs::FileMode(st.file.permissions | 0o600);
+        if self.ignore_perms {
+            // When ignorePerms is set we use a very permissive mode and let the
+            // system umask filter it.
+            mode = fs::FileMode(0o666);
+        }
+
+        // Attempt to create the temp file
+        // RDWR because of issue #2994.
+        let mut flags = fs::OPT_READ_WRITE;
+        if self.reused == 0 {
+            flags |= fs::OPT_CREATE | fs::OPT_EXCLUSIVE;
+        } else if !self.ignore_perms {
+            // With sufficiently bad luck when exiting or crashing, we may have
+            // had time to chmod the temp file to read only state but not yet
+            // moved it to its final name. This leaves us with a read only temp
+            // file that we're going to try to reuse. To handle that, we need to
+            // make sure we have write permissions on the file before opening it.
+            //
+            // When ignorePerms is set we trust that the permissions are fine
+            // already and make no modification, as we would otherwise override
+            // what the umask dictates.
+
+            if let Err(err) = self.fs.chmod(&self.temp_name, mode) {
+                return Err(go::errorf!(err; "setting perms on temp file: {}", err));
+            }
+        }
+        let fd = match self.fs.open_file(&self.temp_name, flags, mode) {
+            Ok(fd) => fd,
+            Err(err) => return Err(go::errorf!(err; "opening temp file: {}", err)),
+        };
+
+        // Hide the temporary file
+        let _ = self.fs.hide(&self.temp_name);
+
+        // Don't truncate symlink files, as that will mean that the path will
+        // contain a bunch of nulls.
+        if self.sparse && !st.file.is_symlink() {
+            let mut size = st.file.size;
+            // Trailer added to encrypted files
+            if !st.file.encrypted.is_empty() {
+                size += encryption_trailer_size(&st.file);
+            }
+            // Truncate sets the size of the file. This creates a sparse file or a
+            // space reservation, depending on the underlying filesystem.
+            if let Err(err) = fd.truncate(size) {
+                // The truncate call failed. That can happen in some cases when
+                // space reservation isn't possible or over some network
+                // filesystems... This generally doesn't matter.
+
+                if self.reused > 0 {
+                    // ... but if we are attempting to reuse a file we have a
+                    // corner case when the old file is larger than the new one
+                    // and we can't just overwrite blocks and let the old data
+                    // linger at the end. In this case we attempt a delete of
+                    // the file and hope for better luck next time, when we
+                    // should come around with s.reused == 0.
+
+                    let _ = fd.close();
+
+                    if let Err(rem_err) = self.fs.remove(&self.temp_name) {
+                        slogutil::adapter(Some(&self.sl))
+                            .debugln(&[&"failed to remove temporary file:", &rem_err]);
+                    }
+
+                    return Err(err);
+                }
+            }
+        }
+
+        // Same fd will be used by all writers
+        st.writer = Some(Arc::new(LockedWriterAt {
+            fd: RwLock::new(fd),
+        }));
+        Ok(())
     }
 
     /// fail sets the error on the puller state compose of error, and marks the
@@ -188,8 +308,19 @@ impl SharedPullerState {
     }
 
     pub(crate) fn copy_done(&self, block: &BlockInfo) {
-        let _ = block;
-        todo!("sharedpullerstate.go:sharedPullerState.copyDone")
+        let mut st = self.mut_.write();
+        st.copy_needed -= 1;
+        st.updated = go::time::now();
+        let idx = block.offset / st.file.block_size();
+        st.available.push(idx);
+        st.available_updated = go::time::now();
+        slogutil::adapter(Some(&self.sl)).debugln(&[
+            &"sharedPullerState",
+            &self.folder,
+            &st.file.name,
+            &"copyNeeded ->",
+            &st.copy_needed,
+        ]);
     }
 
     pub(crate) fn copied_from_origin(&self) {
@@ -206,12 +337,35 @@ impl SharedPullerState {
     }
 
     pub(crate) fn pull_started(&self) {
-        todo!("sharedpullerstate.go:sharedPullerState.pullStarted")
+        let mut st = self.mut_.write();
+        st.copy_total -= 1;
+        st.copy_needed -= 1;
+        st.pull_total += 1;
+        st.pull_needed += 1;
+        st.updated = go::time::now();
+        slogutil::adapter(Some(&self.sl)).debugln(&[
+            &"sharedPullerState",
+            &self.folder,
+            &st.file.name,
+            &"pullNeeded start ->",
+            &st.pull_needed,
+        ]);
     }
 
     pub(crate) fn pull_done(&self, block: &BlockInfo) {
-        let _ = block;
-        todo!("sharedpullerstate.go:sharedPullerState.pullDone")
+        let mut st = self.mut_.write();
+        st.pull_needed -= 1;
+        st.updated = go::time::now();
+        let idx = block.offset / st.file.block_size();
+        st.available.push(idx);
+        st.available_updated = go::time::now();
+        slogutil::adapter(Some(&self.sl)).debugln(&[
+            &"sharedPullerState",
+            &self.folder,
+            &st.file.name,
+            &"pullNeeded done ->",
+            &st.pull_needed,
+        ]);
     }
 
     /// finalClose atomically closes and returns closed status of a file. A true
@@ -220,17 +374,82 @@ impl SharedPullerState {
     /// return value indicates the file is not ready to be closed, or is already
     /// closed and should in either case not be finished off now.
     pub(crate) fn final_close(&self) -> (bool, Option<Error>) {
-        todo!("sharedpullerstate.go:sharedPullerState.finalClose")
+        let mut st = self.mut_.write();
+
+        if st.closed {
+            // Already closed
+            return (false, None);
+        }
+
+        if st.pull_needed + st.copy_needed != 0 && st.err.is_none() {
+            // Not done yet, and not errored
+            return (false, None);
+        }
+
+        if st.writer.is_none()
+            && st.err.is_none()
+            // If we didn't even create a temp file up to this point, now is the
+            // time to do so. This also truncates the file to the correct size
+            // if we're using sparse file. If we already errored there's nothing
+            // to do about it here.
+            && let Err(err) = self.add_writer_locked(&mut st)
+        {
+            Self::fail_locked(&mut st, Some(err));
+        }
+
+        if let Some(writer) = st.writer.clone() {
+            if !st.file.encrypted.is_empty() {
+                let res = self.finalize_encrypted(&mut st).err();
+                Self::fail_locked(&mut st, res);
+            }
+            let res = writer.sync_close(self.fsync).err();
+            Self::fail_locked(&mut st, res);
+            st.writer = None;
+        }
+
+        st.closed = true;
+
+        // Unhide the temporary file when we close it, as it's likely to
+        // immediately be renamed to the final name. If this is a failed temp
+        // file we will also unhide it, but I'm fine with that as we're now
+        // leaving it around for potentially quite a while.
+        let _ = self.fs.unhide(&self.temp_name);
+
+        (true, st.err.clone())
     }
 
+    /// finalizeEncrypted adds a trailer to the encrypted file containing the
+    /// serialized FileInfo and the length of that FileInfo. When initializing a
+    /// folder from encrypted data we can extract this FileInfo from the end of
+    /// the file and regain the original metadata.
     pub(crate) fn finalize_encrypted(&self, st: &mut SharedPullerStateMut) -> Result<(), Error> {
-        let _ = st;
-        todo!("sharedpullerstate.go:sharedPullerState.finalizeEncrypted")
+        let writer = st
+            .writer
+            .clone()
+            .expect("finalizeEncrypted needs the writer");
+        let trailer_size = write_encryption_trailer(&st.file, &|p, off| writer.write_at(p, off))?;
+        st.file.size += trailer_size;
+        st.file.encryption_trailer_size = trailer_size;
+        Ok(())
     }
 
     /// Progress returns the momentarily progress for the puller
     pub(crate) fn progress(&self) -> PullerProgress {
-        todo!("sharedpullerstate.go:sharedPullerState.Progress")
+        let st = self.mut_.read();
+        let total = self.reused + st.copy_total + st.pull_total;
+        let done = total - st.copy_needed - st.pull_needed;
+        let file = st.file.blocks.len() as i64;
+        PullerProgress {
+            total,
+            reused: self.reused,
+            copied_from_origin: st.copy_origin,
+            copied_from_elsewhere: st.copy_total - st.copy_needed - st.copy_origin,
+            pulled: st.pull_total - st.pull_needed,
+            pulling: st.pull_needed,
+            bytes_total: blocks_to_size(total, file, st.file.block_size(), st.file.size),
+            bytes_done: blocks_to_size(done, file, st.file.block_size(), st.file.size),
+            ..Default::default()
+        }
     }
 
     /// Updated returns the time when any of the progress related counters was last updated.
@@ -254,13 +473,24 @@ pub(crate) fn write_encryption_trailer(
     file: &FileInfo,
     writer: &dyn Fn(&[u8], i64) -> Result<usize, Error>,
 ) -> Result<i64, Error> {
-    let _ = (file, writer);
-    todo!("sharedpullerstate.go:writeEncryptionTrailer")
+    // Here the file is in native format, while encryption happens in
+    // wire format (always slashes).
+    let mut wire_file = file.clone();
+    wire_file.name = osutil::normalized_filename(&wire_file.name);
+
+    let trailer_size = encryption_trailer_size(&wire_file);
+    let mut bs = vec![0u8; trailer_size as usize];
+    let n = protoutil::marshal_to(&mut bs, &wire_file.to_wire(false))?;
+    bs[n..n + 4].copy_from_slice(&(n as u32).to_be_bytes());
+    bs.truncate(n + 4);
+
+    writer(&bs, wire_file.size)?;
+
+    Ok(trailer_size)
 }
 
 pub(crate) fn encryption_trailer_size(file: &FileInfo) -> i64 {
-    let _ = file;
-    todo!("sharedpullerstate.go:encryptionTrailerSize")
+    prost::Message::encoded_len(&file.to_wire(false)) as i64 + 4 // XXX: Inefficient
 }
 
 pub(crate) fn blocks_to_size(

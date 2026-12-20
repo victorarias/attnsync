@@ -1026,7 +1026,10 @@ dependencies = [
 name = "st-attnsync"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "st-config",
+ "st-db",
  "st-db-sqlite",
  "st-events",
  "st-go",
@@ -1034,8 +1037,25 @@ dependencies = [
  "st-model",
  "st-protocol",
  "st-slogutil",
+ "st-stats",
  "st-svcutil",
+ "st-ur-contract",
+ "st-versioner",
  "suture",
+ "tempfile",
+]
+
+[[package]]
+name = "st-attnsync-peer"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "st-attnsync",
+ "st-config",
+ "st-events",
+ "st-go",
+ "st-protocol",
 ]
 
 [[package]]
@@ -1280,7 +1300,10 @@ dependencies = [
 name = "st-model"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "libc",
  "parking_lot",
+ "prost",
  "serde",
  "serde_json",
  "sha2",

@@ -35,8 +35,9 @@ impl BlockPullReorderer for RandomOrderBlockPullReorderer {
     }
 }
 
-/// Go's `shuffle func(any)`, replaced by tests.
-pub(crate) type ShuffleFn = Box<dyn Fn(&mut [BlockInfo]) + Send + Sync>;
+/// Go's `shuffle func(any)`, replaced by tests. Go only ever shuffles the
+/// chunk index slice with it, so it takes the indexes.
+pub(crate) type ShuffleFn = Box<dyn Fn(&mut [usize]) + Send + Sync>;
 
 pub(crate) struct StandardBlockPullReorderer {
     pub(crate) my_index: i64,
@@ -49,14 +50,62 @@ pub(crate) fn new_standard_block_pull_reorderer(
     id: DeviceID,
     other_devices: &[DeviceID],
 ) -> StandardBlockPullReorderer {
-    let _ = (id, other_devices);
-    todo!("blockpullreorderer.go:newStandardBlockPullReorderer")
+    let mut all_devices = other_devices.to_vec();
+    all_devices.push(id);
+    all_devices.sort_by(|a, b| a.compare(b));
+    // Find our index
+    let mut my_index: i64 = -1;
+    for (i, dev) in all_devices.iter().enumerate() {
+        if *dev == id {
+            my_index = i as i64;
+            break;
+        }
+    }
+    if my_index < 0 {
+        panic!("bug: could not find my own index");
+    }
+    StandardBlockPullReorderer {
+        my_index,
+        count: all_devices.len() as i64,
+        shuffle: Box::new(rand::shuffle::<usize>),
+    }
 }
 
 impl BlockPullReorderer for StandardBlockPullReorderer {
     fn reorder(&self, blocks: Vec<BlockInfo>) -> Vec<BlockInfo> {
-        let _ = blocks;
-        todo!("blockpullreorderer.go:standardBlockPullReorderer.Reorder")
+        if blocks.is_empty() {
+            return blocks;
+        }
+
+        // Split the blocks into len(allDevices) chunks. Chunk count might be less than device count, if there are more
+        // devices than blocks.
+        let chunks = chunk(&blocks, self.count as usize);
+
+        let mut new_blocks = Vec::with_capacity(blocks.len());
+
+        // First add our own chunk. We might fall off the list if there are more devices than chunks...
+        let my_index = self.my_index as usize;
+        if my_index < chunks.len() {
+            new_blocks.extend_from_slice(&chunks[my_index]);
+        }
+
+        // The rest of the chunks we fetch in a random order in whole chunks.
+        // Generate chunk index slice and shuffle it
+        let mut indexes: Vec<usize> = Vec::with_capacity(chunks.len().saturating_sub(1));
+        for i in 0..chunks.len() {
+            if i != my_index {
+                indexes.push(i);
+            }
+        }
+
+        (self.shuffle)(&mut indexes);
+
+        // Append the chunks in the order of the index slices.
+        for idx in indexes {
+            new_blocks.extend_from_slice(&chunks[idx]);
+        }
+
+        new_blocks
     }
 }
 

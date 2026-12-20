@@ -8,4 +8,6 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+libc = "0.2"
+ipnet = "2"
 go = { package = "st-go", path = "../../go" }

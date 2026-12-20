@@ -14,3 +14,9 @@ build = { package = "st-build", path = "../../lib/build" }
 fs = { package = "st-fs", path = "../../lib/fs" }
 ignoreresult = { package = "st-ignore-ignoreresult", path = "../../lib/ignore/ignoreresult" }
 osutil = { package = "st-osutil", path = "../../lib/osutil" }
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+rand = { package = "st-rand", path = "../../lib/rand" }
+tempfile = "3"

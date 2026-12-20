@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ad3b87b815230e9ca03a2397976d5c9360a24ba6fa13e476420eb2b12628863e # shrinks to first = [Create(1)], then = [Truncate(1, 1)]
+cc 51b1be01a1da88ee9529a7f374e3f09c9a8306eb05b5e953ffaa63c6a7b6a551 # shrinks to old = [], new = [0], lose_unsynced = true, seed = 0

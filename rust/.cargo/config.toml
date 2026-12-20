@@ -1,0 +1,8 @@
+# The simulation seeds tokio's own random choices (the branch order of an
+# unbiased select!) from the run's seed, so a failing seed replays the same run.
+# tokio's Builder::rng_seed exists only under this cfg. RUSTFLAGS (or
+# RUSTDOCFLAGS) in the environment replaces these lists, and the simulation
+# then refuses to compile.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+rustdocflags = ["--cfg", "tokio_unstable"]

@@ -1,0 +1,4 @@
+The correct copier failed this seed before it landed: a write that failed
+after the file had landed (the rename done, the folder's sync failed) left the
+outpost's view of what it held behind its disk, so a later delete at the home
+was never sent. Fixed by scanning the outpost's disk on every connection.

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["clock", "disk", "link", "sim"]
+
+[workspace.package]
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+attnsync-clock = { path = "clock" }
+attnsync-disk = { path = "disk" }
+attnsync-link = { path = "link" }
+proptest = "1"
+tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+
+# The simulation runs thousands of steps per test: unoptimized, the copier's
+# harness tests took 4.7 s; at these levels 0.5 s.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"

@@ -1,0 +1,5 @@
+caught: records-before-placing
+caught: in-sync-ignores-watcher
+caught: leaks-a-task
+The first seed of the planted-bug search in sim/tests/harness.rs that catches
+each of the copier's planted bugs (C401).

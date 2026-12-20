@@ -1,0 +1,12 @@
+[package]
+name = "attnsync-clock"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

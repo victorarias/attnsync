@@ -1,0 +1,5 @@
+The correct copier failed this seed before it landed: an outpost that crashed
+after it placed a file and before it recorded it trusted its record on restart,
+so a later delete at the home was never sent and the home said it was in sync.
+Found by the fresh seeds of the CI mode. Fixed by having the outpost scan its
+disk on every connection.

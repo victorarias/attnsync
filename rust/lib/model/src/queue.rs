@@ -38,12 +38,29 @@ impl JobQueue {
     }
 
     pub(crate) fn pop(&self) -> Option<String> {
-        todo!("queue.go:jobQueue.Pop")
+        let mut q = self.mut_.lock();
+
+        if q.queued.is_empty() {
+            return None;
+        }
+
+        let f = q.queued.remove(0).name;
+        q.progress.push(f.clone());
+
+        Some(f)
     }
 
     pub(crate) fn bring_to_front(&self, filename: &str) {
-        let _ = filename;
-        todo!("queue.go:jobQueue.BringToFront")
+        let mut q = self.mut_.lock();
+
+        if let Some(i) = q.queued.iter().position(|cur| cur.name == filename)
+            && i > 0
+        {
+            // Shift the elements before the selected element one step to
+            // the right, overwriting the selected element, and put the
+            // selected element at the front
+            q.queued[..=i].rotate_right(1);
+        }
     }
 
     pub(crate) fn done(&self, file: &str) {
@@ -56,8 +73,40 @@ impl JobQueue {
     /// Jobs returns a paginated list of file currently being pulled and files queued
     /// to be pulled. It also returns how many items were skipped.
     pub(crate) fn jobs(&self, page: i64, perpage: i64) -> (Vec<String>, Vec<String>, i64) {
-        let _ = (page, perpage);
-        todo!("queue.go:jobQueue.Jobs")
+        let q = self.mut_.lock();
+
+        let mut to_skip = (page - 1) * perpage;
+        let plen = q.progress.len() as i64;
+        let qlen = q.queued.len() as i64;
+
+        let tot = plen + qlen;
+        if tot <= to_skip {
+            return (Vec::new(), Vec::new(), tot);
+        }
+
+        if plen >= to_skip + perpage {
+            let progress = q.progress[to_skip as usize..(to_skip + perpage) as usize].to_vec();
+            return (progress, Vec::new(), to_skip);
+        }
+
+        let mut progress = Vec::new();
+        if plen > to_skip {
+            progress = q.progress[to_skip as usize..plen as usize].to_vec();
+            to_skip = 0;
+        } else {
+            to_skip -= plen;
+        }
+
+        let n = if qlen - to_skip < perpage - progress.len() as i64 {
+            qlen - to_skip
+        } else {
+            perpage - progress.len() as i64
+        };
+        let queued: Vec<String> = (0..n)
+            .map(|i| q.queued[(i + to_skip) as usize].name.clone())
+            .collect();
+
+        (progress, queued, (page - 1) * perpage)
     }
 
     pub(crate) fn reset(&self) {

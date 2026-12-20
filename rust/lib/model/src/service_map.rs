@@ -60,8 +60,22 @@ where
     K: Eq + Hash + Clone + fmt::Debug + Send + Sync + 'static,
     S: ServiceMapValue,
 {
-    let _ = (event_logger, loggers);
-    todo!("service_map.go:newServiceMap")
+    Arc::new_cyclic(|me| {
+        let name = format!(
+            "serviceMap[{}, {}]@{:p}",
+            std::any::type_name::<K>(),
+            std::any::type_name::<S>(),
+            me.as_ptr()
+        );
+        ServiceMap {
+            mut_: Mutex::new(ServiceMapState {
+                services: HashMap::new(),
+                tokens: HashMap::new(),
+            }),
+            supervisor: suture::new(name, svcutil::spec_with_debug_logger(loggers)),
+            event_logger,
+        }
+    })
 }
 
 impl<K, S> ServiceMap<K, S>
@@ -72,8 +86,15 @@ where
     /// Add adds a service to the map, starting it on the supervisor. If there is
     /// already a service at the given key, it is removed first.
     pub(crate) fn add(&self, k: K, v: S) {
-        let _ = (k, v);
-        todo!("service_map.go:serviceMap.Add")
+        let mut st = self.mut_.lock();
+        if let Some(tok) = st.tokens.get(&k).cloned() {
+            // There is already a service at this key, remove it first.
+            let _ = self.supervisor.remove(tok);
+        }
+        let svc = v.suture_service();
+        st.services.insert(k.clone(), v);
+        let tok = self.supervisor.add(svc);
+        st.tokens.insert(k, tok);
     }
 
     /// Get returns the service at the given key, or the empty value and false
@@ -103,16 +124,36 @@ where
         k: &K,
         timeout: Duration,
     ) -> Receiver<Result<(), Error>> {
-        let _ = (k, timeout);
-        todo!("service_map.go:serviceMap.StopAndWaitChan")
+        let (tx, ret) = go::chan::bounded(1);
+        let tok = self.mut_.lock().tokens.get(k).cloned();
+        if let Some(tok) = tok {
+            let supervisor = self.supervisor.clone();
+            std::thread::Builder::new()
+                .name("serviceMap.StopAndWaitChan".into())
+                .spawn(move || {
+                    let _ = tx.send(supervisor.remove_and_wait(tok, timeout));
+                })
+                .expect("spawn serviceMap.StopAndWaitChan");
+        } else {
+            let _ = tx.send(Err(ERR_SVC_NOT_FOUND.clone()));
+        }
+        ret
     }
 
     /// Remove removes the service at the given key, stopping it on the supervisor.
     /// If there is no service at the given key, nothing happens. The return value
     /// indicates whether a service was removed.
     pub(crate) fn remove(&self, k: &K) -> bool {
-        let _ = k;
-        todo!("service_map.go:serviceMap.Remove")
+        let mut st = self.mut_.lock();
+        let found = if let Some(tok) = st.tokens.get(k).cloned() {
+            let _ = self.supervisor.remove(tok);
+            true
+        } else {
+            st.services.contains_key(k)
+        };
+        st.services.remove(k);
+        st.tokens.remove(k);
+        found
     }
 
     /// RemoveAndWait removes the service at the given key, stopping it on the

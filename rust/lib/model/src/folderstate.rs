@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use go::errors::Error;
 use go::slog::Logger;
@@ -102,8 +103,44 @@ pub(crate) fn new_state_tracker(
 impl StateTracker {
     /// setState sets the new folder state, for states other than FolderError.
     pub(crate) fn set_state(&self, new_state: FolderState) {
-        let _ = new_state;
-        todo!("folderstate.go:stateTracker.setState")
+        if new_state == FOLDER_ERROR {
+            panic!("must use setError");
+        }
+
+        let mut s = self.mut_.lock();
+
+        if new_state == s.current {
+            return;
+        }
+
+        let mut event_data = serde_json::Map::new();
+        event_data.insert("folder".into(), self.folder_id.clone().into());
+        event_data.insert("to".into(), new_state.to_string().into());
+        event_data.insert("from".into(), s.current.to_string().into());
+
+        if !s.changed.is_zero() {
+            event_data.insert(
+                "duration".into(),
+                serde_json::json!(go::time::since(s.changed).as_secs_f64()),
+            );
+        }
+
+        slogutil::logger(Some(&self.sl)).debug(
+            "Folder changed state",
+            &[
+                go::attr!("folder", &self.folder_id),
+                go::attr!("state", new_state.to_string()),
+                go::attr!("from", s.current.to_string()),
+            ],
+        );
+
+        s.current = new_state;
+        s.changed = go::time::now().truncate(Duration::from_secs(1));
+
+        self.ev_logger.log(
+            events::STATE_CHANGED,
+            events::data(serde_json::Value::Object(event_data)),
+        );
     }
 
     /// getState returns the current state, when it was set, and the current error
@@ -115,7 +152,46 @@ impl StateTracker {
     /// setError sets the folder state to FolderError with the specified error or
     /// to FolderIdle if the error is nil
     pub(crate) fn set_error(&self, err: Option<Error>) {
-        let _ = err;
-        todo!("folderstate.go:stateTracker.setError")
+        let mut s = self.mut_.lock();
+
+        let mut event_data = serde_json::Map::new();
+        event_data.insert("folder".into(), self.folder_id.clone().into());
+        event_data.insert("from".into(), s.current.to_string().into());
+
+        if err.is_some() && s.current != FOLDER_ERROR {
+            slogutil::logger(Some(&self.sl)).warn(
+                "Folder is in error state",
+                &[go::attr!("folder", &self.folder_id), slogutil::error(&err)],
+            );
+        } else if err.is_none() && s.current == FOLDER_ERROR {
+            slogutil::logger(Some(&self.sl)).info(
+                "Folder error state was cleared",
+                &[go::attr!("folder", &self.folder_id)],
+            );
+        }
+
+        if let Some(e) = &err {
+            event_data.insert("error".into(), e.error().into());
+            s.current = FOLDER_ERROR;
+        } else {
+            s.current = FOLDER_IDLE;
+        }
+
+        event_data.insert("to".into(), s.current.to_string().into());
+
+        if !s.changed.is_zero() {
+            event_data.insert(
+                "duration".into(),
+                serde_json::json!(go::time::since(s.changed).as_secs_f64()),
+            );
+        }
+
+        s.err = err;
+        s.changed = go::time::now().truncate(Duration::from_secs(1));
+
+        self.ev_logger.log(
+            events::STATE_CHANGED,
+            events::data(serde_json::Value::Object(event_data)),
+        );
     }
 }

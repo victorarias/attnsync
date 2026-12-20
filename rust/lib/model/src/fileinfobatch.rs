@@ -60,7 +60,22 @@ impl FileInfoBatch {
     }
 
     pub fn flush(&mut self) -> Result<(), Error> {
-        todo!("fileinfobatch.go:FileInfoBatch.Flush")
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        if self.infos.is_empty() {
+            return Ok(());
+        }
+        let flush_fn = self
+            .flush_fn
+            .as_mut()
+            .expect("FileInfoBatch flushed without a flush function");
+        if let Err(err) = flush_fn(&self.infos) {
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        self.reset();
+        Ok(())
     }
 
     pub fn reset(&mut self) {

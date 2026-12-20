@@ -1280,9 +1280,14 @@ dependencies = [
 name = "st-model"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
  "st-build",
  "st-config",
  "st-db",
+ "st-db-sqlite",
  "st-events",
  "st-fs",
  "st-go",
@@ -1302,6 +1307,7 @@ dependencies = [
  "st-versioner",
  "st-watchaggregator",
  "suture",
+ "tempfile",
 ]
 
 [[package]]

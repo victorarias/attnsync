@@ -30,3 +30,16 @@ contract = { package = "st-ur-contract", path = "../../lib/ur/contract" }
 versioner = { package = "st-versioner", path = "../../lib/versioner" }
 watchaggregator = { package = "st-watchaggregator", path = "../../lib/watchaggregator" }
 suture = { path = "../../third_party/suture" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[features]
+# lib/model/mocks: fakes of Model and FolderSummaryService for other crates' tests.
+mocks = ["protocol/mocks"]
+
+[dev-dependencies]
+protocol = { package = "st-protocol", path = "../../lib/protocol", features = ["mocks"] }
+sqlite = { package = "st-db-sqlite", path = "../../internal/db/sqlite" }
+tempfile = "3"

@@ -9,5 +9,6 @@ path = "src/lib.rs"
 
 [dependencies]
 go = { package = "st-go", path = "../../go" }
+match = { package = "st-glob-match", path = "../../internal/glob/match" }
 compiler = { package = "st-glob-compiler", path = "../../internal/glob/compiler" }
 syntax = { package = "st-glob-syntax", path = "../../internal/glob/syntax" }

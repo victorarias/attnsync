@@ -8,6 +8,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+memchr = "2"
 go = { package = "st-go", path = "../../../go" }
 runes = { package = "st-glob-util-runes", path = "../../../internal/glob/util/runes" }
 strings = { package = "st-glob-util-strings", path = "../../../internal/glob/util/strings" }

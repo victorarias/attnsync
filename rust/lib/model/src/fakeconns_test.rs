@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Once, Weak};
 
 use go::chan::Receiver;
@@ -13,7 +14,7 @@ use parking_lot::Mutex;
 use protocol::{DeviceID, FileInfo, FileInfoType, FlagLocal, Vector};
 
 use crate::Model;
-use crate::testutils_test::TestModel;
+use crate::testutils_test::{MY_ID, TestModel};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DownloadProgressMessage {
@@ -22,8 +23,54 @@ pub(crate) struct DownloadProgressMessage {
 }
 
 pub(crate) fn new_fake_connection(id: DeviceID, model: Arc<dyn Model>) -> Arc<FakeConnection> {
-    let _ = (id, model);
-    todo!("fakeconns_test.go:newFakeConnection")
+    Arc::new_cyclic(|me: &Weak<FakeConnection>| {
+        let f = FakeConnection {
+            me: me.clone(),
+            connection: protocol::mocks::Connection::default(),
+            id,
+            model,
+            closed: Done::new(),
+            close_once: Once::new(),
+            mut_: Mutex::new(FakeConnectionState::default()),
+        };
+        let w = me.clone();
+        f.connection.request_calls(move |(_ctx, req)| {
+            let f = w.upgrade().expect("fake connection used after drop");
+            let data = f.mut_.lock().file_data.get(&req.name).cloned();
+            Ok(data.unwrap_or_default())
+        });
+        f.connection.device_id_returns(id);
+        f.connection.connection_id_returns(rand::string(16));
+        let w = me.clone();
+        f.connection.close_calls(move |(err,)| {
+            let f = w.upgrade().expect("fake connection used after drop");
+            f.close_once.call_once(|| {
+                f.closed.close();
+                let conn: Arc<dyn protocol::Connection> = f.clone();
+                f.model.closed(&conn, err);
+            });
+            f.connection.closed_returns(f.closed.chan().clone());
+        });
+        f.connection.string_returns(rand::string(8));
+        f
+    })
+}
+
+/// Go's `internal/timeutil.StrictlyMonotonicNanos` (a test-only package
+/// with no crate): the current Unix time in nanoseconds, strictly greater
+/// than any value returned before.
+fn strictly_monotonic_nanos() -> i64 {
+    static PREV_NANOS: AtomicI64 = AtomicI64::new(0);
+    loop {
+        let old = PREV_NANOS.load(Ordering::SeqCst);
+        let now = go::time::now().unix_nano().max(old + 1);
+        if PREV_NANOS
+            .compare_exchange(old, now, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return now;
+        }
+    }
 }
 
 /// Go's `fakeConnection`: embeds the counterfeiter `*protocolmocks.Connection`
@@ -77,8 +124,43 @@ impl FakeConnection {
         version: Vector,
         local_flags: FlagLocal,
     ) {
-        let _ = (st, name, flags, ftype, data, version, local_flags);
-        todo!("fakeconns_test.go:fakeConnection.addFileLocked")
+        let block_size = protocol::block_size(data.len() as i64);
+        let blocks = scanner::blocks(
+            &go::context::todo(),
+            &mut &data[..],
+            block_size,
+            data.len() as i64,
+            None,
+        )
+        .unwrap_or_default();
+
+        let mut file = FileInfo {
+            name: name.to_string(),
+            r#type: ftype,
+            version: version.clone(),
+            sequence: strictly_monotonic_nanos(),
+            local_flags,
+            ..Default::default()
+        };
+        if ftype == protocol::FILE_INFO_TYPE_FILE || ftype == protocol::FILE_INFO_TYPE_DIRECTORY {
+            file.modified_s = go::time::now().unix();
+            file.permissions = flags;
+            if ftype == protocol::FILE_INFO_TYPE_FILE {
+                file.size = data.len() as i64;
+                file.raw_block_size = block_size as i32;
+                file.blocks = blocks;
+            }
+        } else {
+            // Symlink
+            file.name = name.to_string();
+            file.r#type = ftype;
+            file.version = version;
+            file.symlink_target = data.to_vec();
+            file.no_permissions = true;
+        }
+        st.files.push(file);
+
+        st.file_data.insert(name.to_string(), data.to_vec());
     }
 
     pub(crate) fn add_file(&self, name: &str, flags: u32, ftype: FileInfoType, data: &[u8]) {
@@ -97,8 +179,18 @@ impl FakeConnection {
     }
 
     pub(crate) fn delete_file(&self, name: &str) {
-        let _ = name;
-        todo!("fakeconns_test.go:fakeConnection.deleteFile")
+        let mut st = self.mut_.lock();
+
+        if let Some(i) = st.files.iter().position(|fi| fi.name == name) {
+            let mut fi = st.files.remove(i);
+            fi.deleted = true;
+            fi.modified_s = go::time::now().unix();
+            fi.version = fi.version.update(self.id.short());
+            fi.sequence = strictly_monotonic_nanos();
+            fi.blocks = Vec::new();
+
+            st.files.push(fi);
+        }
     }
 
     pub(crate) fn send_index_update(&self) {
@@ -194,6 +286,32 @@ impl protocol::ConnectionInfo for FakeConnection {
 }
 
 pub(crate) fn add_fake_conn(m: &TestModel, dev: DeviceID, folder_id: &str) -> Arc<FakeConnection> {
-    let _ = (m, dev, folder_id);
-    todo!("fakeconns_test.go:addFakeConn")
+    let fc = new_fake_connection(dev, m.model.clone());
+    fc.mut_.lock().folder = folder_id.to_string();
+    let conn: Arc<dyn protocol::Connection> = fc.clone();
+    m.add_connection(conn.clone(), protocol::Hello::default());
+
+    let _ = protocol::Model::cluster_config(
+        &*m.model,
+        &conn,
+        protocol::ClusterConfig {
+            folders: vec![protocol::Folder {
+                id: folder_id.to_string(),
+                devices: vec![
+                    protocol::Device {
+                        id: *MY_ID,
+                        ..Default::default()
+                    },
+                    protocol::Device {
+                        id: dev,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+
+    fc
 }

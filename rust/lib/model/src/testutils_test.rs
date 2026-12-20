@@ -7,10 +7,11 @@ use std::sync::{Arc, LazyLock};
 use go::context::{CancelFunc, Context};
 use go::sync::Done;
 use go::time::Time;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use protocol::{DeviceID, FileInfo};
 
-use crate::fakeconns_test::FakeConnection;
+use crate::Model;
+use crate::fakeconns_test::{FakeConnection, add_fake_conn};
 use crate::testos_test::must;
 use crate::{FolderCompletion, ModelImpl, new_folder_configuration};
 
@@ -22,14 +23,48 @@ pub(crate) struct T {
     pub(crate) cleanups: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     pub(crate) temp_dirs: Mutex<Vec<tempfile::TempDir>>,
     pub(crate) ctx: (Context, CancelFunc),
+    /// Held for the test's lifetime; declared last so it is released after
+    /// the cleanups and temporary directories.
+    #[allow(dead_code)]
+    pub(crate) serial: SerialGuard,
+}
+
+/// `go test` runs a package's tests one at a time (none of the tests that
+/// build a model call t.Parallel), and they rely on it: they share
+/// package-level state such as the default configuration's folder, whose
+/// fake filesystem every test using it reaches by the same URI. `cargo
+/// test` runs tests on parallel threads, so each `T` takes this turn
+/// for its test's lifetime; tests without a `T` still run in parallel.
+static SERIAL: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+pub(crate) struct SerialGuard(());
+
+impl SerialGuard {
+    fn acquire() -> SerialGuard {
+        let mut busy = SERIAL.0.lock();
+        while *busy {
+            SERIAL.1.wait(&mut busy);
+        }
+        *busy = true;
+        SerialGuard(())
+    }
+}
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        *SERIAL.0.lock() = false;
+        SERIAL.1.notify_one();
+    }
 }
 
 impl T {
     pub(crate) fn new() -> T {
+        let serial = SerialGuard::acquire();
         T {
             cleanups: Mutex::new(Vec::new()),
             temp_dirs: Mutex::new(Vec::new()),
             ctx: go::context::with_cancel(&go::context::background()),
+            serial,
         }
     }
 
@@ -100,6 +135,8 @@ pub(crate) static DEVICE2_CONN: LazyLock<Arc<protocol::mocks::Connection>> = Laz
 /// The rest of Go's package `init`: the shared configuration.
 pub(crate) struct Defaults {
     pub(crate) default_cfg_wrapper: Arc<dyn config::Wrapper>,
+    /// Kept as in Go, which never calls it either.
+    #[allow(dead_code)]
     pub(crate) default_cfg_wrapper_cancel: CancelFunc,
     pub(crate) default_folder_config: config::FolderConfiguration,
     pub(crate) default_cfg: config::Configuration,
@@ -110,7 +147,64 @@ pub(crate) static DEFAULTS: LazyLock<Defaults> = LazyLock::new(init);
 
 /// Go's `init`.
 fn init() -> Defaults {
-    todo!("testutils_test.go:init")
+    let mut cfg = config::new(*MY_ID);
+    cfg.options.min_home_disk_free.value = 0.0; // avoids unnecessary free space checks
+    let (default_cfg_wrapper, default_cfg_wrapper_cancel) = new_config_wrapper(cfg);
+
+    let default_folder_config = new_folder_config_from(&*default_cfg_wrapper);
+
+    let fcfg = default_folder_config.clone();
+    if let Ok(waiter) = default_cfg_wrapper.modify(Box::new(move |cfg: &mut config::Configuration| {
+        let dev = new_device_configuration(&cfg.defaults.device, *DEVICE1, "device1");
+        cfg.set_device(dev);
+        cfg.set_folder(fcfg);
+        cfg.options.keep_temporaries_h = 1;
+    })) {
+        waiter.wait();
+    }
+
+    let default_cfg = default_cfg_wrapper.raw_copy();
+
+    let default_auto_accept_cfg = config::Configuration {
+        version: config::CURRENT_VERSION,
+        devices: vec![
+            config::DeviceConfiguration {
+                device_id: *MY_ID, // self
+                ..Default::default()
+            },
+            config::DeviceConfiguration {
+                device_id: *DEVICE1,
+                auto_accept_folders: true,
+                ..Default::default()
+            },
+            config::DeviceConfiguration {
+                device_id: *DEVICE2,
+                auto_accept_folders: true,
+                ..Default::default()
+            },
+        ],
+        defaults: config::Defaults {
+            folder: config::FolderConfiguration {
+                filesystem_type: config::FILESYSTEM_TYPE_FAKE,
+                path: rand::string(32),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        options: config::OptionsConfiguration {
+            min_home_disk_free: config::Size::default(), // avoids unnecessary free space checks
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    Defaults {
+        default_cfg_wrapper,
+        default_cfg_wrapper_cancel,
+        default_folder_config,
+        default_cfg,
+        default_auto_accept_cfg,
+    }
 }
 
 pub(crate) fn new_config_wrapper(
@@ -122,16 +216,31 @@ pub(crate) fn new_config_wrapper(
 pub(crate) fn new_default_cfg_wrapper(
     t: &T,
 ) -> (Arc<dyn config::Wrapper>, config::FolderConfiguration) {
-    let _ = t;
-    todo!("testutils_test.go:newDefaultCfgWrapper")
+    let (w, cancel) =
+        new_config_wrapper_from_context(&t.context(), DEFAULTS.default_cfg_wrapper.raw_copy());
+    t.cleanup(move || cancel.cancel());
+    let fcfg = new_folder_config();
+    let f2 = fcfg.clone();
+    let _ = w.modify(Box::new(move |cfg: &mut config::Configuration| {
+        cfg.set_folder(f2);
+    }));
+    (w, fcfg)
 }
 
 pub(crate) fn new_config_wrapper_from_context(
     ctx: &Context,
     cfg: config::Configuration,
 ) -> (Arc<dyn config::Wrapper>, CancelFunc) {
-    let _ = (ctx, cfg);
-    todo!("testutils_test.go:newConfigWrapperFromContext")
+    let wrapper = config::wrap("", cfg, *MY_ID, events::NOOP_LOGGER.clone(), None);
+    let (ctx, cancel) = go::context::with_cancel(ctx);
+    let w = wrapper.clone();
+    std::thread::Builder::new()
+        .name("config.Wrapper.Serve".to_string())
+        .spawn(move || {
+            let _ = suture::Service::serve(&*w, ctx);
+        })
+        .expect("spawn config wrapper");
+    (wrapper, cancel)
 }
 
 /// Go's `newFolderConfig`; takes the default wrapper explicitly because
@@ -174,13 +283,24 @@ pub(crate) fn setup_model_with_connection_from_wrapper(
     t: &T,
     w: Arc<dyn config::Wrapper>,
 ) -> (Arc<TestModel>, Arc<FakeConnection>) {
-    let _ = (t, w);
-    todo!("testutils_test.go:setupModelWithConnectionFromWrapper")
+    let m = setup_model(t, w);
+
+    let fc = add_fake_conn(&m, *DEVICE1, "default");
+    fc.mut_.lock().folder = "default".to_string();
+
+    let _ = m.scan_folder("default");
+
+    (m, fc)
 }
 
 pub(crate) fn setup_model(t: &T, w: Arc<dyn config::Wrapper>) -> Arc<TestModel> {
-    let _ = (t, w);
-    todo!("testutils_test.go:setupModel")
+    let m = new_test_model(t, w, *MY_ID, Vec::new());
+    m.serve_background();
+    m.started.wait();
+
+    m.scan_folders();
+
+    m
 }
 
 /// Go's `testModel`, which embeds `*model` (here through `Deref`).
@@ -188,7 +308,9 @@ pub(crate) struct TestModel {
     pub(crate) model: Arc<ModelImpl>,
     pub(crate) cancel: Mutex<Option<CancelFunc>>,
     pub(crate) ev_cancel: CancelFunc,
-    pub(crate) stopped: Done,
+    /// Shared with the serving thread, which closes it (Go's
+    /// `chan struct{}`).
+    pub(crate) stopped: Arc<Done>,
 }
 
 impl Deref for TestModel {
@@ -207,13 +329,54 @@ pub(crate) fn new_test_model(
     id: DeviceID,
     protected_files: Vec<String>,
 ) -> Arc<TestModel> {
-    let _ = (t, cfg, id, protected_files, sqlite::open);
-    todo!("testutils_test.go:newModel")
+    let ev_logger = events::new_logger(None);
+    let mdb = match sqlite::open(&t.temp_dir(), &[]) {
+        Ok(mdb) => mdb,
+        Err(err) => panic!("{}", err),
+    };
+    let mdb2 = mdb.clone();
+    t.cleanup(move || {
+        let _ = db::DB::close(&*mdb2);
+    });
+    let m: Arc<dyn std::any::Any + Send + Sync> = crate::new_model(
+        cfg,
+        id,
+        mdb,
+        protected_files,
+        ev_logger.clone(),
+        protocol::new_key_generator(),
+        None,
+    );
+    let m = m.downcast::<ModelImpl>().expect("NewModel returns *model");
+    let (ctx, cancel) = go::context::with_cancel(&t.context());
+    std::thread::Builder::new()
+        .name("events.Logger.Serve".to_string())
+        .spawn(move || {
+            let _ = suture::Service::serve(&*ev_logger, ctx);
+        })
+        .expect("spawn event logger");
+    Arc::new(TestModel {
+        model: m,
+        cancel: Mutex::new(None),
+        ev_cancel: cancel,
+        stopped: Arc::new(Done::new()),
+    })
 }
 
 impl TestModel {
     pub(crate) fn serve_background(&self) {
-        todo!("testutils_test.go:testModel.ServeBackground")
+        let (ctx, cancel) = go::context::with_cancel(&go::context::background());
+        *self.cancel.lock() = Some(cancel);
+        let model = self.model.clone();
+        let stopped = self.stopped.clone();
+        std::thread::Builder::new()
+            .name("testModel.Serve".to_string())
+            .spawn(move || {
+                let _ = suture::Service::serve(&*model, ctx);
+                stopped.close();
+            })
+            .expect("spawn model");
+        self.model.started.wait();
     }
 
     pub(crate) fn test_current_folder_file(&self, folder: &str, file: &str) -> Option<FileInfo> {
@@ -230,8 +393,14 @@ impl TestModel {
 }
 
 pub(crate) fn cleanup_model(m: &TestModel) {
-    let _ = m;
-    todo!("testutils_test.go:cleanupModel")
+    let cancel = m.cancel.lock().clone();
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+        m.stopped.wait();
+    }
+    m.ev_cancel.cancel();
+    let _ = m.sdb.close();
+    let _ = std::fs::remove_file(m.cfg.config_path());
 }
 
 pub(crate) fn cleanup_model_and_remove_dir(m: &TestModel, dir: &str) {
@@ -301,13 +470,43 @@ pub(crate) fn basic_cluster_config(
     remote: DeviceID,
     folders: &[&str],
 ) -> protocol::ClusterConfig {
-    let _ = (local, remote, folders);
-    todo!("testutils_test.go:basicClusterConfig")
+    let mut cc = protocol::ClusterConfig::default();
+    for folder in folders {
+        cc.folders.push(protocol::Folder {
+            id: folder.to_string(),
+            devices: vec![
+                protocol::Device {
+                    id: local,
+                    ..Default::default()
+                },
+                protocol::Device {
+                    id: remote,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+    }
+    cc
 }
 
 pub(crate) fn local_index_update(m: &TestModel, folder: &str, fs: Vec<FileInfo>) {
-    let _ = (m, folder, fs);
-    todo!("testutils_test.go:localIndexUpdate")
+    let _ = m.sdb.update(folder, protocol::LOCAL_DEVICE_ID, &fs, &[]);
+    let seq = match m.sdb.get_device_sequence(folder, protocol::LOCAL_DEVICE_ID) {
+        Ok(seq) => seq,
+        Err(err) => panic!("{}", err),
+    };
+    let filenames: Vec<String> = fs.iter().map(|file| file.name.clone()).collect();
+    m.ev_logger.log(
+        events::LOCAL_INDEX_UPDATED,
+        events::data(serde_json::json!({
+            "folder": folder,
+            "items": fs.len(),
+            "filenames": filenames,
+            "sequence": seq,
+            "version": seq, // legacy for sequence
+        })),
+    );
 }
 
 pub(crate) fn new_device_configuration(

@@ -223,7 +223,15 @@ fn read_stream(bs: Vec<u8>) {
     let err = m.closed_error().unwrap();
     assert_eq!(err.to_string(), "closed by remote: interop done");
     assert_eq!(got_cc.lock().take(), Some(cluster_config()));
-    let want = representative_index();
+    #[allow(unused_mut)]
+    let mut want = representative_index();
+    // On macOS the native model hands the model NFD names, as Go's
+    // nativemodel_darwin.go does.
+    #[cfg(target_os = "macos")]
+    for f in &mut want.files {
+        use unicode_normalization::UnicodeNormalization;
+        f.name = f.name.nfd().collect();
+    }
     assert_eq!(got_index.lock().take(), Some((want.folder, want.files)));
     close_and_wait(&get_raw_connection(&c), &[&rw]);
 }

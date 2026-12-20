@@ -695,7 +695,7 @@ fn eval_symlinks_resolves_links_like_go() {
     assert!(go::errors::is_not_exist(&missing), "{missing}");
     assert_eq!(
         missing.to_string(),
-        format!("lstat {}: no such file or directory", s.path("real/nope"))
+        format!("lstat {root}/real/nope: no such file or directory")
     );
 }
 

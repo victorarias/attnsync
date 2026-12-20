@@ -23,3 +23,16 @@ jobs:
       - run: go test ./...
       - run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./lib/attnsync
       - run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./lib/attnsync
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all --check
+      - run: cargo test --workspace --all-features --no-fail-fast

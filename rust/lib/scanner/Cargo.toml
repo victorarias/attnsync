@@ -1,0 +1,25 @@
+[package]
+name = "st-scanner"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
+build = { package = "st-build", path = "../../lib/build" }
+events = { package = "st-events", path = "../../lib/events" }
+fs = { package = "st-fs", path = "../../lib/fs" }
+ignore = { package = "st-ignore", path = "../../lib/ignore" }
+osutil = { package = "st-osutil", path = "../../lib/osutil" }
+protocol = { package = "st-protocol", path = "../../lib/protocol" }
+serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+rand = { package = "st-rand", path = "../../lib/rand" }
+tempfile = "3"

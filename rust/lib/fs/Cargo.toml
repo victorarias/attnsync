@@ -1,0 +1,24 @@
+[package]
+name = "st-fs"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+notify = { package = "st-notify", path = "../../internal/notify" }
+slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
+build = { package = "st-build", path = "../../lib/build" }
+ignoreresult = { package = "st-ignore-ignoreresult", path = "../../lib/ignore/ignoreresult" }
+protocol = { package = "st-protocol", path = "../../lib/protocol" }
+libc = "0.2"
+lru = "0.12"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+rand = { package = "st-rand", path = "../rand" }
+tempfile = "3"

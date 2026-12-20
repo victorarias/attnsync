@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+  "go",
+  "third_party/suture",
+  "internal/gen/bep",
+  "internal/gen/dbproto",
+  "internal/slogutil",
+  "lib/build",
+  "lib/syncutil",
+  "lib/events",
+  "internal/notify",
+  "lib/ignore/ignoreresult",
+  "internal/protoutil",
+  "lib/rand",
+  "lib/protocol",
+  "lib/fs",
+  "lib/netutil",
+  "lib/osutil",
+  "lib/sliceutil",
+  "lib/stringutil",
+  "lib/structutil",
+  "lib/config",
+  "internal/db",
+  "internal/itererr",
+  "internal/db/sqlite",
+  "internal/glob/util/runes",
+  "internal/glob/util/strings",
+  "internal/glob/match",
+  "internal/glob/syntax/lexer",
+  "internal/glob/syntax/ast",
+  "internal/glob/compiler",
+  "internal/glob/syntax",
+  "internal/glob",
+  "lib/ignore",
+  "lib/scanner",
+  "lib/semaphore",
+  "lib/stats",
+  "lib/svcutil",
+  "lib/ur/contract",
+  "lib/versioner",
+  "lib/watchaggregator",
+  "lib/model",
+  "lib/attnsync",
+  "cmd/attnsync-peer",
+]
+
+# Bundled SQLite is C compiled per profile; unoptimized, each open takes
+# 0.5-0.7 s in tests (measured by the model and puller test agents).
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[workspace.package]
+edition = "2024"

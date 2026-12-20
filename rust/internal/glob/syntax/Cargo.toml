@@ -1,0 +1,13 @@
+[package]
+name = "st-glob-syntax"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../../go" }
+ast = { package = "st-glob-syntax-ast", path = "../../../internal/glob/syntax/ast" }
+lexer = { package = "st-glob-syntax-lexer", path = "../../../internal/glob/syntax/lexer" }

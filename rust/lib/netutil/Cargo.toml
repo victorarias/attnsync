@@ -1,0 +1,13 @@
+[package]
+name = "st-netutil"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+ipnet = "2"
+go = { package = "st-go", path = "../../go" }

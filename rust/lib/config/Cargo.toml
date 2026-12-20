@@ -1,0 +1,38 @@
+[package]
+name = "st-config"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# lib/config/mocks: a fake Wrapper for other crates' tests.
+mocks = []
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
+build = { package = "st-build", path = "../../lib/build" }
+events = { package = "st-events", path = "../../lib/events" }
+fs = { package = "st-fs", path = "../../lib/fs" }
+netutil = { package = "st-netutil", path = "../../lib/netutil" }
+osutil = { package = "st-osutil", path = "../../lib/osutil" }
+protocol = { package = "st-protocol", path = "../../lib/protocol" }
+rand = { package = "st-rand", path = "../../lib/rand" }
+sliceutil = { package = "st-sliceutil", path = "../../lib/sliceutil" }
+stringutil = { package = "st-stringutil", path = "../../lib/stringutil" }
+structutil = { package = "st-structutil", path = "../../lib/structutil" }
+suture = { path = "../../third_party/suture" }
+bcrypt = "0.17"
+libc = "0.2"
+parking_lot = "0.12"
+quick-xml = "0.38"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+events = { package = "st-events", path = "../../lib/events", features = ["mocks"] }

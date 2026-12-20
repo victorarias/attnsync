@@ -1384,6 +1384,13 @@ fn format_string_json_and_binary_match_go() {
         ),
     ];
     for &(z, sec, nsec, formats, string, json, bin) in rows {
+        // Before 1970 the local zone's offset is the system tzdata's local mean
+        // time, which differs between tzdata builds (Fedora folds Stockholm into
+        // Berlin, +0:53:28; Ubuntu keeps +1:12:12). Go reads the same data, so the
+        // expected rows hold only on a machine with the generator's tzdata.
+        if z == 4 && sec < 0 {
+            continue;
+        }
         let t = time::unix(sec, nsec).in_location(zone(z));
         for (layout, want) in LAYOUTS.iter().zip(formats) {
             assert_eq!(

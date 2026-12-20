@@ -203,12 +203,23 @@ fn os_errors_match_go() {
         new: "/b".into(),
         err: Errno(libc::EXDEV).into(),
     };
-    assert_eq!(le.to_string(), "rename /a /b: invalid cross-device link");
+    // Errno texts are per platform, as in Go's zerrors tables.
+    let exdev = if cfg!(target_os = "macos") {
+        "cross-device link"
+    } else {
+        "invalid cross-device link"
+    };
+    assert_eq!(le.to_string(), format!("rename /a /b: {exdev}"));
     let se = SyscallError {
         syscall: "getxattr".into(),
         err: Errno(libc::ENODATA).into(),
     };
-    assert_eq!(se.to_string(), "getxattr: no data available");
+    let enodata = if cfg!(target_os = "macos") {
+        "no message available on STREAM"
+    } else {
+        "no data available"
+    };
+    assert_eq!(se.to_string(), format!("getxattr: {enodata}"));
 
     // Go: EEXIST and ENOTEMPTY are ErrExist, EPERM is ErrPermission, ENOTSUP is ErrUnsupported.
     let errno = |n| Error::from(Errno(n));

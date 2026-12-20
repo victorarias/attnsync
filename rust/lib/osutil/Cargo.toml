@@ -12,3 +12,9 @@ go = { package = "st-go", path = "../../go" }
 build = { package = "st-build", path = "../../lib/build" }
 fs = { package = "st-fs", path = "../../lib/fs" }
 netutil = { package = "st-netutil", path = "../../lib/netutil" }
+libc = "0.2"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+rand = { package = "st-rand", path = "../rand" }
+tempfile = "3"

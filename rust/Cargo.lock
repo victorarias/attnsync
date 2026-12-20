@@ -61,6 +61,517 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "attnsync"
+version = "0.1.0"
+dependencies = [
+ "attnsync-config",
+ "attnsync-db",
+ "attnsync-db-sqlite",
+ "attnsync-events",
+ "attnsync-go",
+ "attnsync-ignore",
+ "attnsync-model",
+ "attnsync-protocol",
+ "attnsync-slogutil",
+ "attnsync-stats",
+ "attnsync-svcutil",
+ "attnsync-ur-contract",
+ "attnsync-versioner",
+ "serde",
+ "serde_json",
+ "suture",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-build"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "regex",
+]
+
+[[package]]
+name = "attnsync-config"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-events",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-netutil",
+ "attnsync-osutil",
+ "attnsync-protocol",
+ "attnsync-rand",
+ "attnsync-sliceutil",
+ "attnsync-slogutil",
+ "attnsync-stringutil",
+ "attnsync-structutil",
+ "bcrypt",
+ "libc",
+ "parking_lot",
+ "quick-xml",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "suture",
+]
+
+[[package]]
+name = "attnsync-db"
+version = "0.1.0"
+dependencies = [
+ "attnsync-config",
+ "attnsync-db-sqlite",
+ "attnsync-gen-dbproto",
+ "attnsync-go",
+ "attnsync-protocol",
+ "prost",
+ "prost-types",
+ "serde",
+ "suture",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-db-sqlite"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-config",
+ "attnsync-db",
+ "attnsync-gen-bep",
+ "attnsync-gen-dbproto",
+ "attnsync-go",
+ "attnsync-itererr",
+ "attnsync-osutil",
+ "attnsync-protocol",
+ "attnsync-rand",
+ "attnsync-sliceutil",
+ "attnsync-slogutil",
+ "base64",
+ "data-encoding",
+ "parking_lot",
+ "prost",
+ "rusqlite",
+ "serde",
+ "sha2",
+ "suture",
+ "tabwriter",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-events"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "attnsync-slogutil",
+ "attnsync-syncutil",
+ "serde",
+ "serde_json",
+ "suture",
+]
+
+[[package]]
+name = "attnsync-fs"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-go",
+ "attnsync-ignore-ignoreresult",
+ "attnsync-notify",
+ "attnsync-protocol",
+ "attnsync-rand",
+ "attnsync-slogutil",
+ "libc",
+ "lru",
+ "sha2",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "attnsync-gen-bep"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "protox",
+]
+
+[[package]]
+name = "attnsync-gen-dbproto"
+version = "0.1.0"
+dependencies = [
+ "attnsync-gen-bep",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protox",
+]
+
+[[package]]
+name = "attnsync-glob"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-compiler",
+ "attnsync-glob-match",
+ "attnsync-glob-syntax",
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-compiler"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-match",
+ "attnsync-glob-syntax-ast",
+ "attnsync-glob-util-runes",
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-match"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-util-runes",
+ "attnsync-glob-util-strings",
+ "attnsync-go",
+ "memchr",
+]
+
+[[package]]
+name = "attnsync-glob-syntax"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-syntax-ast",
+ "attnsync-glob-syntax-lexer",
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-syntax-ast"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-syntax-lexer",
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-syntax-lexer"
+version = "0.1.0"
+dependencies = [
+ "attnsync-glob-util-runes",
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-util-runes"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-glob-util-strings"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-go"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "attnsync-ignore"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-fs",
+ "attnsync-glob",
+ "attnsync-go",
+ "attnsync-ignore-ignoreresult",
+ "attnsync-osutil",
+ "attnsync-rand",
+ "sha2",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "attnsync-ignore-ignoreresult"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-itererr"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-model"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-config",
+ "attnsync-db",
+ "attnsync-db-sqlite",
+ "attnsync-events",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-ignore",
+ "attnsync-itererr",
+ "attnsync-osutil",
+ "attnsync-protocol",
+ "attnsync-protoutil",
+ "attnsync-rand",
+ "attnsync-scanner",
+ "attnsync-semaphore",
+ "attnsync-slogutil",
+ "attnsync-stats",
+ "attnsync-stringutil",
+ "attnsync-svcutil",
+ "attnsync-ur-contract",
+ "attnsync-versioner",
+ "attnsync-watchaggregator",
+ "base64",
+ "libc",
+ "parking_lot",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "suture",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-netutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "ipnet",
+ "libc",
+]
+
+[[package]]
+name = "attnsync-notify"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "libc",
+ "parking_lot",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-osutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-netutil",
+ "attnsync-rand",
+ "libc",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "attnsync-peer"
+version = "0.1.0"
+dependencies = [
+ "attnsync",
+ "attnsync-config",
+ "attnsync-events",
+ "attnsync-go",
+ "attnsync-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "attnsync-protocol"
+version = "0.1.0"
+dependencies = [
+ "aes-siv",
+ "attnsync-build",
+ "attnsync-gen-bep",
+ "attnsync-go",
+ "attnsync-protoutil",
+ "attnsync-rand",
+ "attnsync-slogutil",
+ "chacha20poly1305",
+ "data-encoding",
+ "hkdf",
+ "lru",
+ "lz4_flex",
+ "parking_lot",
+ "prost",
+ "regex",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "attnsync-protoutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "prost",
+]
+
+[[package]]
+name = "attnsync-rand"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "getrandom 0.3.4",
+ "parking_lot",
+]
+
+[[package]]
+name = "attnsync-scanner"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-events",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-ignore",
+ "attnsync-osutil",
+ "attnsync-protocol",
+ "attnsync-rand",
+ "attnsync-slogutil",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "attnsync-semaphore"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-sliceutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-slogutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "serde_json",
+]
+
+[[package]]
+name = "attnsync-stats"
+version = "0.1.0"
+dependencies = [
+ "attnsync-db",
+ "attnsync-db-sqlite",
+ "attnsync-go",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-stringutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-structutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-svcutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "attnsync-slogutil",
+ "suture",
+]
+
+[[package]]
+name = "attnsync-syncutil"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+]
+
+[[package]]
+name = "attnsync-ur-contract"
+version = "0.1.0"
+dependencies = [
+ "attnsync-go",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "attnsync-versioner"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-config",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-osutil",
+ "attnsync-slogutil",
+ "attnsync-stringutil",
+ "regex",
+ "serde",
+ "shell-words",
+ "tempfile",
+]
+
+[[package]]
+name = "attnsync-watchaggregator"
+version = "0.1.0"
+dependencies = [
+ "attnsync-build",
+ "attnsync-config",
+ "attnsync-events",
+ "attnsync-fs",
+ "attnsync-go",
+ "attnsync-protocol",
+ "attnsync-slogutil",
+ "parking_lot",
+ "serde_json",
+ "suture",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1023,517 +1534,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "st-attnsync"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "st-config",
- "st-db",
- "st-db-sqlite",
- "st-events",
- "st-go",
- "st-ignore",
- "st-model",
- "st-protocol",
- "st-slogutil",
- "st-stats",
- "st-svcutil",
- "st-ur-contract",
- "st-versioner",
- "suture",
- "tempfile",
-]
-
-[[package]]
-name = "st-attnsync-peer"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "st-attnsync",
- "st-config",
- "st-events",
- "st-go",
- "st-protocol",
-]
-
-[[package]]
-name = "st-build"
-version = "0.1.0"
-dependencies = [
- "regex",
- "st-go",
-]
-
-[[package]]
-name = "st-config"
-version = "0.1.0"
-dependencies = [
- "bcrypt",
- "libc",
- "parking_lot",
- "quick-xml",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "st-build",
- "st-events",
- "st-fs",
- "st-go",
- "st-netutil",
- "st-osutil",
- "st-protocol",
- "st-rand",
- "st-sliceutil",
- "st-slogutil",
- "st-stringutil",
- "st-structutil",
- "suture",
-]
-
-[[package]]
-name = "st-db"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "serde",
- "st-config",
- "st-db-sqlite",
- "st-gen-dbproto",
- "st-go",
- "st-protocol",
- "suture",
- "tempfile",
-]
-
-[[package]]
-name = "st-db-sqlite"
-version = "0.1.0"
-dependencies = [
- "base64",
- "data-encoding",
- "parking_lot",
- "prost",
- "rusqlite",
- "serde",
- "sha2",
- "st-build",
- "st-config",
- "st-db",
- "st-gen-bep",
- "st-gen-dbproto",
- "st-go",
- "st-itererr",
- "st-osutil",
- "st-protocol",
- "st-rand",
- "st-sliceutil",
- "st-slogutil",
- "suture",
- "tabwriter",
- "tempfile",
-]
-
-[[package]]
-name = "st-events"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "st-go",
- "st-slogutil",
- "st-syncutil",
- "suture",
-]
-
-[[package]]
-name = "st-fs"
-version = "0.1.0"
-dependencies = [
- "libc",
- "lru",
- "sha2",
- "st-build",
- "st-go",
- "st-ignore-ignoreresult",
- "st-notify",
- "st-protocol",
- "st-rand",
- "st-slogutil",
- "tempfile",
- "unicode-normalization",
-]
-
-[[package]]
-name = "st-gen-bep"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-build",
- "protox",
-]
-
-[[package]]
-name = "st-gen-dbproto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-build",
- "prost-types",
- "protox",
- "st-gen-bep",
-]
-
-[[package]]
-name = "st-glob"
-version = "0.1.0"
-dependencies = [
- "st-glob-compiler",
- "st-glob-match",
- "st-glob-syntax",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-compiler"
-version = "0.1.0"
-dependencies = [
- "st-glob-match",
- "st-glob-syntax-ast",
- "st-glob-util-runes",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-match"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "st-glob-util-runes",
- "st-glob-util-strings",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-syntax"
-version = "0.1.0"
-dependencies = [
- "st-glob-syntax-ast",
- "st-glob-syntax-lexer",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-syntax-ast"
-version = "0.1.0"
-dependencies = [
- "st-glob-syntax-lexer",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-syntax-lexer"
-version = "0.1.0"
-dependencies = [
- "st-glob-util-runes",
- "st-go",
-]
-
-[[package]]
-name = "st-glob-util-runes"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-glob-util-strings"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-go"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "st-ignore"
-version = "0.1.0"
-dependencies = [
- "sha2",
- "st-build",
- "st-fs",
- "st-glob",
- "st-go",
- "st-ignore-ignoreresult",
- "st-osutil",
- "st-rand",
- "tempfile",
- "unicode-normalization",
-]
-
-[[package]]
-name = "st-ignore-ignoreresult"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-itererr"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-model"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "parking_lot",
- "prost",
- "serde",
- "serde_json",
- "sha2",
- "st-build",
- "st-config",
- "st-db",
- "st-db-sqlite",
- "st-events",
- "st-fs",
- "st-go",
- "st-ignore",
- "st-itererr",
- "st-osutil",
- "st-protocol",
- "st-protoutil",
- "st-rand",
- "st-scanner",
- "st-semaphore",
- "st-slogutil",
- "st-stats",
- "st-stringutil",
- "st-svcutil",
- "st-ur-contract",
- "st-versioner",
- "st-watchaggregator",
- "suture",
- "tempfile",
-]
-
-[[package]]
-name = "st-netutil"
-version = "0.1.0"
-dependencies = [
- "ipnet",
- "libc",
- "st-go",
-]
-
-[[package]]
-name = "st-notify"
-version = "0.1.0"
-dependencies = [
- "libc",
- "parking_lot",
- "st-go",
- "tempfile",
-]
-
-[[package]]
-name = "st-osutil"
-version = "0.1.0"
-dependencies = [
- "libc",
- "st-build",
- "st-fs",
- "st-go",
- "st-netutil",
- "st-rand",
- "tempfile",
- "unicode-normalization",
-]
-
-[[package]]
-name = "st-protocol"
-version = "0.1.0"
-dependencies = [
- "aes-siv",
- "chacha20poly1305",
- "data-encoding",
- "hkdf",
- "lru",
- "lz4_flex",
- "parking_lot",
- "prost",
- "regex",
- "scrypt",
- "serde",
- "serde_json",
- "sha2",
- "st-build",
- "st-gen-bep",
- "st-go",
- "st-protoutil",
- "st-rand",
- "st-slogutil",
- "unicode-normalization",
-]
-
-[[package]]
-name = "st-protoutil"
-version = "0.1.0"
-dependencies = [
- "prost",
- "st-go",
-]
-
-[[package]]
-name = "st-rand"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.3.4",
- "parking_lot",
- "st-go",
-]
-
-[[package]]
-name = "st-scanner"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sha2",
- "st-build",
- "st-events",
- "st-fs",
- "st-go",
- "st-ignore",
- "st-osutil",
- "st-protocol",
- "st-rand",
- "st-slogutil",
- "tempfile",
- "unicode-normalization",
-]
-
-[[package]]
-name = "st-semaphore"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-sliceutil"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-slogutil"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "st-go",
-]
-
-[[package]]
-name = "st-stats"
-version = "0.1.0"
-dependencies = [
- "serde",
- "st-db",
- "st-db-sqlite",
- "st-go",
- "tempfile",
-]
-
-[[package]]
-name = "st-stringutil"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-structutil"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-svcutil"
-version = "0.1.0"
-dependencies = [
- "st-go",
- "st-slogutil",
- "suture",
-]
-
-[[package]]
-name = "st-syncutil"
-version = "0.1.0"
-dependencies = [
- "st-go",
-]
-
-[[package]]
-name = "st-ur-contract"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "st-go",
-]
-
-[[package]]
-name = "st-versioner"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde",
- "shell-words",
- "st-build",
- "st-config",
- "st-fs",
- "st-go",
- "st-osutil",
- "st-slogutil",
- "st-stringutil",
- "tempfile",
-]
-
-[[package]]
-name = "st-watchaggregator"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde_json",
- "st-build",
- "st-config",
- "st-events",
- "st-fs",
- "st-go",
- "st-protocol",
- "st-slogutil",
- "suture",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1543,7 +1543,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "suture"
 version = "0.1.0"
 dependencies = [
- "st-go",
+ "attnsync-go",
 ]
 
 [[package]]

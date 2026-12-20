@@ -6,6 +6,6 @@
 
 package scanner
 
-import "github.com/victorarias/syncthing/internal/slogutil"
+import "github.com/victorarias/attnsync/internal/slogutil"
 
 var l = slogutil.NewAdapter("File change detection and hashing")

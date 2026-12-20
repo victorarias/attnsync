@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/thejerf/suture/v4"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/svcutil"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/svcutil"
 )
 
 var errSvcNotFound = errors.New("service not found")

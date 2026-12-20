@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/lib/model"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/lib/model"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type indexState struct {

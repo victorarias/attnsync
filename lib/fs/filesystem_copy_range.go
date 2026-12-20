@@ -10,7 +10,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 var (

@@ -5,8 +5,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type Wrapper struct {

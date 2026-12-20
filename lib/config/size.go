@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 type Size struct {

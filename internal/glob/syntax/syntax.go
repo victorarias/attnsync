@@ -9,8 +9,8 @@
 package syntax
 
 import (
-	"github.com/victorarias/syncthing/internal/glob/syntax/ast"
-	"github.com/victorarias/syncthing/internal/glob/syntax/lexer"
+	"github.com/victorarias/attnsync/internal/glob/syntax/ast"
+	"github.com/victorarias/attnsync/internal/glob/syntax/lexer"
 )
 
 func Parse(s string) (*ast.Node, error) {

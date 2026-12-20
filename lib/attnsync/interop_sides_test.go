@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/attnsync"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/attnsync"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // interopConfig is the peer program's configuration file (INTEROP.md).

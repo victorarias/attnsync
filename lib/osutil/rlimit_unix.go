@@ -11,7 +11,7 @@ package osutil
 import (
 	"syscall"
 
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 const (

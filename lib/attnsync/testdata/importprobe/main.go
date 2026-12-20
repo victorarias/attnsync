@@ -11,7 +11,7 @@ import (
 	"os"
 	"runtime"
 
-	_ "github.com/victorarias/syncthing/lib/attnsync"
+	_ "github.com/victorarias/attnsync/lib/attnsync"
 )
 
 func main() {

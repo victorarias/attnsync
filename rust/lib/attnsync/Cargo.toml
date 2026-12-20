@@ -1,5 +1,5 @@
 [package]
-name = "st-attnsync"
+name = "attnsync"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,22 +8,22 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
-sqlite = { package = "st-db-sqlite", path = "../../internal/db/sqlite" }
-slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
-config = { package = "st-config", path = "../../lib/config" }
-events = { package = "st-events", path = "../../lib/events" }
-ignore = { package = "st-ignore", path = "../../lib/ignore" }
-model = { package = "st-model", path = "../../lib/model" }
-protocol = { package = "st-protocol", path = "../../lib/protocol" }
-svcutil = { package = "st-svcutil", path = "../../lib/svcutil" }
+go = { package = "attnsync-go", path = "../../go" }
+sqlite = { package = "attnsync-db-sqlite", path = "../../internal/db/sqlite" }
+slogutil = { package = "attnsync-slogutil", path = "../../internal/slogutil" }
+config = { package = "attnsync-config", path = "../../lib/config" }
+events = { package = "attnsync-events", path = "../../lib/events" }
+ignore = { package = "attnsync-ignore", path = "../../lib/ignore" }
+model = { package = "attnsync-model", path = "../../lib/model" }
+protocol = { package = "attnsync-protocol", path = "../../lib/protocol" }
+svcutil = { package = "attnsync-svcutil", path = "../../lib/svcutil" }
 suture = { path = "../../third_party/suture" }
 
 [dev-dependencies]
-db = { package = "st-db", path = "../../internal/db" }
-stats = { package = "st-stats", path = "../../lib/stats" }
-contract = { package = "st-ur-contract", path = "../../lib/ur/contract" }
-versioner = { package = "st-versioner", path = "../../lib/versioner" }
+db = { package = "attnsync-db", path = "../../internal/db" }
+stats = { package = "attnsync-stats", path = "../../lib/stats" }
+contract = { package = "attnsync-ur-contract", path = "../../lib/ur/contract" }
+versioner = { package = "attnsync-versioner", path = "../../lib/versioner" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

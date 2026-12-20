@@ -9,7 +9,7 @@ package config
 import (
 	"time"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type ObservedFolder struct {

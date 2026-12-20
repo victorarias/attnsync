@@ -1,4 +1,4 @@
-# glob/util/strings (st-glob-util-strings): where it differs from Go
+# glob/util/strings (attnsync-glob-util-strings): where it differs from Go
 
 All of `strings.go` is converted (it has no tests).
 
@@ -13,6 +13,6 @@ All of `strings.go` is converted (it has no tests).
 - **Module `utf8` is not in Go's package.** It holds `decode_rune`
   (`utf8.DecodeRune`), `char_indices` (Go's `for i, r := range s` on a
   string, an invalid byte reading as `RuneError` one byte wide) and
-  `RUNE_ERROR`, which this crate and `st-glob-match` need. They belong in the
+  `RUNE_ERROR`, which this crate and `attnsync-glob-match` need. They belong in the
   shared `go` crate as `go::utf8`; this task could not edit that crate. When
   `go::utf8` exists, delete this module and point both crates at it.

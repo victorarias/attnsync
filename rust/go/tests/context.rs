@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use attnsync_go as go;
 use go::chan::{bounded, select};
 use go::context;
-use st_go as go;
 
 #[test]
 fn cancel_propagates_to_children_not_parents() {

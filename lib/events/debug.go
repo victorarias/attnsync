@@ -7,7 +7,7 @@
 package events
 
 import (
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 var dl = slogutil.NewAdapter("Event generation and logging")

@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type infiniteFS struct {

@@ -10,8 +10,8 @@ import (
 	"errors"
 	"path/filepath"
 
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 var (

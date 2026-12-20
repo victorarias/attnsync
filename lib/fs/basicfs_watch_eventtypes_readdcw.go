@@ -8,7 +8,7 @@
 
 package fs
 
-import "github.com/victorarias/syncthing/internal/notify"
+import "github.com/victorarias/attnsync/internal/notify"
 
 const (
 	subEventMask  = notify.FileNotifyChangeFileName | notify.FileNotifyChangeDirName | notify.FileNotifyChangeSize | notify.FileNotifyChangeCreation | notify.FileNotifyChangeLastWrite

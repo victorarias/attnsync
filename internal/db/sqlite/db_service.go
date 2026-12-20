@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 const (

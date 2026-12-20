@@ -1,4 +1,4 @@
-# structutil (st-structutil): where it differs from Go
+# structutil (attnsync-structutil): where it differs from Go
 
 Go walks a struct's fields by reflection and reads their `default:"…"` tags.
 Rust has neither, so (as CONVERSION.md says for struct tags) each struct

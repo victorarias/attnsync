@@ -1,4 +1,4 @@
-# db (st-db): where it differs from Go
+# db (attnsync-db): where it differs from Go
 
 Converted from `internal/db`.
 

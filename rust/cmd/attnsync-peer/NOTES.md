@@ -1,9 +1,9 @@
-# attnsync-peer (st-attnsync-peer): where it differs from Go
+# attnsync-peer (attnsync-peer): where it differs from Go
 
 `cmd/attnsync-peer/main.go` is converted file for file and implements
 `lib/attnsync/INTEROP.md`: the same configuration file, fd 3 stream, JSON-line
 commands and replies, event names and fields. Build it with
-`cargo build --release -p st-attnsync-peer` and point the Go harness at
+`cargo build --release -p attnsync-peer` and point the Go harness at
 `target/release/attnsync-peer` with `ATTNSYNC_PEER_BIN`.
 
 - **Logs.** Go logs with `slog.NewTextHandler(os.Stderr, warn)`. The go crate has

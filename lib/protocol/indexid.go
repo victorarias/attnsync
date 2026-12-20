@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 type IndexID uint64

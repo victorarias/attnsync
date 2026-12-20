@@ -24,8 +24,8 @@ import (
 	"golang.org/x/crypto/scrypt"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/internal/gen/bep"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 const (

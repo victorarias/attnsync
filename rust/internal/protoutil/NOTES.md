@@ -1,4 +1,4 @@
-# protoutil (st-protoutil): where it differs from Go
+# protoutil (attnsync-protoutil): where it differs from Go
 
 `protoutil.go` is converted; Go has no tests for it.
 

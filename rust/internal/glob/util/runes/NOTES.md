@@ -1,4 +1,4 @@
-# glob/util/runes (st-glob-util-runes): where it differs from Go
+# glob/util/runes (attnsync-glob-util-runes): where it differs from Go
 
 All of `runes.go` and its tests are converted. Benchmarks are not.
 

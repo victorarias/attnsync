@@ -5,7 +5,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/victorarias/syncthing/lib/model"
+	"github.com/victorarias/attnsync/lib/model"
 )
 
 type FolderSummaryService struct {

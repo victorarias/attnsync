@@ -13,7 +13,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/testutil"
+	"github.com/victorarias/attnsync/lib/testutil"
 )
 
 func BenchmarkRequestsRawTCP(b *testing.B) {

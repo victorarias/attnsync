@@ -1,5 +1,5 @@
 [package]
-name = "st-rand"
+name = "attnsync-rand"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,6 +8,6 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
+go = { package = "attnsync-go", path = "../../go" }
 getrandom = { version = "0.3", features = ["std"] }
 parking_lot = "0.12"

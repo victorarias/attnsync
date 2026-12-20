@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/timeutil"
-	"github.com/victorarias/syncthing/lib/protocol"
-	protocolmocks "github.com/victorarias/syncthing/lib/protocol/mocks"
-	"github.com/victorarias/syncthing/lib/rand"
-	"github.com/victorarias/syncthing/lib/scanner"
+	"github.com/victorarias/attnsync/internal/timeutil"
+	"github.com/victorarias/attnsync/lib/protocol"
+	protocolmocks "github.com/victorarias/attnsync/lib/protocol/mocks"
+	"github.com/victorarias/attnsync/lib/rand"
+	"github.com/victorarias/attnsync/lib/scanner"
 )
 
 type downloadProgressMessage struct {

@@ -1,5 +1,5 @@
 [package]
-name = "st-ignore"
+name = "attnsync-ignore"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,15 +8,15 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
-glob = { package = "st-glob", path = "../../internal/glob" }
-build = { package = "st-build", path = "../../lib/build" }
-fs = { package = "st-fs", path = "../../lib/fs" }
-ignoreresult = { package = "st-ignore-ignoreresult", path = "../../lib/ignore/ignoreresult" }
-osutil = { package = "st-osutil", path = "../../lib/osutil" }
+go = { package = "attnsync-go", path = "../../go" }
+glob = { package = "attnsync-glob", path = "../../internal/glob" }
+build = { package = "attnsync-build", path = "../../lib/build" }
+fs = { package = "attnsync-fs", path = "../../lib/fs" }
+ignoreresult = { package = "attnsync-ignore-ignoreresult", path = "../../lib/ignore/ignoreresult" }
+osutil = { package = "attnsync-osutil", path = "../../lib/osutil" }
 sha2 = "0.10"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
-rand = { package = "st-rand", path = "../../lib/rand" }
+rand = { package = "attnsync-rand", path = "../../lib/rand" }
 tempfile = "3"

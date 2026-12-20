@@ -6,7 +6,7 @@
 
 package protocol
 
-import "github.com/victorarias/syncthing/internal/gen/bep"
+import "github.com/victorarias/attnsync/internal/gen/bep"
 
 type FileDownloadProgressUpdateType = bep.FileDownloadProgressUpdateType
 

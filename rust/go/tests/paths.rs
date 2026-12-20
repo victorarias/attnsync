@@ -4,8 +4,8 @@
 // Rows are Go-printed tables.
 #![allow(clippy::type_complexity)]
 
+use attnsync_go as go;
 use go::{filepath, path};
-use st_go as go;
 
 #[test]
 fn filepath_lexical_functions_match_go() {
@@ -651,7 +651,7 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("st-go-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("attnsync-go-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)

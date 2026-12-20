@@ -8,7 +8,7 @@
 
 package fs
 
-import "github.com/victorarias/syncthing/lib/protocol"
+import "github.com/victorarias/attnsync/lib/protocol"
 
 func (f *BasicFilesystem) GetXattr(path string, xattrFilter XattrFilter) ([]protocol.Xattr, error) {
 	return nil, ErrXattrsNotSupported

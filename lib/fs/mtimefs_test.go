@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 func TestMtimeFS(t *testing.T) {

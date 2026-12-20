@@ -1,8 +1,8 @@
 //! `errors` and the `os`/`io`/`syscall` error values against Go 1.27.
 
+use attnsync_go as go;
 use go::errors::{self, Errno, Error, LinkError, PathError, SyscallError};
 use go::{context, errorf, filepath, path};
-use st_go as go;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -239,7 +239,7 @@ fn os_errors_match_go() {
 
 #[test]
 fn io_errors_convert_to_go_values() {
-    let e = Error::from(std::fs::File::open("/nonexistent/st-go").unwrap_err());
+    let e = Error::from(std::fs::File::open("/nonexistent/attnsync-go").unwrap_err());
     assert!(errors::is_not_exist(&e));
     assert_eq!(e.downcast_ref::<Errno>(), Some(&Errno(libc::ENOENT)));
     let eof = Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));

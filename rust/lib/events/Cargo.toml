@@ -1,5 +1,5 @@
 [package]
-name = "st-events"
+name = "attnsync-events"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -12,9 +12,9 @@ path = "src/lib.rs"
 mocks = []
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
-slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
-syncutil = { package = "st-syncutil", path = "../../lib/syncutil" }
+go = { package = "attnsync-go", path = "../../go" }
+slogutil = { package = "attnsync-slogutil", path = "../../internal/slogutil" }
+syncutil = { package = "attnsync-syncutil", path = "../../lib/syncutil" }
 suture = { path = "../../third_party/suture" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

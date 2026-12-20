@@ -1,4 +1,4 @@
-# fs (st-fs): where it differs from Go
+# fs (attnsync-fs): where it differs from Go
 
 Converted from `lib/fs`: the `Filesystem` interface and its layers (basic,
 fake, case-checking, mtime, walk, log, error), watching over `internal/notify`,
@@ -16,7 +16,7 @@ copy ranges, xattrs, ownership, temp names and path helpers. Linux and macOS.
   `basicfs_watch_eventtypes_{fen,kqueue,readdcw,other}.go`.
   `basicfs_windows_test.go` likewise. macOS builds as darwin with cgo and
   without kqueue (FSEvents); its code is **unrun**, checked only with
-  `cargo clippy -p st-fs --all-targets --target aarch64-apple-darwin`.
+  `cargo clippy -p attnsync-fs --all-targets --target aarch64-apple-darwin`.
 - `errorFilesystem.SyncDir`: no interface has it and nothing calls it.
 - `fakeFS` counters are kept, but `resetCounters`/`reportMetricsPerOp`/
   `reportMetricsPer` serve only the benchmarks and are not converted.
@@ -26,7 +26,7 @@ copy ranges, xattrs, ownership, temp names and path helpers. Linux and macOS.
   `TestWatchWinRoot`, `TestWatchIssue4877`, the Windows cases of
   `TestRooted`, `TestCommonPrefix`, `TestIsParent`).
 - `TestStressCaseFS` is `#[ignore]`d: it runs 10 s and Go skips it under
-  `-short`. It passes with `cargo test -p st-fs -- --ignored`.
+  `-short`. It passes with `cargo test -p attnsync-fs -- --ignored`.
 
 ## Added
 

@@ -9,7 +9,7 @@ package stats
 import (
 	"time"
 
-	"github.com/victorarias/syncthing/internal/db"
+	"github.com/victorarias/attnsync/internal/db"
 )
 
 const (

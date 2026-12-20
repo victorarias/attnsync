@@ -1,4 +1,4 @@
-# stats (st-stats): where it differs from Go
+# stats (attnsync-stats): where it differs from Go
 
 Converted from `lib/stats`.
 

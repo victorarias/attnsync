@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 func setup(t *testing.T) (*BasicFilesystem, string) {

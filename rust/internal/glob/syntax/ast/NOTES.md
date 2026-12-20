@@ -1,4 +1,4 @@
-# glob/syntax/ast (st-glob-syntax-ast): where it differs from Go
+# glob/syntax/ast (attnsync-glob-syntax-ast): where it differs from Go
 
 All files are converted, with the test.
 

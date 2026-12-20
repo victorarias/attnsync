@@ -1,4 +1,4 @@
-# config (st-config): where it differs from Go
+# config (attnsync-config): where it differs from Go
 
 All of `lib/config` and `lib/config/mocks` is converted. Every Go test
 passes except the ones listed at the end. Reading every file in

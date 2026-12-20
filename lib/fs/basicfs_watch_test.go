@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/notify"
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/ignore/ignoreresult"
+	"github.com/victorarias/attnsync/internal/notify"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/ignore/ignoreresult"
 )
 
 func TestMain(m *testing.M) {

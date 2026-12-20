@@ -13,11 +13,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/rand"
-	"github.com/victorarias/syncthing/lib/stringutil"
-	"github.com/victorarias/syncthing/lib/structutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/rand"
+	"github.com/victorarias/attnsync/lib/stringutil"
+	"github.com/victorarias/attnsync/lib/structutil"
 )
 
 type OptionsConfiguration struct {

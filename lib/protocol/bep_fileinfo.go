@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/internal/gen/bep"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 type FlagLocal uint32

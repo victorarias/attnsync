@@ -1,4 +1,4 @@
-# build (st-build): where it differs from Go
+# build (attnsync-build): where it differs from Go
 
 `build.go`, `parse.go` and `runtimeos.gen.go` are converted with their
 tests.

@@ -1,4 +1,4 @@
-# netutil (st-netutil): where it differs from Go
+# netutil (attnsync-netutil): where it differs from Go
 
 - `interfaces_android.go` is not converted (android). `interfaces_other.go`
   reads `getifaddrs(3)` through `libc` where Go uses netlink (linux) and

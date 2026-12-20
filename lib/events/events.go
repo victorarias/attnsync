@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/thejerf/suture/v4"
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/syncutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/syncutil"
 )
 
 type EventType int64

@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	sutil "github.com/victorarias/syncthing/internal/glob/util/strings"
+	sutil "github.com/victorarias/attnsync/internal/glob/util/strings"
 )
 
 type SuffixAny struct {

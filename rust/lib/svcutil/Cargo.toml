@@ -1,5 +1,5 @@
 [package]
-name = "st-svcutil"
+name = "attnsync-svcutil"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,6 +8,6 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
-slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
+go = { package = "attnsync-go", path = "../../go" }
+slogutil = { package = "attnsync-slogutil", path = "../../internal/slogutil" }
 suture = { path = "../../third_party/suture" }

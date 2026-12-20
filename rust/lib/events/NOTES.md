@@ -1,4 +1,4 @@
-# events (st-events): where it differs from Go
+# events (attnsync-events): where it differs from Go
 
 All of `events.go`, `debug.go` and `mocks/buffered_subscription.go` are
 converted; every Go test except the benchmarks passes.

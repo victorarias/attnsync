@@ -16,8 +16,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
-	"github.com/victorarias/syncthing/internal/gen/dbproto"
+	"github.com/victorarias/attnsync/internal/gen/bep"
+	"github.com/victorarias/attnsync/internal/gen/dbproto"
 )
 
 func main() {

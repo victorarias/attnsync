@@ -1,4 +1,4 @@
-# protocol (st-protocol): where it differs from Go
+# protocol (attnsync-protocol): where it differs from Go
 
 Every `.go` file is converted except the Windows ones
 (`nativemodel_windows.go`, `nativemodel_windows_test.go`; no Windows target)

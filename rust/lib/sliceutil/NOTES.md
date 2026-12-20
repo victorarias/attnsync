@@ -1,4 +1,4 @@
-# sliceutil (st-sliceutil): where it differs from Go
+# sliceutil (attnsync-sliceutil): where it differs from Go
 
 - `RemoveAndZero` takes the `Vec` by value and returns it shorter, as Go
   returns the shortened slice. Go zeroes the vacated last slot so the garbage

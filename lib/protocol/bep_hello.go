@@ -14,7 +14,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
+	"github.com/victorarias/attnsync/internal/gen/bep"
 )
 
 const (

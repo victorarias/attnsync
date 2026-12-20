@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
+	"github.com/victorarias/attnsync/internal/gen/bep"
 )
 
 type Compression bep.Compression

@@ -1,5 +1,5 @@
 [package]
-name = "st-structutil"
+name = "attnsync-structutil"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,4 +8,4 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
+go = { package = "attnsync-go", path = "../../go" }

@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/victorarias/syncthing/internal/glob/util/runes"
+	"github.com/victorarias/attnsync/internal/glob/util/runes"
 )
 
 type List struct {

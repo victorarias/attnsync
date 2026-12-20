@@ -1,8 +1,8 @@
 //! `sync` stand-ins: the broadcast `Done` and `WaitGroup`.
 
+use attnsync_go as go;
 use go::chan::bounded;
 use go::sync::{Done, WaitGroup};
-use st_go as go;
 
 #[test]
 fn done_wakes_every_waiter() {

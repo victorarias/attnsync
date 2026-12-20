@@ -10,7 +10,7 @@ import (
 	"bytes"
 	"io"
 
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 type ReplacingWriter struct {

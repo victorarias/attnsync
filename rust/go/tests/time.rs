@@ -8,8 +8,8 @@
 use std::sync::Once;
 use std::time::Duration;
 
+use attnsync_go as go;
 use go::time::{self, Location};
-use st_go as go;
 
 /// Makes the local zone Europe/Stockholm before any test reads it.
 fn local_is_stockholm() {

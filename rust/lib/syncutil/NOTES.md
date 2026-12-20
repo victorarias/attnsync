@@ -1,4 +1,4 @@
-# syncutil (st-syncutil): where it differs from Go
+# syncutil (attnsync-syncutil): where it differs from Go
 
 - `TimeoutCond<T>` owns its lock: Go's `L sync.Locker` field is `l: Mutex<T>`
   holding the data the lock guards, and `new` takes that data. Callers lock

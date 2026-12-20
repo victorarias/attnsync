@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/thejerf/suture/v4"
-	"github.com/victorarias/syncthing/lib/events"
+	"github.com/victorarias/attnsync/lib/events"
 )
 
 func TestServiceMap(t *testing.T) {

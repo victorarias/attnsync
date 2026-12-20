@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 func TestGetBucketNumbers(t *testing.T) {

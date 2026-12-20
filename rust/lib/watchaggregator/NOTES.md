@@ -1,4 +1,4 @@
-# watchaggregator (st-watchaggregator): where it differs from Go
+# watchaggregator (attnsync-watchaggregator): where it differs from Go
 
 All of `lib/watchaggregator` is converted, and every Go test passes.
 

@@ -9,7 +9,7 @@ package ignoreresult_test
 import (
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/ignore/ignoreresult"
+	"github.com/victorarias/attnsync/lib/ignore/ignoreresult"
 )
 
 func TestFlagCanSkipDir(t *testing.T) {

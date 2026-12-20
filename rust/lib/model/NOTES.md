@@ -1,4 +1,4 @@
-# model (st-model): where it differs from Go
+# model (attnsync-model): where it differs from Go
 
 Converted from `lib/model` and `lib/model/mocks`: the model, the four
 folder types and their puller, the index handler, progress and summary
@@ -132,7 +132,7 @@ Folder (Go's *folder) ── model: Weak<ModelImpl>, puller: OnceLock<Weak<dyn P
 - `fs.NewMtimeOption(f.db, ...)`: `db::DB` is not an `fs::Database`
   (Rust traits are nominal), so folder.rs has the forwarding adapter
   `MtimeDatabase(Arc<dyn db::DB>)`.
-- `Reschedule` draws from st-rand's `READER.int63n` instead of
+- `Reschedule` draws from attnsync-rand's `READER.int63n` instead of
   `math/rand`'s global source.
 - Negative rescan, version-cleanup and keep-temporaries intervals become 0
   (`Duration` cannot be negative).

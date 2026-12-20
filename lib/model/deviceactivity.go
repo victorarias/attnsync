@@ -9,7 +9,7 @@ package model
 import (
 	"sync"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // deviceActivity tracks the number of outstanding requests per device and can

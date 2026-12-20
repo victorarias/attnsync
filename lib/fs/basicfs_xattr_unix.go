@@ -15,8 +15,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/protocol"
 	"golang.org/x/sys/unix"
 )
 

@@ -8,12 +8,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/lib/model"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/stats"
-	"github.com/victorarias/syncthing/lib/ur/contract"
-	"github.com/victorarias/syncthing/lib/versioner"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/lib/model"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/stats"
+	"github.com/victorarias/attnsync/lib/ur/contract"
+	"github.com/victorarias/attnsync/lib/versioner"
 )
 
 type Model struct {

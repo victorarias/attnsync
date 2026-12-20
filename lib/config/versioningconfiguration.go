@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/victorarias/syncthing/lib/structutil"
+	"github.com/victorarias/attnsync/lib/structutil"
 )
 
 // VersioningConfiguration is used in the code and for JSON serialization

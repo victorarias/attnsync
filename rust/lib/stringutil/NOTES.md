@@ -1,4 +1,4 @@
-# stringutil (st-stringutil): where it differs from Go
+# stringutil (attnsync-stringutil): where it differs from Go
 
 - `UniqueTrimmedStrings` takes any `&[impl AsRef<str>]` and returns an
   empty `Vec` for empty input (Go returns an empty non-nil slice for a nil

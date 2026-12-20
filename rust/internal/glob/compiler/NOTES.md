@@ -1,4 +1,4 @@
-# glob/compiler (st-glob-compiler): where it differs from Go
+# glob/compiler (attnsync-glob-compiler): where it differs from Go
 
 `compiler.go` and its tests are converted. The test's failure messages print
 the matchers with `Debug` instead of `debug.Graphviz` (not converted).

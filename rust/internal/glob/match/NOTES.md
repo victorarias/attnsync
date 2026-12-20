@@ -1,4 +1,4 @@
-# glob/match (st-glob-match): where it differs from Go
+# glob/match (attnsync-glob-match): where it differs from Go
 
 Every file is converted, with every test. Benchmarks, the benchmark-only
 `fakeMatcher` and the `match/debug` package (Graphviz output, used only in

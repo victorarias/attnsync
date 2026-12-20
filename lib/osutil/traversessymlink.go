@@ -9,7 +9,7 @@ package osutil
 import (
 	"path/filepath"
 
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 // TraversesSymlinkError is an error indicating symlink traversal

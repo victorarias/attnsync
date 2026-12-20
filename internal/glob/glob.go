@@ -9,8 +9,8 @@
 package glob
 
 import (
-	"github.com/victorarias/syncthing/internal/glob/compiler"
-	"github.com/victorarias/syncthing/internal/glob/syntax"
+	"github.com/victorarias/attnsync/internal/glob/compiler"
+	"github.com/victorarias/attnsync/internal/glob/syntax"
 )
 
 // Glob represents compiled glob pattern.

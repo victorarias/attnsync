@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/attnsync"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/attnsync"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // Deadlines are tripwires, set well past the durations measured on the
@@ -52,7 +52,7 @@ func interopPeerBinary(t *testing.T) string {
 		return bin
 	}
 	bin := filepath.Join(t.TempDir(), "attnsync-peer")
-	out, err := exec.Command("go", "build", "-o", bin, "github.com/victorarias/syncthing/cmd/attnsync-peer").CombinedOutput()
+	out, err := exec.Command("go", "build", "-o", bin, "github.com/victorarias/attnsync/cmd/attnsync-peer").CombinedOutput()
 	if err != nil {
 		t.Fatalf("build the Go peer: %v\n%s", err, out)
 	}

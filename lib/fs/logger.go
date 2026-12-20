@@ -9,7 +9,7 @@ package fs
 import (
 	"log/slog"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 type OptionLogger struct{ Logger *slog.Logger }

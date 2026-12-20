@@ -9,3 +9,5 @@ path = "src/lib.rs"
 
 [dependencies]
 go = { package = "st-go", path = "../../go" }
+getrandom = { version = "0.3", features = ["std"] }
+parking_lot = "0.12"

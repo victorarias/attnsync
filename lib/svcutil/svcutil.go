@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/thejerf/suture/v4"
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 const ServiceTimeout = 10 * time.Second

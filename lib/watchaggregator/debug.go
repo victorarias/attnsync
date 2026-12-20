@@ -6,6 +6,6 @@
 
 package watchaggregator
 
-import "github.com/victorarias/syncthing/internal/slogutil"
+import "github.com/victorarias/attnsync/internal/slogutil"
 
 var l = slogutil.NewAdapter("Filesystem event watcher")

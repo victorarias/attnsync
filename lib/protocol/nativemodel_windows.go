@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 func makeNative(m rawModel) rawModel { return nativeModel{m} }

@@ -7,7 +7,7 @@
 package config
 
 import (
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type Compression int32

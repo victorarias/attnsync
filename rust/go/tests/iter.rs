@@ -1,7 +1,7 @@
 //! Push iterators: the producer stops as soon as the consumer says so.
 
+use attnsync_go as go;
 use go::iter::{self, Seq, Seq2};
-use st_go as go;
 
 fn evens<'a>(limit: i64, produced: &'a mut Vec<i64>) -> Seq<'a, i64> {
     Box::new(move |yield_: &mut dyn FnMut(i64) -> bool| {

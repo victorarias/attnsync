@@ -1,4 +1,4 @@
-# glob (st-glob): where it differs from Go
+# glob (attnsync-glob): where it differs from Go
 
 `glob.go` and its tests are converted. Benchmarks and the regexp constants
 only they use are not.
@@ -7,7 +7,7 @@ only they use are not.
   supertrait, since Go's `%s` of a compiled glob prints the matcher (the test
   failure message does). `compile` returns `Arc<dyn Glob>`; the separators
   are `&[char]` (Go's variadic `...rune`): `glob::compile(line, &['/'])`.
-  The crate depends on `st-glob-match` to implement `Glob` for `Matcher`.
+  The crate depends on `attnsync-glob-match` to implement `Glob` for `Matcher`.
 - `must_compile` panics with the error's text.
 
 ## Parity with Go

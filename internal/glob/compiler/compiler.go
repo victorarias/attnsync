@@ -15,9 +15,9 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/victorarias/syncthing/internal/glob/match"
-	"github.com/victorarias/syncthing/internal/glob/syntax/ast"
-	"github.com/victorarias/syncthing/internal/glob/util/runes"
+	"github.com/victorarias/attnsync/internal/glob/match"
+	"github.com/victorarias/attnsync/internal/glob/syntax/ast"
+	"github.com/victorarias/attnsync/internal/glob/util/runes"
 )
 
 func optimizeMatcher(matcher match.Matcher) match.Matcher {

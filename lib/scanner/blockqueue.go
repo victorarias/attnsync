@@ -11,9 +11,9 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // HashFile hashes the files and returns a list of blocks representing the file.

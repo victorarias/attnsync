@@ -10,7 +10,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/victorarias/syncthing/lib/netutil"
+	"github.com/victorarias/attnsync/lib/netutil"
 )
 
 // GetInterfaceAddrs returns the IP networks of all interfaces that are up.

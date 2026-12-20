@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 const (

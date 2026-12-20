@@ -16,8 +16,8 @@ import (
 	"errors"
 	"unicode/utf8"
 
-	"github.com/victorarias/syncthing/internal/notify"
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/notify"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 // Notify does not block on sending to channel, so the channel must be buffered.

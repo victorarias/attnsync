@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/structutil"
+	"github.com/victorarias/attnsync/lib/structutil"
 )
 
 type Report struct {

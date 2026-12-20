@@ -2,7 +2,7 @@
 //! written by `go run ./rust/internal/gen/bep/golden` (bep/golden/main.go)
 //! from the value the function of the same name below builds. Decoding must
 //! give that value, and encoding it must give the Go bytes exactly. Nested bep
-//! values come from bep's golden files, which st-gen-bep proves equal to
+//! values come from bep's golden files, which attnsync-gen-bep proves equal to
 //! the Go values.
 
 use crate::*;

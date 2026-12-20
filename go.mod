@@ -1,4 +1,4 @@
-module github.com/victorarias/syncthing
+module github.com/victorarias/attnsync
 
 go 1.26.2
 

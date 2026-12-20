@@ -13,7 +13,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 type logFilesystem struct {

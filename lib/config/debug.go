@@ -6,6 +6,6 @@
 
 package config
 
-import "github.com/victorarias/syncthing/internal/slogutil"
+import "github.com/victorarias/attnsync/internal/slogutil"
 
 var l = slogutil.NewAdapter("Configuration loading and saving")

@@ -1,4 +1,4 @@
-# versioner (st-versioner): where it differs from Go
+# versioner (attnsync-versioner): where it differs from Go
 
 All of `lib/versioner` is converted (`debug`, `empty_dir_tracker`,
 `external`, `simple`, `staggered`, `trashcan`, `util`, `versioner`), and

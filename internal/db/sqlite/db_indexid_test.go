@@ -9,7 +9,7 @@ package sqlite
 import (
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func TestIndexIDs(t *testing.T) {

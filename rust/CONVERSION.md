@@ -10,10 +10,10 @@ holds each `.rs` beside its `.go`. The rules extend attn's trial rules (seed `s-
 
 | Go | Rust |
 |---|---|
-| package `lib/protocol` | crate `rust/lib/protocol`, package name `st-protocol` |
+| package `lib/protocol` | crate `rust/lib/protocol`, package name `attnsync-protocol` |
 | file `lib/protocol/bep_hello.go` | `rust/lib/protocol/src/bep_hello.rs` (`mod bep_hello;` in `lib.rs`, items re-exported with `pub use`) |
 | test `lib/protocol/bep_hello_test.go` | `rust/lib/protocol/src/bep_hello_test.rs`, `#[cfg(test)] mod bep_hello_test;` |
-| `import "…/lib/protocol"` | dependency key `protocol = { package = "st-protocol", path = … }`, so code reads `protocol::DeviceID` |
+| `import "…/lib/protocol"` | dependency key `protocol = { package = "attnsync-protocol", path = … }`, so code reads `protocol::DeviceID` |
 | `lib/protocol/testdata` | read in place: `concat!(env!("CARGO_MANIFEST_DIR"), "/../../../lib/protocol/testdata")` |
 | `*.sql`, embedded files | `include_str!`/`include_bytes!` of the Go file, never a copy |
 | a test-only mock package (`lib/protocol/mocks`) | `src/mocks/` in the same crate behind cargo feature `mocks`; dependents enable it in `[dev-dependencies]` |
@@ -32,7 +32,7 @@ file by build tag such as `race` or `noassert`, take the default build.
 ## Shared runtime: crate `go` (`rust/go`)
 
 Go's standard library behaviour that has no exact std equivalent lives in one crate,
-`go` (package `st-go`), so every package converts the same construct the same way.
+`go` (package `attnsync-go`), so every package converts the same construct the same way.
 Read its `lib.rs` before converting. Do not write a second version of anything in it;
 if it lacks something many packages need, add it there with a test.
 

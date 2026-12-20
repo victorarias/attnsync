@@ -6,7 +6,7 @@
 
 package config
 
-import "github.com/victorarias/syncthing/lib/protocol"
+import "github.com/victorarias/attnsync/lib/protocol"
 
 type FolderType protocol.FolderType
 

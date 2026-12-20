@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 const FilesystemTypeFake FilesystemType = "fake"

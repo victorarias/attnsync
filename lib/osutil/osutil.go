@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 // Try to keep this entire operation atomic-like. We shouldn't be doing this

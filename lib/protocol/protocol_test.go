@@ -21,9 +21,9 @@ import (
 	lz4 "github.com/pierrec/lz4/v4"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/victorarias/syncthing/internal/gen/bep"
-	"github.com/victorarias/syncthing/lib/rand"
-	"github.com/victorarias/syncthing/lib/testutil"
+	"github.com/victorarias/attnsync/internal/gen/bep"
+	"github.com/victorarias/attnsync/lib/rand"
+	"github.com/victorarias/attnsync/lib/testutil"
 )
 
 var (

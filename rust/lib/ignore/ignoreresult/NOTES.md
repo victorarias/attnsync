@@ -1,4 +1,4 @@
-# ignoreresult (st-ignore-ignoreresult): where it differs from Go
+# ignoreresult (attnsync-ignore-ignoreresult): where it differs from Go
 
 - `R` is a `u8` newtype; Go's constants are `NOT_IGNORED`, `IGNORED`,
   `IGNORED_DELETABLE`, `IGNORE_AND_SKIP`. `String()` is `Display`.

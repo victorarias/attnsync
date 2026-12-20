@@ -1,4 +1,4 @@
-# slogutil (st-slogutil): where it differs from Go
+# slogutil (attnsync-slogutil): where it differs from Go
 
 All files are converted; the one test (`TestFormattingHandler`) passes.
 

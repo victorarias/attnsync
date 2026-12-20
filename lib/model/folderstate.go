@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/events"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/events"
 )
 
 type folderState int

@@ -1,4 +1,4 @@
-# sqlite (st-db-sqlite): where it differs from Go
+# sqlite (attnsync-db-sqlite): where it differs from Go
 
 Converted from `internal/db/sqlite` on rusqlite 0.42 with the `bundled`
 feature (SQLite 3.54.1, built with `SQLITE_ENABLE_DBSTAT_VTAB`). The SQL

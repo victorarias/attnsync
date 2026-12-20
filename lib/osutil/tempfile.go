@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 var (

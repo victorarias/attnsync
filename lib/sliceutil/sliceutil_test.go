@@ -10,7 +10,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/sliceutil"
+	"github.com/victorarias/attnsync/lib/sliceutil"
 )
 
 func TestRemoveAndZero(t *testing.T) {

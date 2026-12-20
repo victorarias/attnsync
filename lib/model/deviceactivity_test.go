@@ -9,7 +9,7 @@ package model
 import (
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func TestDeviceActivity(t *testing.T) {

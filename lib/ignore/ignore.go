@@ -21,13 +21,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/victorarias/syncthing/internal/glob"
+	"github.com/victorarias/attnsync/internal/glob"
 	"golang.org/x/text/unicode/norm"
 
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/ignore/ignoreresult"
-	"github.com/victorarias/syncthing/lib/osutil"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/ignore/ignoreresult"
+	"github.com/victorarias/attnsync/lib/osutil"
 )
 
 const escapePrefix = "#escape"

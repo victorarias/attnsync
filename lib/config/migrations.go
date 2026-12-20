@@ -15,9 +15,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/netutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/netutil"
 )
 
 // migrations is the set of config migration functions, with their target

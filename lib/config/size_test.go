@@ -9,8 +9,8 @@ package config
 import (
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/structutil"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/structutil"
 )
 
 type TestStruct struct {

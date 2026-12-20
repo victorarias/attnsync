@@ -1,4 +1,4 @@
-# svcutil (st-svcutil): where it differs from Go
+# svcutil (attnsync-svcutil): where it differs from Go
 
 The package has no tests in Go. Checked by hand: fatal/no-restart errors
 match through `errors::is`/`as_ref`, `as_service` strips context errors,

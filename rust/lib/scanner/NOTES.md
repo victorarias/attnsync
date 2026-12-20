@@ -1,9 +1,9 @@
-# scanner (st-scanner): where it differs from Go
+# scanner (attnsync-scanner): where it differs from Go
 
 Every `.go` file is converted (`doc.go` is the crate doc comment in
 `lib.rs`). Every Go test passes; `TestBlocksizeHysteresis` is
 `#[ignore]` because it hashes 2.5 GB (Go skips it with `-short`): 79 s in a
-debug build, 1.4 s with `cargo test --release -p st-scanner -- --ignored`,
+debug build, 1.4 s with `cargo test --release -p attnsync-scanner -- --ignored`,
 where it passes. Benchmarks are not converted.
 
 ## Hashes match Go

@@ -18,8 +18,8 @@ import (
 	"sync"
 	"syscall"
 
-	stfs "github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/ignore"
+	stfs "github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/ignore"
 )
 
 // treeEntry is what the comparison sees of one path: its kind, permission

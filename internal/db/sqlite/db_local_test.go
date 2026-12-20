@@ -9,9 +9,9 @@ package sqlite
 import (
 	"testing"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/internal/itererr"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/internal/itererr"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func TestBlocks(t *testing.T) {

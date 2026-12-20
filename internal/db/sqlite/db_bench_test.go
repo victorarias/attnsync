@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/timeutil"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/osutil"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/internal/timeutil"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/osutil"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 var globalFi protocol.FileInfo

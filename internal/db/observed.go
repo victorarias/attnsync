@@ -14,8 +14,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/victorarias/syncthing/internal/gen/dbproto"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/gen/dbproto"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type ObservedDB struct {

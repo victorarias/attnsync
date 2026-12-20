@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"math/rand"
 
-	"github.com/victorarias/syncthing/internal/glob/match"
+	"github.com/victorarias/attnsync/internal/glob/match"
 )
 
 func Graphviz(pattern string, m match.Matcher) string {

@@ -10,8 +10,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func TestNeed(t *testing.T) {

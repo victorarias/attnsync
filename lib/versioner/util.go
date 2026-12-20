@@ -18,11 +18,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/osutil"
-	"github.com/victorarias/syncthing/lib/stringutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/osutil"
+	"github.com/victorarias/attnsync/lib/stringutil"
 )
 
 var (

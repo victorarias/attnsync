@@ -1,4 +1,4 @@
-# glob/syntax/lexer (st-glob-syntax-lexer): where it differs from Go
+# glob/syntax/lexer (attnsync-glob-syntax-lexer): where it differs from Go
 
 All files are converted, with the test.
 

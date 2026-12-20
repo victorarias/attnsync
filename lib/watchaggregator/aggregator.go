@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/fs"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/fs"
 )
 
 // Not meant to be changed, but must be changeable for tests

@@ -6,6 +6,6 @@
 
 package sqlite
 
-import "github.com/victorarias/syncthing/internal/slogutil"
+import "github.com/victorarias/attnsync/internal/slogutil"
 
 func init() { slogutil.RegisterPackage("SQLite database") }

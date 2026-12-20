@@ -5,4 +5,4 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
+go = { package = "attnsync-go", path = "../../go" }

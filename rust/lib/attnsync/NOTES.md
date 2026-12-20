@@ -1,4 +1,4 @@
-# attnsync (st-attnsync): where it differs from Go
+# attnsync (attnsync): where it differs from Go
 
 `attnsync.go` is converted, with `attnsync_test.go`, `dropped_folder_test.go`,
 `import_test.go`, `pull_shutdown_test.go` and `snapshot_order_test.go`. The

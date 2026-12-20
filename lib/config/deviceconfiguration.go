@@ -11,8 +11,8 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 const defaultNumConnections = 3 // number of connections to use by default

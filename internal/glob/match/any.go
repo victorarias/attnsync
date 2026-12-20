@@ -11,7 +11,7 @@ package match
 import (
 	"fmt"
 
-	"github.com/victorarias/syncthing/internal/glob/util/strings"
+	"github.com/victorarias/attnsync/internal/glob/util/strings"
 )
 
 type Any struct {

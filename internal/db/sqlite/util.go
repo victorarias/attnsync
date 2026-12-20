@@ -14,10 +14,10 @@ import (
 	"slices"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/victorarias/syncthing/internal/gen/bep"
-	"github.com/victorarias/syncthing/internal/gen/dbproto"
-	"github.com/victorarias/syncthing/lib/osutil"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/gen/bep"
+	"github.com/victorarias/attnsync/internal/gen/dbproto"
+	"github.com/victorarias/attnsync/lib/osutil"
+	"github.com/victorarias/attnsync/lib/protocol"
 	"google.golang.org/protobuf/proto"
 )
 

@@ -9,7 +9,7 @@
 package sqlite
 
 import (
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 	_ "modernc.org/sqlite" // register sqlite database driver
 )
 

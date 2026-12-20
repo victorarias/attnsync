@@ -1,4 +1,4 @@
-# osutil (st-osutil): where it differs from Go
+# osutil (attnsync-osutil): where it differs from Go
 
 Converted from `lib/osutil` for Linux and macOS.
 
@@ -8,7 +8,7 @@ Converted from `lib/osutil` for Linux and macOS.
   `lowprio_windows.go`, `lowprio_noop.go` (iOS), `rlimit_windows.go`.
   `lowprio_unix.go` is the macOS `set_low_priority`; it and
   `filenames_darwin.rs` are **unrun**, checked only with
-  `cargo clippy -p st-osutil --all-targets --target aarch64-apple-darwin`.
+  `cargo clippy -p attnsync-osutil --all-targets --target aarch64-apple-darwin`.
 - `BenchmarkTraversesSymlink`.
 
 ## Differences

@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/testutil"
+	"github.com/victorarias/attnsync/lib/testutil"
 )
 
 // gatedWriter blocks every write until release is closed, and closes

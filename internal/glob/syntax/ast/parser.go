@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/victorarias/syncthing/internal/glob/syntax/lexer"
+	"github.com/victorarias/attnsync/internal/glob/syntax/lexer"
 )
 
 type Lexer interface {

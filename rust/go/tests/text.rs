@@ -6,9 +6,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use attnsync_go as go;
 use go::slog::{self, Attr, Level, Value};
 use go::{attr, context, strconv, strings, time};
-use st_go as go;
 
 #[test]
 fn quote_matches_go() {

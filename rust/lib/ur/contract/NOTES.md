@@ -1,4 +1,4 @@
-# contract (st-ur-contract): where it differs from Go
+# contract (attnsync-ur-contract): where it differs from Go
 
 - The anonymous struct types inside `Report` are named after their fields:
   `FolderUses`, `DeviceUses`, `Announce`, `Relays`, `FolderUsesV3`,

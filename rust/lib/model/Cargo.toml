@@ -1,5 +1,5 @@
 [package]
-name = "st-model"
+name = "attnsync-model"
 version = "0.1.0"
 edition.workspace = true
 publish = false
@@ -8,27 +8,27 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-go = { package = "st-go", path = "../../go" }
-db = { package = "st-db", path = "../../internal/db" }
-itererr = { package = "st-itererr", path = "../../internal/itererr" }
-protoutil = { package = "st-protoutil", path = "../../internal/protoutil" }
-slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
-build = { package = "st-build", path = "../../lib/build" }
-config = { package = "st-config", path = "../../lib/config" }
-events = { package = "st-events", path = "../../lib/events" }
-fs = { package = "st-fs", path = "../../lib/fs" }
-ignore = { package = "st-ignore", path = "../../lib/ignore" }
-osutil = { package = "st-osutil", path = "../../lib/osutil" }
-protocol = { package = "st-protocol", path = "../../lib/protocol" }
-rand = { package = "st-rand", path = "../../lib/rand" }
-scanner = { package = "st-scanner", path = "../../lib/scanner" }
-semaphore = { package = "st-semaphore", path = "../../lib/semaphore" }
-stats = { package = "st-stats", path = "../../lib/stats" }
-stringutil = { package = "st-stringutil", path = "../../lib/stringutil" }
-svcutil = { package = "st-svcutil", path = "../../lib/svcutil" }
-contract = { package = "st-ur-contract", path = "../../lib/ur/contract" }
-versioner = { package = "st-versioner", path = "../../lib/versioner" }
-watchaggregator = { package = "st-watchaggregator", path = "../../lib/watchaggregator" }
+go = { package = "attnsync-go", path = "../../go" }
+db = { package = "attnsync-db", path = "../../internal/db" }
+itererr = { package = "attnsync-itererr", path = "../../internal/itererr" }
+protoutil = { package = "attnsync-protoutil", path = "../../internal/protoutil" }
+slogutil = { package = "attnsync-slogutil", path = "../../internal/slogutil" }
+build = { package = "attnsync-build", path = "../../lib/build" }
+config = { package = "attnsync-config", path = "../../lib/config" }
+events = { package = "attnsync-events", path = "../../lib/events" }
+fs = { package = "attnsync-fs", path = "../../lib/fs" }
+ignore = { package = "attnsync-ignore", path = "../../lib/ignore" }
+osutil = { package = "attnsync-osutil", path = "../../lib/osutil" }
+protocol = { package = "attnsync-protocol", path = "../../lib/protocol" }
+rand = { package = "attnsync-rand", path = "../../lib/rand" }
+scanner = { package = "attnsync-scanner", path = "../../lib/scanner" }
+semaphore = { package = "attnsync-semaphore", path = "../../lib/semaphore" }
+stats = { package = "attnsync-stats", path = "../../lib/stats" }
+stringutil = { package = "attnsync-stringutil", path = "../../lib/stringutil" }
+svcutil = { package = "attnsync-svcutil", path = "../../lib/svcutil" }
+contract = { package = "attnsync-ur-contract", path = "../../lib/ur/contract" }
+versioner = { package = "attnsync-versioner", path = "../../lib/versioner" }
+watchaggregator = { package = "attnsync-watchaggregator", path = "../../lib/watchaggregator" }
 suture = { path = "../../third_party/suture" }
 base64 = "0.22"
 libc = "0.2"
@@ -43,6 +43,6 @@ sha2 = "0.10"
 mocks = ["protocol/mocks"]
 
 [dev-dependencies]
-protocol = { package = "st-protocol", path = "../../lib/protocol", features = ["mocks"] }
-sqlite = { package = "st-db-sqlite", path = "../../internal/db/sqlite" }
+protocol = { package = "attnsync-protocol", path = "../../lib/protocol", features = ["mocks"] }
+sqlite = { package = "attnsync-db-sqlite", path = "../../internal/db/sqlite" }
 tempfile = "3"

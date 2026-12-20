@@ -7,7 +7,7 @@
 package model
 
 import (
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // How many files & blocks to send in each Index/IndexUpdate message.

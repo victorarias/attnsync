@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 const pathSeparatorString = string(PathSeparator)

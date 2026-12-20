@@ -178,8 +178,8 @@ func (h *formattingHandler) WithGroup(name string) slog.Handler {
 
 func funcNameToPkg(fn string) (string, string) {
 	fn = strings.ToLower(fn)
-	fn = strings.TrimPrefix(fn, "github.com/victorarias/syncthing/lib/")
-	fn = strings.TrimPrefix(fn, "github.com/victorarias/syncthing/internal/")
+	fn = strings.TrimPrefix(fn, "github.com/victorarias/attnsync/lib/")
+	fn = strings.TrimPrefix(fn, "github.com/victorarias/attnsync/internal/")
 
 	pkgTypFn := strings.Split(fn, ".") // [package, type, method] or [package, function]
 	if len(pkgTypFn) <= 2 {

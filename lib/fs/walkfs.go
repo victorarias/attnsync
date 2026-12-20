@@ -14,7 +14,7 @@ import (
 	"errors"
 	"path/filepath"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 var ErrInfiniteRecursion = errors.New("infinite filesystem recursion detected")

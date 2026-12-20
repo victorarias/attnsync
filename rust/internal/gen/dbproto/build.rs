@@ -1,6 +1,6 @@
 //! Generates the Rust types of proto/dbproto/structs.proto, as protoc-gen-go
 //! generates internal/gen/dbproto/structs.pb.go. The .proto is read in place.
-//! Types from bep.proto come from the st-gen-bep crate, Timestamp from
+//! Types from bep.proto come from the attnsync-gen-bep crate, Timestamp from
 //! prost-types.
 
 fn main() {

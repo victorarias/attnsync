@@ -12,11 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/model"
-	"github.com/victorarias/syncthing/lib/model/mocks"
-	"github.com/victorarias/syncthing/lib/protocol"
-	protomock "github.com/victorarias/syncthing/lib/protocol/mocks"
-	"github.com/victorarias/syncthing/lib/testutil"
+	"github.com/victorarias/attnsync/lib/model"
+	"github.com/victorarias/attnsync/lib/model/mocks"
+	"github.com/victorarias/attnsync/lib/protocol"
+	protomock "github.com/victorarias/attnsync/lib/protocol/mocks"
+	"github.com/victorarias/attnsync/lib/testutil"
 )
 
 func TestIndexhandlerConcurrency(t *testing.T) {

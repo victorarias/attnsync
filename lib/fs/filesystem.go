@@ -18,9 +18,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/ignore/ignoreresult"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/ignore/ignoreresult"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type XattrFilter interface {

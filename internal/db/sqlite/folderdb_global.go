@@ -12,11 +12,11 @@ import (
 	"fmt"
 	"iter"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/internal/itererr"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/osutil"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/internal/itererr"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/osutil"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func (s *folderDB) GetGlobalFile(file string) (protocol.FileInfo, bool, error) {

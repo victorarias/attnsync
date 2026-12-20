@@ -12,9 +12,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/victorarias/syncthing/internal/glob/match"
-	"github.com/victorarias/syncthing/internal/glob/match/debug"
-	"github.com/victorarias/syncthing/internal/glob/syntax/ast"
+	"github.com/victorarias/attnsync/internal/glob/match"
+	"github.com/victorarias/attnsync/internal/glob/match/debug"
+	"github.com/victorarias/attnsync/internal/glob/syntax/ast"
 )
 
 var separators = []rune{'.'}

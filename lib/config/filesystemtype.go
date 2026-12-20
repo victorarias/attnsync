@@ -6,7 +6,7 @@
 
 package config
 
-import "github.com/victorarias/syncthing/lib/fs"
+import "github.com/victorarias/attnsync/lib/fs"
 
 type FilesystemType string
 

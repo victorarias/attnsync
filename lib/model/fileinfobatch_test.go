@@ -10,7 +10,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func TestFileInfoBatchError(t *testing.T) {

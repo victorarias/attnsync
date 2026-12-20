@@ -11,7 +11,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 type folderDB struct {

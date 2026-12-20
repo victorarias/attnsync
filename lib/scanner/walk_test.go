@@ -23,12 +23,12 @@ import (
 	"github.com/d4l3k/messagediff"
 	"golang.org/x/text/unicode/norm"
 
-	"github.com/victorarias/syncthing/lib/build"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/ignore"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/lib/build"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/ignore"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 type testfile struct {

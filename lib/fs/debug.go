@@ -7,7 +7,7 @@
 package fs
 
 import (
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 var l = slogutil.NewAdapter("Filesystem access")

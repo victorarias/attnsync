@@ -1,4 +1,4 @@
-# itererr (st-itererr): where it differs from Go
+# itererr (attnsync-itererr): where it differs from Go
 
 The package has no tests in Go.
 

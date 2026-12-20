@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // unixPlatformData is used on all platforms, because apart from being the

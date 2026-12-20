@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/osutil"
-	"github.com/victorarias/syncthing/lib/rand"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/osutil"
+	"github.com/victorarias/attnsync/lib/rand"
 )
 
 func TestIsDeleted(t *testing.T) {

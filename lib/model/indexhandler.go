@@ -14,14 +14,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/db"
-	"github.com/victorarias/syncthing/internal/itererr"
-	"github.com/victorarias/syncthing/internal/slogutil"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/svcutil"
-	"github.com/victorarias/syncthing/lib/ur/contract"
+	"github.com/victorarias/attnsync/internal/db"
+	"github.com/victorarias/attnsync/internal/itererr"
+	"github.com/victorarias/attnsync/internal/slogutil"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/svcutil"
+	"github.com/victorarias/attnsync/lib/ur/contract"
 )
 
 type indexHandler struct {

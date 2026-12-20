@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/victorarias/syncthing/internal/itererr"
-	"github.com/victorarias/syncthing/lib/config"
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/fs"
-	"github.com/victorarias/syncthing/lib/protocol"
-	"github.com/victorarias/syncthing/lib/scanner"
+	"github.com/victorarias/attnsync/internal/itererr"
+	"github.com/victorarias/attnsync/lib/config"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/fs"
+	"github.com/victorarias/attnsync/lib/protocol"
+	"github.com/victorarias/attnsync/lib/scanner"
 )
 
 func TestRecvOnlyRevertDeletes(t *testing.T) {

@@ -1,4 +1,4 @@
-# notify (st-notify): where it differs from Go
+# notify (attnsync-notify): where it differs from Go
 
 Converted from `internal/notify` (attn's vendored fork of rjeczalik/notify):
 the watchpoint tree (`node`, `tree*`, `watchpoint*`, `util`), event types,
@@ -23,7 +23,7 @@ the inotify backend (linux) and the FSEvents backend (macOS).
   run (create `new/deeper`, then a file in it is reported).
 - The FSEvents files (`event_fsevents.rs`, `watcher_fsevents.rs`,
   `watcher_fsevents_cgo.rs`) are **unrun**: this was built on linux, and they
-  only pass `cargo clippy --target aarch64-apple-darwin -p st-notify --all-targets`.
+  only pass `cargo clippy --target aarch64-apple-darwin -p attnsync-notify --all-targets`.
 
 ## Names
 

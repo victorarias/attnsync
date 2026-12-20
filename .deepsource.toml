@@ -8,5 +8,5 @@ name = "go"
 enabled = true
 
   [analyzers.meta]
-  import_paths = ["github.com/victorarias/syncthing"]
+  import_paths = ["github.com/victorarias/attnsync"]
   build_tags = ["noassets"]

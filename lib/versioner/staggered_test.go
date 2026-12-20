@@ -16,7 +16,7 @@ import (
 
 	"github.com/d4l3k/messagediff"
 
-	"github.com/victorarias/syncthing/lib/config"
+	"github.com/victorarias/attnsync/lib/config"
 )
 
 func TestStaggeredVersioningVersionCount(t *testing.T) {

@@ -12,8 +12,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/victorarias/syncthing/internal/itererr"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/internal/itererr"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 func (s *folderDB) GetIndexID(device protocol.DeviceID) (protocol.IndexID, error) {

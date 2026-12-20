@@ -1,4 +1,4 @@
-# semaphore (st-semaphore): where it differs from Go
+# semaphore (attnsync-semaphore): where it differs from Go
 
 - `New` returns `Arc<Semaphore>` (Go `*Semaphore`). `MultiSemaphore` holds
   `Option<Arc<Semaphore>>`s for Go's possibly-nil pointers. Sizes are `i64`.

@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/victorarias/syncthing/internal/glob/syntax/lexer"
+	"github.com/victorarias/attnsync/internal/glob/syntax/lexer"
 )
 
 type stubLexer struct {

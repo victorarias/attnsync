@@ -10,7 +10,7 @@ import (
 	"crypto/sha256"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/build"
+	"github.com/victorarias/attnsync/lib/build"
 )
 
 func TestLocalFlagBits(t *testing.T) {

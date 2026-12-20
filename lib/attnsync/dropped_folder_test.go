@@ -16,8 +16,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/victorarias/syncthing/lib/events"
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/events"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // gatedConn holds reads while closed, so the test can keep one direction of

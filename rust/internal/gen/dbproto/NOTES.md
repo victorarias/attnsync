@@ -26,6 +26,6 @@ with `go run ./rust/internal/gen/bep/golden` after a change to the .proto.
   newer schema.
 - No protoreflect: `ProtoReflect`, `Descriptor`, `String()` (prototext) and the
   `File_*_proto` descriptor variables are not generated. `Debug` is derived instead.
-- bep types are the st-gen-bep crate's (`extern_path`); `google.protobuf.Timestamp` is
+- bep types are the attnsync-gen-bep crate's (`extern_path`); `google.protobuf.Timestamp` is
   `prost_types::Timestamp` (Go's `timestamppb`); `AsTime`/`timestamppb.New` are
   not provided here.

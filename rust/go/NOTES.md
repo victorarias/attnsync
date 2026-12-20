@@ -1,4 +1,4 @@
-# go (st-go): where it differs from Go
+# go (attnsync-go): where it differs from Go
 
 This crate is not a conversion of a Go package; it stands in for the parts of
 Go's standard library the engine uses. Every behaviour below that a caller

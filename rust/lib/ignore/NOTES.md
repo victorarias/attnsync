@@ -1,4 +1,4 @@
-# ignore (st-ignore): where it differs from Go
+# ignore (attnsync-ignore): where it differs from Go
 
 `ignore.go` and `ignore_test.go` are converted (`ignoreresult` is its own
 crate). Every Go test passes except `TestBadPatterns`, which Go skips ("to

@@ -9,7 +9,7 @@ package model
 import (
 	"time"
 
-	"github.com/victorarias/syncthing/lib/protocol"
+	"github.com/victorarias/attnsync/lib/protocol"
 )
 
 // sentFolderFileDownloadState represents a state of what we've announced as available

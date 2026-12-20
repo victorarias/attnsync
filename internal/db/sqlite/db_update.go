@@ -15,7 +15,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/victorarias/syncthing/internal/slogutil"
+	"github.com/victorarias/attnsync/internal/slogutil"
 )
 
 func (s *DB) DropFolder(folder string) error {

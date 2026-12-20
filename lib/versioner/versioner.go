@@ -14,7 +14,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/victorarias/syncthing/lib/config"
+	"github.com/victorarias/attnsync/lib/config"
 )
 
 type Versioner interface {

@@ -1,4 +1,4 @@
-# rand (st-rand): where it differs from Go
+# rand (attnsync-rand): where it differs from Go
 
 `random.go` and `securesource.go` are converted with their tests.
 

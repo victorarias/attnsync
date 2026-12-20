@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use st_db as db;
+use attnsync_db as db;
 
 #[test]
 fn test_namespaced_int() {

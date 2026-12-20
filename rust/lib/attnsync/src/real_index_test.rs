@@ -7,8 +7,8 @@
 // Not a conversion of a Go file. The real-index engine check: opens the Rust
 // engine on a copy of this machine's production notebook index and folder,
 // configured as attn configures it, and reports the snapshot after the first
-// scan. With ATTNSYNC_REAL_INDEX_GO naming a Go program built against this
-// repository's lib/attnsync, it runs the Go engine on a second, identical
+// scan. With ATTNSYNC_REAL_INDEX_GO naming the Go program cmd/attnsync-realindex
+// (go build ./cmd/attnsync-realindex), it runs the Go engine on a second, identical
 // copy and checks that both snapshots agree. Runs only with
 // ATTNSYNC_REAL_INDEX_ENGINE=1. Production data is only read, by cp.
 

@@ -1,0 +1,17 @@
+[package]
+name = "st-versioner"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+slogutil = { package = "st-slogutil", path = "../../internal/slogutil" }
+build = { package = "st-build", path = "../../lib/build" }
+config = { package = "st-config", path = "../../lib/config" }
+fs = { package = "st-fs", path = "../../lib/fs" }
+osutil = { package = "st-osutil", path = "../../lib/osutil" }
+stringutil = { package = "st-stringutil", path = "../../lib/stringutil" }

@@ -1,0 +1,22 @@
+[package]
+name = "st-db-sqlite"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../../go" }
+db = { package = "st-db", path = "../../../internal/db" }
+bep = { package = "st-gen-bep", path = "../../../internal/gen/bep" }
+dbproto = { package = "st-gen-dbproto", path = "../../../internal/gen/dbproto" }
+itererr = { package = "st-itererr", path = "../../../internal/itererr" }
+slogutil = { package = "st-slogutil", path = "../../../internal/slogutil" }
+build = { package = "st-build", path = "../../../lib/build" }
+config = { package = "st-config", path = "../../../lib/config" }
+osutil = { package = "st-osutil", path = "../../../lib/osutil" }
+protocol = { package = "st-protocol", path = "../../../lib/protocol" }
+rand = { package = "st-rand", path = "../../../lib/rand" }
+sliceutil = { package = "st-sliceutil", path = "../../../lib/sliceutil" }

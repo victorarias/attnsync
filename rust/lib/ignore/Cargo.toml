@@ -1,0 +1,16 @@
+[package]
+name = "st-ignore"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+glob = { package = "st-glob", path = "../../internal/glob" }
+build = { package = "st-build", path = "../../lib/build" }
+fs = { package = "st-fs", path = "../../lib/fs" }
+ignoreresult = { package = "st-ignore-ignoreresult", path = "../../lib/ignore/ignoreresult" }
+osutil = { package = "st-osutil", path = "../../lib/osutil" }

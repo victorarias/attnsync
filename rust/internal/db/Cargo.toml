@@ -1,0 +1,15 @@
+[package]
+name = "st-db"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+dbproto = { package = "st-gen-dbproto", path = "../../internal/gen/dbproto" }
+config = { package = "st-config", path = "../../lib/config" }
+protocol = { package = "st-protocol", path = "../../lib/protocol" }
+suture = { path = "../../third_party/suture" }

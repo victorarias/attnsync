@@ -1,0 +1,12 @@
+[package]
+name = "st-ur-contract"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../../go" }
+structutil = { package = "st-structutil", path = "../../../lib/structutil" }

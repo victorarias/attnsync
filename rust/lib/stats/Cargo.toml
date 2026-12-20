@@ -1,0 +1,12 @@
+[package]
+name = "st-stats"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+go = { package = "st-go", path = "../../go" }
+db = { package = "st-db", path = "../../internal/db" }

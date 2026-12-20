@@ -23,3 +23,24 @@ jobs:
       - run: go test ./...
       - run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./lib/attnsync
       - run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./lib/attnsync
+
+  # The full checks of rust/ on both systems the engine ships on. The land gate
+  # ran the fast part before the push; this adds fresh simulation seeds drawn
+  # from the commit and a large property budget.
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust/rust-toolchain.toml
+        working-directory: rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: scripts/rust-checks.sh ci
+        env:
+          ATTNSYNC_SIM_SEED_BASE: ${{ github.sha }}

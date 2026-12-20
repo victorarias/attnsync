@@ -1,4 +1,4 @@
-//! Conversion of `lib/model`: the model that ties folders, devices, connections and the index exchange together. Skeleton: types and signatures are fixed, many bodies are still todo!() (see NOTES.md).
+//! Conversion of `lib/model`: the model that ties folders, devices, connections and the index exchange together (folder types and puller, index handler, progress and summary services).
 
 mod blockpullreorderer;
 mod debug;

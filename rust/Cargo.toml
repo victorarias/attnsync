@@ -42,7 +42,13 @@ members = [
   "lib/watchaggregator",
   "lib/model",
   "lib/attnsync",
+  "cmd/attnsync-peer",
 ]
+
+# Bundled SQLite is C compiled per profile; unoptimized, each open takes
+# 0.5-0.7 s in tests (measured by the model and puller test agents).
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
 
 [workspace.package]
 edition = "2024"

@@ -18,3 +18,12 @@ model = { package = "st-model", path = "../../lib/model" }
 protocol = { package = "st-protocol", path = "../../lib/protocol" }
 svcutil = { package = "st-svcutil", path = "../../lib/svcutil" }
 suture = { path = "../../third_party/suture" }
+
+[dev-dependencies]
+db = { package = "st-db", path = "../../internal/db" }
+stats = { package = "st-stats", path = "../../lib/stats" }
+contract = { package = "st-ur-contract", path = "../../lib/ur/contract" }
+versioner = { package = "st-versioner", path = "../../lib/versioner" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

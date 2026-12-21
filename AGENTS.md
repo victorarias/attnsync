@@ -14,7 +14,8 @@ being built to replace it (plot `s-0s7rx7` in attn's garden).
   the corpus. For Go it builds.
 - CI on every push to `main` (`.github/workflows/engine.yml`) runs the Go
   tests and `scripts/rust-checks.sh ci` on Linux and macOS, with fresh
-  simulation seeds drawn from the commit. Nothing is scheduled.
+  simulation seeds drawn from the commit, and `cargo-mutants` on `rust/kernel/`
+  whenever `rust/kernel/` changes. Nothing is scheduled.
 - A failing simulation seed prints the command that replays it
   (`ATTNSYNC_SIM_SEED=0x… cargo test …`). Its fix lands with the seed in
   `rust/corpus/sim/<system>/`, which every later run replays.

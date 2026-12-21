@@ -18,7 +18,6 @@ use rustix::fs::{
 };
 use rustix::io as nix_io;
 use tokio::sync::{Notify, Semaphore, oneshot};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Space, Watch, WatchEvent,
@@ -437,8 +436,7 @@ fn chmod_nofollow(
 }
 
 fn nfc_fold(s: &OsStr) -> Option<String> {
-    let s = s.to_str()?;
-    Some(s.nfc().collect::<String>().to_lowercase())
+    Some(attnsync_kernel::fold_key(s.to_str()?))
 }
 
 /// Scans `dir_fd` (opened `O_RDONLY | O_DIRECTORY`) to find the on-disk

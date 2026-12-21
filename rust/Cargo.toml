@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["clock", "store", "disk", "link", "sim"]
+members = ["clock", "disk", "kernel", "link", "sim", "store"]
 
 [workspace.package]
 edition = "2024"
@@ -10,8 +10,10 @@ publish = false
 [workspace.dependencies]
 attnsync-clock = { path = "clock" }
 attnsync-disk = { path = "disk" }
+attnsync-kernel = { path = "kernel" }
 attnsync-link = { path = "link" }
 attnsync-store = { path = "store" }
+caseless = "0.2"
 notify = "8.2"
 proptest = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }

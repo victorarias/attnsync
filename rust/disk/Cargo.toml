@@ -6,11 +6,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+attnsync-kernel.workspace = true
 attnsync-store.workspace = true
 notify.workspace = true
 rustix.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

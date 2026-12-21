@@ -8,8 +8,10 @@ publish.workspace = true
 [dependencies]
 attnsync-clock.workspace = true
 attnsync-disk.workspace = true
+attnsync-kernel.workspace = true
 attnsync-link.workspace = true
 attnsync-store.workspace = true
+caseless.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 unicode-normalization.workspace = true

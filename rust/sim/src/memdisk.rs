@@ -307,9 +307,9 @@ impl Fs {
 
     fn key(&self, name: &str) -> String {
         match (self.normalization_insensitive, self.case_insensitive) {
-            (true, true) => name.nfc().collect::<String>().to_lowercase(),
+            (true, true) => attnsync_kernel::fold_key(name),
             (true, false) => name.nfc().collect(),
-            (false, true) => name.to_lowercase(),
+            (false, true) => caseless::default_case_fold_str(name),
             (false, false) => name.to_owned(),
         }
     }
@@ -830,8 +830,7 @@ impl State {
                 "rename_case requires distinct spellings",
             ));
         }
-        let fold = |s: &str| s.nfc().collect::<String>().to_lowercase();
-        if fold(nf) != fold(nt) {
+        if attnsync_kernel::fold_key(nf) != attnsync_kernel::fold_key(nt) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "rename_case names must differ only in case or Unicode normalization",

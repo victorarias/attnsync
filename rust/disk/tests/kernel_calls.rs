@@ -606,3 +606,84 @@ async fn resolve_root_file_io_chunks_and_symlink_eloop_coverage() {
     ));
     assert!(is_symlink_error(&disk.watch(&sym_sub).await.err().unwrap()));
 }
+
+#[tokio::test]
+async fn fold_key_matches_host_filesystem_collisions() {
+    let (_tmp, root, disk) = setup().await;
+    let beh = disk.fs_behavior(&root).await.unwrap();
+
+    #[cfg(target_os = "macos")]
+    assert!(
+        !beh.case_sensitive && !beh.normalization_sensitive,
+        "macOS test host must be case- and normalization-insensitive APFS so fold_key is verified against real APFS (got {beh:?})"
+    );
+
+    // Pairs covering ASCII case, Greek final sigma (context-dependent in
+    // `str::to_lowercase`, uniform under Unicode full case folding), German ß,
+    // micro sign µ/μ, long s ſ/s, canonical reordering across case fold
+    // (İ + combining dot below vs ị + combining dot above), NFC vs NFD, and
+    // distinct near misses (dotless ı vs i, dotted İ vs i, accented é vs e,
+    // and unrelated names).
+    let pairs: &[(&str, &str, bool)] = &[
+        ("Notes.md", "notes.md", true),
+        ("ΟΔΟΣ.md", "οδος.md", true),
+        ("ΟΔΟΣ.md", "οδοσ.md", true),
+        ("stra\u{00df}e.txt", "strasse.txt", true),
+        ("\u{00b5}.txt", "\u{03bc}.txt", true),
+        ("\u{017f}.txt", "s.txt", true),
+        ("\u{0130}\u{0323}.txt", "\u{1ecb}\u{0307}.txt", true),
+        ("caf\u{00e9}.txt", "cafe\u{0301}.txt", true),
+        ("\u{0131}.txt", "i.txt", false),
+        ("\u{0130}.txt", "i.txt", false),
+        ("caf\u{00e9}.txt", "cafe.txt", false),
+        ("alpha.txt", "beta.txt", false),
+    ];
+
+    for (i, &(a, b, expected_equal)) in pairs.iter().enumerate() {
+        assert_eq!(
+            attnsync_kernel::fold_key(a) == attnsync_kernel::fold_key(b),
+            expected_equal,
+            "unexpected fold_key agreement for ({a:?}, {b:?})"
+        );
+
+        // Collision probe: create `a`, then attempt `create_new(b)`.
+        let probe_dir = root.join(format!("probe-{i}"));
+        disk.make_dir(&probe_dir).await.unwrap();
+        let pa = probe_dir.join(a);
+        let pb = probe_dir.join(b);
+        write_file(&disk, &pa, b"a").await;
+        let disk_collides = match disk.create_new(&pb).await {
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
+            Err(e) => panic!("unexpected error creating {b:?} beside {a:?}: {e}"),
+        };
+
+        // On a case- and normalization-insensitive filesystem (real APFS in
+        // macOS CI), `attnsync_kernel::fold_key` must match actual filesystem
+        // collisions on every pair.
+        if !beh.case_sensitive && !beh.normalization_sensitive {
+            assert_eq!(
+                expected_equal, disk_collides,
+                "fold_key disagreed with host APFS collision for ({a:?}, {b:?})"
+            );
+        }
+
+        // `RealDisk::rename_case` shares `attnsync_kernel::fold_key`: it must
+        // accept every folded-equal pair and reject distinct pairs with
+        // InvalidInput on every platform.
+        let ren_dir = root.join(format!("rename-{i}"));
+        disk.make_dir(&ren_dir).await.unwrap();
+        let ra = ren_dir.join(a);
+        let rb = ren_dir.join(b);
+        write_file(&disk, &ra, b"r").await;
+        if expected_equal {
+            disk.rename_case(&ra, &rb)
+                .await
+                .unwrap_or_else(|e| panic!("rename_case({a:?} -> {b:?}) failed: {e}"));
+            assert_eq!(disk.exact_name(&rb).await.unwrap(), OsStr::new(b));
+        } else {
+            let err = disk.rename_case(&ra, &rb).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}

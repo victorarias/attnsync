@@ -11,9 +11,13 @@ publish = false
 attnsync-clock = { path = "clock" }
 attnsync-disk = { path = "disk" }
 attnsync-link = { path = "link" }
+notify = "8.2"
 proptest = "1"
+rustix = { version = "1.1", features = ["fs"] }
+tempfile = "3"
 tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
+unicode-normalization = "0.1"
 
 # The simulation runs thousands of steps per test: unoptimized, the copier's
 # harness tests took 4.7 s; at these levels 0.5 s.

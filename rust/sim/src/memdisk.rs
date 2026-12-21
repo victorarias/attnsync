@@ -21,6 +21,9 @@
 //! - `read_dir` returns entries in an order drawn from the seed.
 //! - Every call first waits a latency drawn from the seed, so the workload's
 //!   writes can land between two calls of the engine.
+//! - Permission modelling is intentionally simplified to the owner write bit
+//!   (`owner_writable`): full POSIX r/w/x masks (such as `0o000` files or
+//!   `-wx` parent directories on macOS) differ on real filesystems.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -29,11 +32,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
-use attnsync_clock::Clock;
-use attnsync_disk::{DirEntry, Disk, DiskFile, FileType, Meta, Watch, WatchEvent};
+use attnsync_clock::{Clock, Instant};
+use attnsync_disk::{
+    DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Space, Watch, WatchEvent,
+    swap_unsupported_error, symlink_error,
+};
 use tokio::sync::Notify;
+use unicode_normalization::UnicodeNormalization;
 
-use crate::clock::{SimClock, sleep};
+use crate::clock::{SimClock, now as sim_instant, sleep};
 use crate::life::Life;
 use crate::rng::{Fnv, Rng};
 
@@ -41,12 +48,27 @@ use crate::rng::{Fnv, Rng};
 pub struct StorageConfig {
     /// Names that differ only by case are the same name, as on macOS.
     pub case_insensitive: bool,
+    /// Names that differ only by Unicode normalization (NFC vs NFD) are the
+    /// same name, as on APFS.
+    pub normalization_insensitive: bool,
+    /// Whether `Disk::swap` (`RENAME_EXCHANGE` / `RENAME_SWAP`) is supported.
+    /// When `false`, `swap` returns [`attnsync_disk::swap_unsupported_error`].
+    pub swap_supported: bool,
     /// Mount a second filesystem at this path.
     pub second_fs: Option<PathBuf>,
     /// Bytes each filesystem holds.
     pub capacity: u64,
     /// The longest a call waits before it applies, in microseconds.
     pub max_latency_us: u64,
+    /// Simulated OS kernel-queue delivery lag for watch events, in
+    /// microseconds. When non-zero, newly emitted events sit in flight (and are
+    /// invisible to `Watch::pending()`) until the lag elapses or
+    /// `Watch::barrier()` flushes them.
+    pub watch_lag_us: u64,
+    /// Whether child events under a directory created in the same undrained
+    /// watch window are dropped (modeling Linux `inotify` adding a watch for a
+    /// new directory after children were already written inside it).
+    pub drop_new_dir_children: bool,
     /// Changes a watch holds before it reports an overflow.
     pub watch_capacity: usize,
 }
@@ -55,9 +77,13 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             case_insensitive: false,
+            normalization_insensitive: false,
+            swap_supported: true,
             second_fs: None,
             capacity: 1 << 30,
             max_latency_us: 2_000,
+            watch_lag_us: 2_000,
+            drop_new_dir_children: true,
             watch_capacity: 1_024,
         }
     }
@@ -122,6 +148,9 @@ struct State {
     clock: SimClock,
     rng: Rng,
     max_latency_us: u64,
+    watch_lag_us: u64,
+    drop_new_dir_children: bool,
+    swap_supported: bool,
     watch_capacity: usize,
     life: Arc<Life>,
     death: Option<Death>,
@@ -153,6 +182,7 @@ struct Fs {
     root: u64,
     capacity: u64,
     case_insensitive: bool,
+    normalization_insensitive: bool,
     /// Folder syncs so far, to order them.
     syncs: u64,
 }
@@ -172,8 +202,18 @@ struct Inode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Attr {
-    exec: bool,
+    mode: u32,
     mtime: SystemTime,
+}
+
+impl Attr {
+    fn exec(self) -> bool {
+        (self.mode & 0o100) != 0
+    }
+
+    fn owner_writable(self) -> bool {
+        (self.mode & 0o200) != 0
+    }
 }
 
 /// Folder entries by lookup key (the folded name on a case-insensitive
@@ -232,7 +272,7 @@ fn components(path: &Path) -> io::Result<Vec<String>> {
 impl Fs {
     fn new(dev: u64, cfg: &StorageConfig, now: SystemTime) -> Self {
         let attr = Attr {
-            exec: false,
+            mode: 0o755,
             mtime: now,
         };
         let root = Inode {
@@ -252,15 +292,17 @@ impl Fs {
             root: 1,
             capacity: cfg.capacity,
             case_insensitive: cfg.case_insensitive,
+            normalization_insensitive: cfg.normalization_insensitive,
             syncs: 0,
         }
     }
 
     fn key(&self, name: &str) -> String {
-        if self.case_insensitive {
-            name.to_lowercase()
-        } else {
-            name.to_owned()
+        match (self.normalization_insensitive, self.case_insensitive) {
+            (true, true) => name.nfc().collect::<String>().to_lowercase(),
+            (true, false) => name.nfc().collect(),
+            (false, true) => name.to_lowercase(),
+            (false, false) => name.to_owned(),
         }
     }
 
@@ -282,19 +324,38 @@ impl Fs {
     fn entries(&self, ino: u64) -> io::Result<&Entries> {
         match &self.inode(ino).body {
             Body::Dir { entries, .. } => Ok(entries),
-            _ => Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
+            Body::Symlink(_) => Err(symlink_error()),
+            Body::File { .. } => Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
         }
     }
 
     fn entries_mut(&mut self, ino: u64) -> io::Result<&mut Entries> {
         match &mut self.inode_mut(ino).body {
             Body::Dir { entries, .. } => Ok(entries),
-            _ => Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
+            Body::Symlink(_) => Err(symlink_error()),
+            Body::File { .. } => Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
         }
     }
 
+    fn check_dir_writable(&self, dir: u64) -> io::Result<()> {
+        if !self.inode(dir).attr.owner_writable() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "parent folder is read-only",
+            ));
+        }
+        Ok(())
+    }
+
+    fn lookup_entry(&self, dir: u64, name: &str) -> io::Result<Option<(&str, u64)>> {
+        Ok(self
+            .entries(dir)?
+            .get(&self.key(name))
+            .map(|(spelling, ino)| (spelling.as_str(), *ino)))
+    }
+
     fn lookup(&self, dir: u64, name: &str) -> io::Result<Option<u64>> {
-        Ok(self.entries(dir)?.get(&self.key(name)).map(|(_, ino)| *ino))
+        Ok(self.lookup_entry(dir, name)?.map(|(_, ino)| ino))
     }
 
     /// The inode at `comps`, following no symlink.
@@ -321,15 +382,17 @@ impl Fs {
 
     /// A new inode. Its durable content is empty: what is not synced is lost.
     fn alloc(&mut self, mut body: Body, now: SystemTime) -> u64 {
-        if let Body::File { durable, .. } = &mut body {
-            durable.clear();
-        }
+        let mode = match &mut body {
+            Body::File { durable, .. } => {
+                durable.clear();
+                0o600
+            }
+            Body::Dir { .. } => 0o755,
+            Body::Symlink(_) => 0o777,
+        };
         let ino = self.next;
         self.next += 1;
-        let attr = Attr {
-            exec: false,
-            mtime: now,
-        };
+        let attr = Attr { mode, mtime: now };
         self.inodes.insert(
             ino,
             Inode {
@@ -437,20 +500,53 @@ impl State {
     }
 
     fn emit(&mut self, path: &Path) {
-        let comps = match components(path) {
-            Ok(c) => c,
-            Err(_) => return,
+        self.emit_kind(path, false);
+    }
+
+    fn emit_dir_created(&mut self, path: &Path) {
+        self.emit_kind(path, true);
+    }
+
+    fn emit_kind(&mut self, path: &Path, created_dir: bool) {
+        let Ok((fs, comps)) = self.route(path) else {
+            return;
         };
+        let keys = self.fss[fs].keys(&comps);
         let cap = self.watch_capacity;
+        let lag_us = self.watch_lag_us;
+        let drop_children = self.drop_new_dir_children;
+        let deliver_at = if lag_us > 0 {
+            let extra = self.rng.below(lag_us + 1).max(1);
+            Some(sim_instant() + Duration::from_micros(extra))
+        } else {
+            None
+        };
         self.watches.retain(|w| {
             let Some(w) = w.upgrade() else { return false };
-            if comps.starts_with(&w.root) {
+            if w.fs == fs && keys.starts_with(&w.root_keys) {
                 let mut q = w.queue.lock().expect("watch lock");
+                if drop_children
+                    && !created_dir
+                    && q.created_dirs
+                        .iter()
+                        .any(|d| keys.len() > d.len() && keys.starts_with(d))
+                {
+                    // Model Linux inotify adding a watch on a newly created
+                    // directory after children were already written inside it.
+                    return true;
+                }
+                if created_dir && drop_children {
+                    q.created_dirs.push(keys.clone());
+                }
                 if !q.overflow {
-                    q.paths.push(path.to_path_buf());
-                    if q.paths.len() > cap {
-                        q.paths.clear();
-                        q.overflow = true;
+                    if let Some(at) = deliver_at {
+                        q.in_flight.push((at, path.to_path_buf()));
+                    } else {
+                        q.paths.insert(path.to_path_buf());
+                        if q.paths.len() > cap {
+                            q.paths.clear();
+                            q.overflow = true;
+                        }
                     }
                 }
                 w.notify.notify_one();
@@ -512,7 +608,8 @@ impl State {
         Meta {
             file_type,
             len,
-            exec: inode.attr.exec,
+            exec: file_type == FileType::File && inode.attr.exec(),
+            owner_writable: inode.attr.owner_writable(),
             mtime: inode.attr.mtime,
             inode: ino,
             device: f.dev,
@@ -557,15 +654,21 @@ impl State {
         }
     }
 
-    fn open(&self, path: &Path) -> io::Result<(usize, u64)> {
+    fn open(&self, path: &Path, writable: bool) -> io::Result<(usize, u64)> {
         let (fs, ino) = self.resolve(path)?;
-        match &self.fss[fs].inode(ino).body {
-            Body::File { .. } => Ok((fs, ino)),
+        let inode = self.fss[fs].inode(ino);
+        match &inode.body {
+            Body::File { .. } => {
+                if writable && !inode.attr.owner_writable() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "file is read-only",
+                    ));
+                }
+                Ok((fs, ino))
+            }
             Body::Dir { .. } => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a folder")),
-            Body::Symlink(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "is a symlink, which is never followed",
-            )),
+            Body::Symlink(_) => Err(symlink_error()),
         }
     }
 
@@ -574,17 +677,23 @@ impl State {
         let now = self.now();
         let f = &mut self.fss[fs];
         let (dir, name) = f.parent(&comps, path)?;
+        f.check_dir_writable(dir)?;
         if f.lookup(dir, name)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} exists", path.display()),
             ));
         }
+        let is_dir = matches!(body, Body::Dir { .. });
         let ino = f.alloc(body, now);
         let key = f.key(name);
         f.entries_mut(dir)?.insert(key, (name.to_owned(), ino));
         f.touch(dir, now);
-        self.emit(path);
+        if is_dir {
+            self.emit_dir_created(path);
+        } else {
+            self.emit(path);
+        }
         Ok((fs, ino))
     }
 
@@ -615,19 +724,44 @@ impl State {
                 "cannot swap a path with its own folder",
             ));
         }
+        if !self.swap_supported {
+            return Err(swap_unsupported_error());
+        }
         let now = self.now();
         let f = &mut self.fss[fs];
         let (da, na) = f.parent(&ca, a)?;
         let (db, nb) = f.parent(&cb, b)?;
+        f.check_dir_writable(da)?;
+        f.check_dir_writable(db)?;
         let ia = f.lookup(da, na)?.ok_or_else(|| not_found(a))?;
         let ib = f.lookup(db, nb)?.ok_or_else(|| not_found(b))?;
+        let a_is_dir = matches!(f.inode(ia).body, Body::Dir { .. });
+        let b_is_dir = matches!(f.inode(ib).body, Body::Dir { .. });
+        if da != db {
+            if a_is_dir {
+                f.check_dir_writable(ia)?;
+            }
+            if b_is_dir {
+                f.check_dir_writable(ib)?;
+            }
+        }
         let (ka, kb) = (f.key(na), f.key(nb));
         f.entries_mut(da)?.get_mut(&ka).expect("looked up").1 = ib;
         f.entries_mut(db)?.get_mut(&kb).expect("looked up").1 = ia;
         f.touch(da, now);
         f.touch(db, now);
-        self.emit(a);
-        self.emit(b);
+        // A directory swapped into `a` or `b` may not be watched yet by
+        // inotify when children are written right after.
+        if b_is_dir {
+            self.emit_dir_created(a);
+        } else {
+            self.emit(a);
+        }
+        if a_is_dir {
+            self.emit_dir_created(b);
+        } else {
+            self.emit(b);
+        }
         Ok(())
     }
 
@@ -644,7 +778,13 @@ impl State {
         let f = &mut self.fss[fs];
         let (df, nf) = f.parent(&cf, from)?;
         let (dt, nt) = f.parent(&ct, to)?;
+        f.check_dir_writable(df)?;
+        f.check_dir_writable(dt)?;
         let ino = f.lookup(df, nf)?.ok_or_else(|| not_found(from))?;
+        let is_dir = matches!(f.inode(ino).body, Body::Dir { .. });
+        if df != dt && is_dir {
+            f.check_dir_writable(ino)?;
+        }
         if f.lookup(dt, nt)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -658,8 +798,74 @@ impl State {
         f.touch(df, now);
         f.touch(dt, now);
         self.emit(from);
+        if is_dir {
+            self.emit_dir_created(to);
+        } else {
+            self.emit(to);
+        }
+        Ok(())
+    }
+
+    fn rename_case(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        let (fs, cf, ct) = self.same_fs(from, to)?;
+        if cf.len() != ct.len() || cf[..cf.len() - 1] != ct[..ct.len() - 1] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename_case requires the same parent folder",
+            ));
+        }
+        let nf = &cf[cf.len() - 1];
+        let nt = &ct[ct.len() - 1];
+        if nf == nt {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename_case requires distinct spellings",
+            ));
+        }
+        let fold = |s: &str| s.nfc().collect::<String>().to_lowercase();
+        if fold(nf) != fold(nt) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename_case names must differ only in case or Unicode normalization",
+            ));
+        }
+        let now = self.now();
+        let f = &mut self.fss[fs];
+        let (dir, _) = f.parent(&cf, from)?;
+        f.check_dir_writable(dir)?;
+        let (actual_spelling, ino) = match f.lookup_entry(dir, nf)? {
+            Some((s, i)) => (s.to_owned(), i),
+            None => return Err(not_found(from)),
+        };
+        if actual_spelling != *nf {
+            return Err(not_found(from));
+        }
+        let kf = f.key(nf);
+        let kt = f.key(nt);
+        if kf == kt {
+            f.entries_mut(dir)?.get_mut(&kf).expect("looked up").0 = nt.clone();
+        } else {
+            if f.lookup(dir, nt)?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists", to.display()),
+                ));
+            }
+            f.entries_mut(dir)?.remove(&kf);
+            f.entries_mut(dir)?.insert(kt, (nt.clone(), ino));
+        }
+        f.touch(dir, now);
+        self.emit(from);
         self.emit(to);
         Ok(())
+    }
+
+    fn exact_name(&self, path: &Path) -> io::Result<OsString> {
+        let (fs, comps) = self.route(path)?;
+        let f = &self.fss[fs];
+        let (dir, name) = f.parent(&comps, path)?;
+        let (spelling, _) = f.lookup_entry(dir, name)?.ok_or_else(|| not_found(path))?;
+        Ok(OsString::from(spelling))
     }
 
     fn remove(&mut self, path: &Path, want_dir: bool) -> io::Result<()> {
@@ -667,6 +873,7 @@ impl State {
         let now = self.now();
         let f = &mut self.fss[fs];
         let (dir, name) = f.parent(&comps, path)?;
+        f.check_dir_writable(dir)?;
         let ino = f.lookup(dir, name)?.ok_or_else(|| not_found(path))?;
         match (&f.inode(ino).body, want_dir) {
             (Body::Dir { entries, .. }, true) if !entries.is_empty() => {
@@ -692,12 +899,16 @@ impl State {
     fn set_attr(
         &mut self,
         path: &Path,
-        set: impl FnOnce(&mut Attr, bool) -> io::Result<()>,
+        set: impl FnOnce(&mut Attr, FileType) -> io::Result<()>,
     ) -> io::Result<()> {
         let (fs, ino) = self.resolve(path)?;
         let inode = self.fss[fs].inode_mut(ino);
-        let is_file = matches!(inode.body, Body::File { .. });
-        set(&mut inode.attr, is_file)?;
+        let ft = match inode.body {
+            Body::File { .. } => FileType::File,
+            Body::Dir { .. } => FileType::Dir,
+            Body::Symlink(_) => FileType::Symlink,
+        };
+        set(&mut inode.attr, ft)?;
         self.emit(path);
         Ok(())
     }
@@ -723,12 +934,12 @@ impl State {
     fn sync_dir(&mut self, path: &Path) -> io::Result<()> {
         let (fs, ino) = self.resolve(path)?;
         let f = &mut self.fss[fs];
+        f.entries(ino)?;
         f.syncs += 1;
         let synced = f.syncs;
         let inode = f.inode_mut(ino);
-        match &mut inode.body {
-            Body::Dir { entries, durable } => *durable = entries.clone(),
-            _ => return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
+        if let Body::Dir { entries, durable } = &mut inode.body {
+            *durable = entries.clone();
         }
         inode.durable_attr = inode.attr;
         inode.synced = synced;
@@ -799,6 +1010,43 @@ impl State {
         self.fss[fs].touch(ino, now);
         Ok(())
     }
+
+    fn apply_write<T>(
+        &mut self,
+        op: &str,
+        path: &Path,
+        f: impl FnOnce(&mut State, Option<Tear>) -> io::Result<T>,
+        on_fail: impl FnOnce(&mut State),
+    ) -> io::Result<T> {
+        // The time too, so a replay that drifts in time shows in the digest.
+        let at = self.now();
+        self.trace
+            .add(format!("{op} {} {at:?}", path.display()).as_bytes());
+        match self.fault_for(path) {
+            None => f(self, None),
+            Some(FaultKind::Fail) => {
+                on_fail(self);
+                Err(io::Error::other(format!(
+                    "simulated write failure: {op} {}",
+                    path.display()
+                )))
+            }
+            Some(FaultKind::CrashBefore { lose_unsynced }) => {
+                self.die(lose_unsynced);
+                Err(crashed())
+            }
+            Some(FaultKind::CrashAfter { lose_unsynced }) => {
+                let _ = f(self, None);
+                self.die(lose_unsynced);
+                Err(crashed())
+            }
+            Some(FaultKind::Torn { lose_unsynced }) => {
+                let _ = f(self, Some(Tear { lose_unsynced }));
+                self.die(lose_unsynced);
+                Err(crashed())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -827,6 +1075,9 @@ impl Storage {
             clock,
             rng,
             max_latency_us: cfg.max_latency_us,
+            watch_lag_us: cfg.watch_lag_us,
+            drop_new_dir_children: cfg.drop_new_dir_children,
+            swap_supported: cfg.swap_supported,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -850,6 +1101,10 @@ impl Storage {
             st: self.st.clone(),
             life: self.lock().life.clone(),
         }
+    }
+
+    pub fn clock(&self) -> SimClock {
+        self.lock().clock.clone()
     }
 
     pub fn life(&self) -> Arc<Life> {
@@ -879,6 +1134,47 @@ impl Storage {
 
     pub fn disarm(&self) {
         self.lock().fault = None;
+    }
+
+    /// Sets the raw permission bits (low 9 bits) on a file or directory,
+    /// durable at once, for tests exercising modes such as `0o200` or `0o644`.
+    pub fn user_set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        let mut st = self.lock();
+        let (fs, ino) = st.resolve(path)?;
+        let inode = st.fss[fs].inode_mut(ino);
+        if matches!(inode.body, Body::Symlink(_)) {
+            return Err(symlink_error());
+        }
+        inode.attr.mode = mode & 0o777;
+        inode.durable_attr.mode = mode & 0o777;
+        st.trace
+            .add(format!("user chmod {} {:o}", path.display(), mode & 0o777).as_bytes());
+        st.emit(path);
+        Ok(())
+    }
+
+    /// Causes the next `Watch::barrier()` call on active watches of this
+    /// machine to lose its cookie (never complete), so tests and simulation
+    /// can exercise the caller's barrier deadline and fallback rescan path.
+    pub fn lose_next_barrier(&self) {
+        let st = self.lock();
+        for w in st.watches.iter().filter_map(Weak::upgrade) {
+            w.queue.lock().expect("watch lock").lose_next_barrier = true;
+        }
+    }
+
+    /// Marks active watches on this machine degraded (modeling Linux
+    /// `max_user_watches` exhaustion) and queues `WatchEvent::Overflow`.
+    pub fn degrade_watches(&self, reason: &str) {
+        let st = self.lock();
+        for w in st.watches.iter().filter_map(Weak::upgrade) {
+            let mut q = w.queue.lock().expect("watch lock");
+            q.degraded = Some(reason.to_owned());
+            q.paths.clear();
+            q.in_flight.clear();
+            q.overflow = true;
+            w.notify.notify_one();
+        }
     }
 
     pub fn trace(&self) -> u64 {
@@ -1002,7 +1298,7 @@ impl Storage {
                 let item = match &inode.body {
                     Body::File { data, .. } => Item::File {
                         content: data.clone(),
-                        exec: inode.attr.exec,
+                        exec: inode.attr.exec(),
                     },
                     Body::Dir { .. } => {
                         stack.push((rel.clone(), *child));
@@ -1053,7 +1349,9 @@ impl MemDisk {
     }
 
     /// A write whose failure leaves a mark: `on_fail` runs when a Fail
-    /// fault fires on it.
+    /// fault fires on it. If the returned future is dropped mid-delay, the
+    /// mutation may still apply (drawn from the seed), matching `RealDisk`'s
+    /// pool cancellation semantics.
     async fn write_or_fail<T>(
         &self,
         op: &str,
@@ -1061,36 +1359,41 @@ impl MemDisk {
         f: impl FnOnce(&mut State, Option<Tear>) -> io::Result<T>,
         on_fail: impl FnOnce(&mut State),
     ) -> io::Result<T> {
-        self.delay().await;
-        let mut st = self.lock()?;
-        // The time too, so a replay that drifts in time shows in the digest.
-        let at = st.now();
-        st.trace
-            .add(format!("{op} {} {at:?}", path.display()).as_bytes());
-        match st.fault_for(path) {
-            None => f(&mut st, None),
-            Some(FaultKind::Fail) => {
-                on_fail(&mut st);
-                Err(io::Error::other(format!(
-                    "simulated write failure: {op} {}",
-                    path.display()
-                )))
-            }
-            Some(FaultKind::CrashBefore { lose_unsynced }) => {
-                st.die(lose_unsynced);
-                Err(crashed())
-            }
-            Some(FaultKind::CrashAfter { lose_unsynced }) => {
-                let _ = f(&mut st, None);
-                st.die(lose_unsynced);
-                Err(crashed())
-            }
-            Some(FaultKind::Torn { lose_unsynced }) => {
-                let _ = f(&mut st, Some(Tear { lose_unsynced }));
-                st.die(lose_unsynced);
-                Err(crashed())
+        struct CancelApply<'a, F, O, T>
+        where
+            F: FnOnce(&mut State, Option<Tear>) -> io::Result<T>,
+            O: FnOnce(&mut State),
+        {
+            disk: &'a MemDisk,
+            op: &'a str,
+            path: &'a Path,
+            callbacks: Option<(F, O)>,
+        }
+        impl<F, O, T> Drop for CancelApply<'_, F, O, T>
+        where
+            F: FnOnce(&mut State, Option<Tear>) -> io::Result<T>,
+            O: FnOnce(&mut State),
+        {
+            fn drop(&mut self) {
+                if let Some((f, on_fail)) = self.callbacks.take()
+                    && !self.disk.life.is_dead()
+                    && let Ok(mut st) = self.disk.st.lock()
+                    && st.rng.chance(50)
+                {
+                    let _ = st.apply_write(self.op, self.path, f, on_fail);
+                }
             }
         }
+        let mut guard = CancelApply {
+            disk: self,
+            op,
+            path,
+            callbacks: Some((f, on_fail)),
+        };
+        self.delay().await;
+        let (f, on_fail) = guard.callbacks.take().expect("not dropped");
+        let mut st = self.lock()?;
+        st.apply_write(op, path, f, on_fail)
     }
 
     fn file(&self, (fs, ino): (usize, u64), path: &Path, writable: bool) -> MemFile {
@@ -1108,8 +1411,85 @@ impl Disk for MemDisk {
     type File = MemFile;
     type Watch = MemWatch;
 
+    async fn resolve_root(&self, path: &Path) -> io::Result<PathBuf> {
+        self.read(|st| {
+            let mut cur = path.to_path_buf();
+            for _ in 0..40 {
+                let (fs, comps) = st.route(&cur)?;
+                let mount_prefix: Vec<String> = st
+                    .mounts
+                    .iter()
+                    .find(|(_, id)| *id == fs)
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_default();
+                let f = &st.fss[fs];
+                let mut ino = f.root;
+                let mut canonical: Vec<String> = mount_prefix;
+                let mut followed = None;
+                for (i, comp) in comps.iter().enumerate() {
+                    let (spelling, next) =
+                        f.lookup_entry(ino, comp)?.ok_or_else(|| not_found(&cur))?;
+                    match &f.inode(next).body {
+                        Body::Symlink(target) => {
+                            let mut resolved = if target.is_absolute() {
+                                target.clone()
+                            } else {
+                                let mut base = PathBuf::from("/");
+                                for c in &canonical {
+                                    base.push(c);
+                                }
+                                base.join(target)
+                            };
+                            for rest in &comps[i + 1..] {
+                                resolved.push(rest);
+                            }
+                            followed = Some(resolved);
+                            break;
+                        }
+                        _ => {
+                            canonical.push(spelling.to_owned());
+                            ino = next;
+                        }
+                    }
+                }
+                if let Some(next_path) = followed {
+                    cur = next_path;
+                    continue;
+                }
+                if !matches!(f.inode(ino).body, Body::Dir { .. }) {
+                    return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+                }
+                let mut out = PathBuf::from("/");
+                for c in canonical {
+                    out.push(c);
+                }
+                return Ok(out);
+            }
+            Err(symlink_error())
+        })
+        .await
+    }
+
+    async fn fs_behavior(&self, dir: &Path) -> io::Result<FsBehavior> {
+        self.read(|st| {
+            let (fs, ino) = st.resolve(dir)?;
+            let f = &st.fss[fs];
+            f.entries(ino)?;
+            f.check_dir_writable(ino)?;
+            Ok(FsBehavior {
+                case_sensitive: !f.case_insensitive,
+                normalization_sensitive: !f.normalization_insensitive,
+            })
+        })
+        .await
+    }
+
     async fn lstat(&self, path: &Path) -> io::Result<Meta> {
         self.read(|st| st.lstat(path)).await
+    }
+
+    async fn exact_name(&self, path: &Path) -> io::Result<OsString> {
+        self.read(|st| st.exact_name(path)).await
     }
 
     async fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
@@ -1121,12 +1501,12 @@ impl Disk for MemDisk {
     }
 
     async fn open(&self, path: &Path) -> io::Result<MemFile> {
-        let at = self.read(|st| st.open(path)).await?;
+        let at = self.read(|st| st.open(path, false)).await?;
         Ok(self.file(at, path, false))
     }
 
     async fn open_rw(&self, path: &Path) -> io::Result<MemFile> {
-        let at = self.read(|st| st.open(path)).await?;
+        let at = self.read(|st| st.open(path, true)).await?;
         Ok(self.file(at, path, true))
     }
 
@@ -1151,6 +1531,11 @@ impl Disk for MemDisk {
 
     async fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.write("rename", from, |st, _| st.rename_noreplace(from, to))
+            .await
+    }
+
+    async fn rename_case(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.write("rename_case", from, |st, _| st.rename_case(from, to))
             .await
     }
 
@@ -1180,15 +1565,43 @@ impl Disk for MemDisk {
 
     async fn set_exec(&self, path: &Path, exec: bool) -> io::Result<()> {
         self.write("chmod", path, |st, _| {
-            st.set_attr(path, |attr, is_file| {
-                if !is_file {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "only a file has an executable bit here",
-                    ));
+            st.set_attr(path, |attr, ft| match ft {
+                FileType::File => {
+                    // Match RealDisk: toggle only x bits where matching r bits
+                    // are set (so a 0o200 file keeps exec == false).
+                    attr.mode = if exec {
+                        attr.mode | ((attr.mode & 0o444) >> 2)
+                    } else {
+                        attr.mode & !0o111
+                    };
+                    Ok(())
                 }
-                attr.exec = exec;
-                Ok(())
+                FileType::Symlink => Err(symlink_error()),
+                FileType::Dir => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "only a file has an executable bit here",
+                )),
+            })
+        })
+        .await
+    }
+
+    async fn set_writable(&self, path: &Path, writable: bool) -> io::Result<()> {
+        self.write("chmod_writable", path, |st, _| {
+            st.set_attr(path, |attr, ft| match (ft, writable) {
+                (FileType::File, true) => {
+                    attr.mode |= 0o600;
+                    Ok(())
+                }
+                (FileType::Dir, true) => {
+                    attr.mode |= 0o200;
+                    Ok(())
+                }
+                (FileType::File | FileType::Dir, false) => {
+                    attr.mode &= !0o222;
+                    Ok(())
+                }
+                (FileType::Symlink, _) => Err(symlink_error()),
             })
         })
         .await
@@ -1212,11 +1625,17 @@ impl Disk for MemDisk {
         .await
     }
 
-    async fn free_space(&self, path: &Path) -> io::Result<u64> {
+    async fn free_space(&self, path: &Path) -> io::Result<Space> {
         self.read(|st| {
-            let (fs, _) = st.route(path)?;
+            let (fs, ino) = st.resolve(path)?;
+            if matches!(st.fss[fs].inode(ino).body, Body::Symlink(_)) {
+                return Err(symlink_error());
+            }
             let f = &st.fss[fs];
-            Ok(f.capacity.saturating_sub(f.used()))
+            Ok(Space {
+                available: f.capacity.saturating_sub(f.used()),
+                total: f.capacity,
+            })
         })
         .await
     }
@@ -1228,11 +1647,15 @@ impl Disk for MemDisk {
 
     async fn watch(&self, root: &Path) -> io::Result<MemWatch> {
         self.read(|st| {
-            if st.lstat(root)?.file_type != FileType::Dir {
-                return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
-            }
+            let (fs, ino) = st.resolve(root)?;
+            st.fss[fs].entries(ino)?;
+            let (_, comps) = st.route(root)?;
+            let root_keys = st.fss[fs].keys(&comps);
             let shared = Arc::new(WatchShared {
-                root: components(root)?,
+                fs,
+                root_keys,
+                watch_capacity: st.watch_capacity,
+                watch_lag_us: st.watch_lag_us,
                 life: self.life.clone(),
                 queue: Mutex::new(WatchQueue::default()),
                 notify: Notify::new(),
@@ -1354,7 +1777,10 @@ impl DiskFile for MemFile {
 }
 
 struct WatchShared {
-    root: Vec<String>,
+    fs: usize,
+    root_keys: Vec<String>,
+    watch_capacity: usize,
+    watch_lag_us: u64,
     life: Arc<Life>,
     queue: Mutex<WatchQueue>,
     notify: Notify,
@@ -1362,11 +1788,43 @@ struct WatchShared {
 
 #[derive(Default)]
 struct WatchQueue {
-    paths: Vec<PathBuf>,
+    paths: BTreeSet<PathBuf>,
+    in_flight: Vec<(Instant, PathBuf)>,
+    created_dirs: Vec<Vec<String>>,
     overflow: bool,
+    degraded: Option<String>,
+    lose_next_barrier: bool,
 }
 
-/// Changes under a folder, reported in the same instant they happen.
+impl WatchQueue {
+    fn flush_ready(&mut self, now: Instant, cap: usize) -> Option<Instant> {
+        if self.in_flight.is_empty() {
+            return None;
+        }
+        let mut next_at: Option<Instant> = None;
+        let pending = std::mem::take(&mut self.in_flight);
+        for (at, path) in pending {
+            if at <= now {
+                if !self.overflow {
+                    self.paths.insert(path);
+                    if self.paths.len() > cap {
+                        self.paths.clear();
+                        self.overflow = true;
+                    }
+                }
+            } else {
+                next_at = Some(match next_at {
+                    Some(prev) => prev.min(at),
+                    None => at,
+                });
+                self.in_flight.push((at, path));
+            }
+        }
+        next_at
+    }
+}
+
+/// Changes under a folder, with optional delivery lag (`watch_lag_us`).
 pub struct MemWatch(Arc<WatchShared>);
 
 impl Watch for MemWatch {
@@ -1375,22 +1833,101 @@ impl Watch for MemWatch {
             if self.0.life.is_dead() {
                 return Err(crashed());
             }
-            {
+            let notified = self.0.notify.notified();
+            tokio::pin!(notified);
+            let wake_at = {
                 let mut q = self.0.queue.lock().expect("watch lock");
+                let next_at = q.flush_ready(sim_instant(), self.0.watch_capacity);
                 if q.overflow {
-                    *q = WatchQueue::default();
+                    q.overflow = false;
+                    q.paths.clear();
+                    q.created_dirs.clear();
                     return Ok(WatchEvent::Overflow);
                 }
                 if !q.paths.is_empty() {
-                    return Ok(WatchEvent::Changed(std::mem::take(&mut q.paths)));
+                    q.created_dirs.clear();
+                    let paths = std::mem::take(&mut q.paths).into_iter().collect();
+                    return Ok(WatchEvent::Changed(paths));
                 }
+                notified.as_mut().enable();
+                next_at
+            };
+            match wake_at {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(sim_instant());
+                    tokio::select! {
+                        () = notified => {}
+                        () = sleep(wait) => {}
+                    }
+                }
+                None => notified.await,
             }
-            self.0.notify.notified().await;
         }
     }
 
     fn pending(&self) -> bool {
-        let q = self.0.queue.lock().expect("watch lock");
+        let mut q = self.0.queue.lock().expect("watch lock");
+        q.flush_ready(sim_instant(), self.0.watch_capacity);
         q.overflow || !q.paths.is_empty()
+    }
+
+    async fn barrier(&self) -> io::Result<()> {
+        if self.0.life.is_dead() {
+            return Err(crashed());
+        }
+        let lose_cookie = {
+            let mut q = self.0.queue.lock().expect("watch lock");
+            if let Some(reason) = &q.degraded {
+                return Err(io::Error::other(format!("watch degraded: {reason}")));
+            }
+            if q.lose_next_barrier {
+                q.lose_next_barrier = false;
+                true
+            } else {
+                false
+            }
+        };
+        if lose_cookie {
+            // Simulate a lost barrier cookie (e.g. replaced root): wait until
+            // the machine dies or the caller's Clock deadline cancels us.
+            loop {
+                if self.0.life.is_dead() {
+                    return Err(crashed());
+                }
+                let notified = self.0.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.0.life.is_dead() {
+                    return Err(crashed());
+                }
+                notified.await;
+            }
+        }
+        if self.0.watch_lag_us == 0 {
+            return Ok(());
+        }
+        let target = {
+            let q = self.0.queue.lock().expect("watch lock");
+            let max_in_flight = q.in_flight.iter().map(|(at, _)| *at).max();
+            let floor = sim_instant() + Duration::from_micros(self.0.watch_lag_us);
+            max_in_flight.map_or(floor, |m| m.max(floor))
+        };
+        let wait = target.saturating_duration_since(sim_instant());
+        if !wait.is_zero() {
+            sleep(wait).await;
+        }
+        if self.0.life.is_dead() {
+            return Err(crashed());
+        }
+        let mut q = self.0.queue.lock().expect("watch lock");
+        if let Some(reason) = &q.degraded {
+            return Err(io::Error::other(format!("watch degraded: {reason}")));
+        }
+        q.flush_ready(target, self.0.watch_capacity);
+        Ok(())
+    }
+
+    fn degraded(&self) -> Option<String> {
+        self.0.queue.lock().expect("watch lock").degraded.clone()
     }
 }

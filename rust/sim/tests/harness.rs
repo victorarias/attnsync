@@ -4,7 +4,9 @@
 
 mod copier;
 
-use attnsync_sim::{Fnv, Kind, Outcome, Plan, Rng, check, check_corpus, corpus_seeds, run};
+use attnsync_sim::{
+    Fnv, Kind, Outcome, Plan, Rng, StorageConfig, check, check_corpus, corpus_seeds, run,
+};
 use copier::{
     CORRECT, Copier, IN_SYNC_IGNORES_WATCHER, LEAKS_A_TASK, RECORDS_BEFORE_PLACING, SPINS,
 };
@@ -20,8 +22,15 @@ const FIXED_SEEDS: u64 = 64;
 const SEARCH: u64 = 200;
 
 fn plan() -> Plan {
+    // The trivial copier fixture checks `watch.pending()` synchronously without
+    // calling `watch.barrier()`, so it opts out of simulated kernel watch lag.
+    // Real engines use `StorageConfig::default()` which has non-zero watch lag.
     Plan {
         outposts: 2,
+        storage: StorageConfig {
+            watch_lag_us: 0,
+            ..StorageConfig::default()
+        },
         ..Plan::default()
     }
 }

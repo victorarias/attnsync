@@ -11,6 +11,7 @@ attnsync-disk.workspace = true
 attnsync-link.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -4,7 +4,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use attnsync_disk::{Disk, DiskFile, FileType};
+use attnsync_clock::Clock;
+use attnsync_disk::{
+    Disk, DiskFile, FileType, Watch, WatchEvent, is_swap_unsupported, is_symlink_error,
+};
 use attnsync_sim::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, Tree, block_on};
 use proptest::prelude::*;
 
@@ -258,8 +261,425 @@ fn no_path_goes_through_a_symlink() {
         disk.make_symlink(Path::new("/f/real"), Path::new("/f/link"))
             .await
             .unwrap();
-        assert!(disk.create_new(Path::new("/f/link/x")).await.is_err());
-        assert!(disk.open(Path::new("/f/link")).await.is_err());
+        assert!(is_symlink_error(
+            &disk.create_new(Path::new("/f/link/x")).await.err().unwrap()
+        ));
+        assert!(is_symlink_error(
+            &disk.open(Path::new("/f/link")).await.err().unwrap()
+        ));
+    });
+}
+
+#[test]
+fn normalization_insensitive_disk_collides_nfc_and_nfd_and_preserves_spelling() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig {
+            normalization_insensitive: true,
+            ..StorageConfig::default()
+        });
+        let nfd = Path::new("/f/cafe\u{0301}.md");
+        let nfc = Path::new("/f/caf\u{00e9}.md");
+        disk.create_new(nfd).await.unwrap();
+        let err = disk.create_new(nfc).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(disk.exact_name(nfc).await.unwrap(), "cafe\u{0301}.md");
+        assert!(disk.lstat(nfc).await.is_ok());
+
+        // Normalization-only rename updates spelling in place.
+        disk.rename_case(nfd, nfc).await.unwrap();
+        assert_eq!(disk.exact_name(nfc).await.unwrap(), "caf\u{00e9}.md");
+        let beh = disk.fs_behavior(Path::new("/f")).await.unwrap();
+        assert!(beh.case_sensitive);
+        assert!(!beh.normalization_sensitive);
+    });
+}
+
+#[test]
+fn case_only_rename_works_on_case_insensitive_disk() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig {
+            case_insensitive: true,
+            ..StorageConfig::default()
+        });
+        let lower = Path::new("/f/notes.md");
+        let upper = Path::new("/f/Notes.md");
+        disk.create_new(lower).await.unwrap();
+        let ino = disk.lstat(lower).await.unwrap().inode;
+
+        disk.rename_case(lower, upper).await.unwrap();
+        assert_eq!(disk.lstat(upper).await.unwrap().inode, ino);
+        assert_eq!(disk.exact_name(lower).await.unwrap(), "Notes.md");
+
+        // Wrong `from` spelling is refused on case-insensitive disk.
+        let err = disk
+            .rename_case(lower, Path::new("/f/NOTES.md"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn readonly_parent_blocks_writes_and_owner_writable_persists_on_sync() {
+    block_on(0, async {
+        let (storage, disk) = fresh(&StorageConfig::default());
+        let ro = Path::new("/f/ro");
+        disk.make_dir(ro).await.unwrap();
+        disk.sync_dir(Path::new("/f")).await.unwrap();
+        disk.set_writable(ro, false).await.unwrap();
+        disk.sync_dir(ro).await.unwrap();
+
+        assert!(!disk.lstat(ro).await.unwrap().owner_writable);
+        assert_eq!(
+            disk.create_new(Path::new("/f/ro/a"))
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Lifting without sync_dir reverts on power loss.
+        disk.set_writable(ro, true).await.unwrap();
+        disk.create_new(Path::new("/f/ro/a")).await.unwrap();
+        crash(&storage, &disk, true).await;
+        let disk2 = storage.restart();
+        assert!(!disk2.lstat(ro).await.unwrap().owner_writable);
+
+        // Read-only file rejects open_rw, permits open and remove_file.
+        disk2.set_writable(ro, true).await.unwrap();
+        disk2.create_new(Path::new("/f/ro/f")).await.unwrap();
+        disk2
+            .set_writable(Path::new("/f/ro/f"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            disk2
+                .open_rw(Path::new("/f/ro/f"))
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(disk2.open(Path::new("/f/ro/f")).await.is_ok());
+        assert!(disk2.remove_file(Path::new("/f/ro/f")).await.is_ok());
+    });
+}
+
+#[test]
+fn free_space_reports_available_and_total() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig {
+            capacity: 1000,
+            ..StorageConfig::default()
+        });
+        let mut f = disk.create_new(Path::new("/f/a")).await.unwrap();
+        f.write_at(0, &[1u8; 250]).await.unwrap();
+        let sp = disk.free_space(Path::new("/f")).await.unwrap();
+        assert_eq!(sp.total, 1000);
+        assert_eq!(sp.available, 750);
+    });
+}
+
+#[test]
+fn symlink_eloop_parity_across_dir_and_space_ops() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig::default());
+        disk.make_dir(Path::new("/f/real")).await.unwrap();
+        disk.make_symlink(Path::new("/f/real"), Path::new("/f/link"))
+            .await
+            .unwrap();
+        assert!(is_symlink_error(
+            &disk.free_space(Path::new("/f/link")).await.unwrap_err()
+        ));
+        assert!(is_symlink_error(
+            &disk.sync_dir(Path::new("/f/link")).await.unwrap_err()
+        ));
+        assert!(is_symlink_error(
+            &disk.fs_behavior(Path::new("/f/link")).await.unwrap_err()
+        ));
+        assert!(is_symlink_error(
+            &disk.watch(Path::new("/f/link")).await.err().unwrap()
+        ));
+        assert_eq!(
+            disk.free_space(Path::new("/f/missing"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    });
+}
+
+#[test]
+fn resolve_root_follows_symlinks_and_watch_matches_case_insensitively() {
+    block_on(0, async {
+        let (storage, disk) = fresh(&StorageConfig {
+            case_insensitive: true,
+            normalization_insensitive: true,
+            ..StorageConfig::default()
+        });
+        disk.make_dir(Path::new("/f/Folder")).await.unwrap();
+        disk.make_symlink(Path::new("/f/Folder"), Path::new("/f/link"))
+            .await
+            .unwrap();
+        assert_eq!(
+            disk.resolve_root(Path::new("/f/link")).await.unwrap(),
+            Path::new("/f/Folder")
+        );
+        assert_eq!(
+            disk.resolve_root(Path::new("/f/folder")).await.unwrap(),
+            Path::new("/f/Folder")
+        );
+
+        let watch = disk.watch(Path::new("/f/folder")).await.unwrap();
+        storage
+            .user_write(Path::new("/f/Folder/note.md"), b"hi", false)
+            .unwrap();
+        // Default StorageConfig has non-zero watch_lag_us, so barrier() is
+        // required before trusting pending().
+        assert!(!watch.pending());
+        watch.barrier().await.unwrap();
+        assert!(watch.pending());
+        match watch.next().await.unwrap() {
+            WatchEvent::Changed(paths) => {
+                assert!(paths.iter().any(|p| p == Path::new("/f/Folder/note.md")));
+            }
+            WatchEvent::Overflow => panic!("unexpected overflow"),
+        }
+    });
+}
+
+#[test]
+fn half_insensitive_rename_case_rejects_wrong_from_spelling() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig {
+            case_insensitive: false,
+            normalization_insensitive: true,
+            ..StorageConfig::default()
+        });
+        let nfd = Path::new("/f/cafe\u{0301}.md");
+        let nfc = Path::new("/f/caf\u{00e9}.md");
+        let upper_nfc = Path::new("/f/Caf\u{00e9}.md");
+        disk.create_new(nfd).await.unwrap();
+        // `nfc` does not match the on-disk NFD spelling; must return NotFound
+        // even though `upper_nfc` is a distinct case key.
+        let err = disk.rename_case(nfc, upper_nfc).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn cross_parent_move_or_swap_of_readonly_dir_fails_with_permission_denied() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig::default());
+        disk.make_dir(Path::new("/f/a")).await.unwrap();
+        disk.make_dir(Path::new("/f/b")).await.unwrap();
+        disk.make_dir(Path::new("/f/a/ro")).await.unwrap();
+        disk.create_new(Path::new("/f/b/file")).await.unwrap();
+        disk.set_writable(Path::new("/f/a/ro"), false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            disk.rename_noreplace(Path::new("/f/a/ro"), Path::new("/f/b/ro"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            disk.swap(Path::new("/f/a/ro"), Path::new("/f/b/file"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Same-parent rename of a read-only dir succeeds (POSIX).
+        disk.rename_noreplace(Path::new("/f/a/ro"), Path::new("/f/a/ro2"))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn watch_lag_requires_barrier_before_pending_and_deduplicates_writes() {
+    block_on(0, async {
+        let cfg = StorageConfig {
+            watch_lag_us: 5_000,
+            watch_capacity: 64,
+            ..StorageConfig::default()
+        };
+        let (storage, disk) = fresh(&cfg);
+        let watch = disk.watch(Path::new("/f")).await.unwrap();
+
+        storage.user_write(Path::new("/f/a"), b"v1", false).unwrap();
+        // Before barrier or lag elapses, kernel-queue lag hides the event from pending().
+        assert!(!watch.pending());
+        watch.barrier().await.unwrap();
+        assert!(watch.pending());
+        match watch.next().await.unwrap() {
+            WatchEvent::Changed(paths) => assert_eq!(paths, [PathBuf::from("/f/a")]),
+            WatchEvent::Overflow => panic!("unexpected overflow"),
+        }
+
+        // 200 writes to the same path deduplicate well below watch_capacity (64).
+        for i in 0..200u32 {
+            storage
+                .user_write(Path::new("/f/a"), &i.to_le_bytes(), false)
+                .unwrap();
+        }
+        watch.barrier().await.unwrap();
+        match watch.next().await.unwrap() {
+            WatchEvent::Changed(paths) => assert_eq!(paths, [PathBuf::from("/f/a")]),
+            WatchEvent::Overflow => panic!("repeated writes to one path must not overflow"),
+        }
+    });
+}
+
+#[test]
+fn new_dir_and_moved_in_dir_drop_same_window_children_and_degrade_fails_barrier() {
+    block_on(0, async {
+        let (storage, disk) = fresh(&StorageConfig::default());
+        let watch = disk.watch(Path::new("/f")).await.unwrap();
+
+        disk.make_dir(Path::new("/f/sub")).await.unwrap();
+        storage
+            .user_write(Path::new("/f/sub/child.txt"), b"hi", false)
+            .unwrap();
+        watch.barrier().await.unwrap();
+        match watch.next().await.unwrap() {
+            WatchEvent::Changed(paths) => {
+                assert_eq!(paths, [PathBuf::from("/f/sub")]);
+            }
+            WatchEvent::Overflow => panic!("unexpected overflow"),
+        }
+
+        // Moving an outside directory into the watched root also drops child
+        // writes in the same undrained window (`mv tree root/`).
+        storage.user_mkdir(Path::new("/outside")).unwrap();
+        disk.rename_noreplace(Path::new("/outside"), Path::new("/f/moved"))
+            .await
+            .unwrap();
+        storage
+            .user_write(Path::new("/f/moved/inside.txt"), b"x", false)
+            .unwrap();
+        watch.barrier().await.unwrap();
+        match watch.next().await.unwrap() {
+            WatchEvent::Changed(paths) => {
+                assert_eq!(paths, [PathBuf::from("/f/moved")]);
+            }
+            WatchEvent::Overflow => panic!("unexpected overflow"),
+        }
+
+        // Lost barrier cookie hangs until caller's Clock deadline fires.
+        storage.lose_next_barrier();
+        let clock = storage.clock();
+        let deadline = clock.instant() + std::time::Duration::from_secs(5);
+        let timed_out = tokio::select! {
+            _ = watch.barrier() => false,
+            () = clock.sleep_until(deadline) => true,
+        };
+        assert!(timed_out, "lost barrier cookie should wait until deadline");
+
+        assert!(watch.degraded().is_none());
+        storage.degrade_watches("ENOSPC: max_user_watches reached");
+        assert!(watch.degraded().is_some());
+        assert_eq!(watch.next().await.unwrap(), WatchEvent::Overflow);
+        // After next() cleared overflow, barrier() still returns Err at once
+        // because degraded() remains set.
+        assert!(watch.barrier().await.is_err());
+    });
+}
+
+#[test]
+fn swap_unsupported_is_distinct_from_invalid_input() {
+    block_on(0, async {
+        let (_storage, disk) = fresh(&StorageConfig {
+            swap_supported: false,
+            ..StorageConfig::default()
+        });
+        disk.make_dir(Path::new("/f/d")).await.unwrap();
+        disk.create_new(Path::new("/f/d/child")).await.unwrap();
+        disk.create_new(Path::new("/f/other")).await.unwrap();
+
+        let err = disk
+            .swap(Path::new("/f/d/child"), Path::new("/f/other"))
+            .await
+            .unwrap_err();
+        assert!(is_swap_unsupported(&err));
+
+        let anc = disk
+            .swap(Path::new("/f/d"), Path::new("/f/d/child"))
+            .await
+            .unwrap_err();
+        assert_eq!(anc.kind(), io::ErrorKind::InvalidInput);
+        assert!(!is_swap_unsupported(&anc));
+    });
+}
+
+#[test]
+fn dropped_write_future_may_still_apply_and_routes_through_fault_and_trace() {
+    let mut applied = 0;
+    let mut skipped = 0;
+    let mut faulted = 0;
+    for seed in 0..32u64 {
+        block_on(seed, async {
+            let storage = Storage::new(&StorageConfig::default(), seed);
+            storage.user_mkdir(Path::new("/f")).unwrap();
+            let trace_before = storage.trace();
+            let disk = storage.disk();
+            {
+                let fut = disk.create_new(Path::new("/f/raced"));
+                tokio::pin!(fut);
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }
+            if tree(&storage).contains_key("raced") {
+                assert_ne!(storage.trace(), trace_before);
+                applied += 1;
+            } else {
+                skipped += 1;
+            }
+
+            // Armed Fail fault must fire on a dropped write too.
+            let storage2 = Storage::new(&StorageConfig::default(), seed);
+            storage2.user_mkdir(Path::new("/f")).unwrap();
+            storage2.arm(Fault {
+                after: 0,
+                kind: FaultKind::Fail,
+                under: None,
+            });
+            let disk2 = storage2.disk();
+            {
+                let fut = disk2.create_new(Path::new("/f/raced"));
+                tokio::pin!(fut);
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let _ = fut.as_mut().poll(&mut cx);
+            }
+            assert!(!tree(&storage2).contains_key("raced"));
+            if storage2.fired().failed_writes == 1 {
+                faulted += 1;
+            }
+        });
+    }
+    assert!(
+        applied > 0 && skipped > 0 && faulted == applied,
+        "applied={applied}, skipped={skipped}, faulted={faulted}"
+    );
+}
+
+#[test]
+fn set_exec_on_write_only_0200_file_sets_no_exec_bit() {
+    block_on(0, async {
+        let (storage, disk) = fresh(&StorageConfig::default());
+        disk.create_new(Path::new("/f/wo")).await.unwrap();
+        storage.user_set_mode(Path::new("/f/wo"), 0o200).unwrap();
+        disk.set_exec(Path::new("/f/wo"), true).await.unwrap();
+        assert!(!disk.lstat(Path::new("/f/wo")).await.unwrap().exec);
     });
 }
 

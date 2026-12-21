@@ -238,6 +238,10 @@ pub trait Disk: Clone + Send + Sync + 'static {
 
     /// Reports changes under `root`.
     fn watch(&self, root: &Path) -> impl Future<Output = io::Result<Self::Watch>> + Send;
+
+    /// Returns the SQLite storage backend matching this disk (`Native` on
+    /// [`RealDisk`], `Vfs` on `MemDisk` in simulation).
+    fn db_backend(&self) -> attnsync_store::DbBackend;
 }
 
 pub trait DiskFile: Send + 'static {

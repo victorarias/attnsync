@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["clock", "disk", "link", "sim"]
+members = ["clock", "store", "disk", "link", "sim"]
 
 [workspace.package]
 edition = "2024"
@@ -11,8 +11,10 @@ publish = false
 attnsync-clock = { path = "clock" }
 attnsync-disk = { path = "disk" }
 attnsync-link = { path = "link" }
+attnsync-store = { path = "store" }
 notify = "8.2"
 proptest = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 rustix = { version = "1.1", features = ["fs"] }
 tempfile = "3"
 tokio = { version = "1", default-features = false }
@@ -28,7 +30,7 @@ opt-level = 1
 opt-level = 2
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 [workspace.lints.clippy]

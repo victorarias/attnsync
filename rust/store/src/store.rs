@@ -1,0 +1,2513 @@
+use std::ffi::{OsString, c_int};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::{
+    Connection, ErrorCode, InterruptHandle, OpenFlags, OptionalExtension, Row, Transaction,
+    TransactionBehavior, params,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_schema};
+use crate::types::{
+    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, EntryKind, FolderMeta, FollowsUpdate, Hash,
+    Intent, IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, StoreError,
+    ordered_i64_to_u64, parts_to_system_time, system_time_to_parts, u64_to_ordered_i64,
+};
+use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsSlot};
+
+// Bounded backpressure queue for Native's single-folder SQLite thread. One
+// folder runs a serialized actor plus at most a handful of concurrent readers
+// (snapshot/conflicts); 64 provides > 10× headroom and backpressures instead
+// of failing.
+const NATIVE_QUEUE_CAPACITY: usize = 64;
+
+// Explicit checked WAL checkpoint threshold (with `PRAGMA wal_autocheckpoint = 0`).
+// Measured on ai-sandbox btrfs (10 trials each, `synchronous = FULL`,
+// `locking_mode = EXCLUSIVE`, 4 KiB pages):
+// - 128 pages (~0.5 MiB WAL): p50 = 15.6 ms, max = 31.2 ms
+// - 256 pages (~1.0 MiB WAL): p50 = 12.4 ms, max = 814.9 ms (single btrfs flush)
+// - 512 pages (~2.1 MiB WAL): p50 = 10.8 ms, max = 16.7 ms
+// - 1000 pages (~4.1 MiB WAL): p50 = 29.0 ms, max = 52.8 ms
+// 512 pages (~2 MiB) keeps WAL overhead bounded while staying at ~11 ms p50.
+const WAL_CHECKPOINT_PAGES: u32 = 512;
+
+static INIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Per-folder SQLite store.
+///
+/// On [`DbBackend::Native`], owns one dedicated OS thread running SQLite's
+/// native OS VFS (`WAL`, `locking_mode = EXCLUSIVE`, `synchronous = FULL`,
+/// `wal_autocheckpoint = 0` with checked checkpoints, plus `fullfsync = ON` on
+/// macOS). On [`DbBackend::Vfs`], runs zero OS threads: each async call awaits
+/// `VfsDisk::delay()` and executes inline on the simulation runtime thread
+/// through the `"attnsync_disk"` VFS (`sqlite3_io_methods.iVersion = 1`).
+///
+/// Cancellation, drop, and error semantics (matching `attnsync_disk::Disk`):
+/// - Dropping the future of a mutating `Store` call does **not** guarantee
+///   rollback — an in-flight write may or may not have committed. Both `Native`
+///   and `Vfs` exercise this contract (`Vfs` draws from the simulation seed).
+/// - Cooperative cancellation via the `CancellationToken` passed to
+///   [`Store::open`] aborts queued and in-flight work cleanly without poisoning
+///   the store, and returns `Ok(val)` if a write had already committed (even if
+///   cancellation arrives during the post-commit WAL checkpoint).
+/// - [`StoreError::Io`] means the write's durability outcome is **unknown**:
+///   a failed post-commit checkpoint returns `Io` even though the transaction
+///   is already durable in `-wal`. Because `Io` poisons the store, the caller
+///   must reopen a fresh `Store` and read back committed state.
+pub struct Store {
+    inner: StoreInner,
+    poisoned: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+enum StoreInner {
+    Native {
+        tx: Option<mpsc::Sender<NativeCmd>>,
+        interrupt: InterruptHandle,
+        interrupted: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
+    Vfs(Mutex<Option<VfsConn>>),
+}
+
+struct ConnState {
+    conn: Option<Connection>,
+    wal_pages: Arc<AtomicU32>,
+    rolling_back: Arc<AtomicBool>,
+}
+
+struct VfsConn {
+    // Field order matters: `state.conn` MUST drop before `slot` so SQLite's
+    // `xClose` and `xDelete` can still resolve `slot` in `VfsRegistry`.
+    state: ConnState,
+    slot: VfsSlot,
+}
+
+impl Drop for VfsConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.state.conn.take() {
+            // Unclosed drops never run a silent un-delayed WAL checkpoint;
+            // committed transactions are already durable in `-wal`.
+            let _guard = ActiveVfsGuard::enter(self.slot.vfs().clone());
+            disable_ckpt_on_close(&conn);
+            drop(conn);
+        }
+    }
+}
+
+struct StopCheck<'a> {
+    cancel: &'a CancellationToken,
+    shutdown: &'a AtomicBool,
+}
+
+impl StopCheck<'_> {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            Err(StoreError::Closed)
+        } else if self.cancel.is_cancelled() {
+            Err(StoreError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+type NativeJob = Box<dyn FnOnce(&mut ConnState, &AtomicBool, &StopCheck<'_>) + Send>;
+
+enum NativeCmd {
+    Exec {
+        job: NativeJob,
+        on_abort: Box<dyn FnOnce(StoreError) + Send>,
+    },
+    Close {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+}
+
+impl Store {
+    /// Opens or initializes a folder database at `path`.
+    ///
+    /// `path` must not traverse any symlink (callers pass a path inside a
+    /// directory canonicalized via `Disk::resolve_root`; `SQLITE_OPEN_NOFOLLOW`
+    /// rejects symlink components on `Native`, and `MemDisk` rejects symlinks
+    /// on `Vfs`).
+    ///
+    /// Opening never unlinks `path`: a new database is initialized,
+    /// checkpointed, and synced under a unique temporary name in the same
+    /// directory, then published atomically with `rename_noreplace`.
+    ///
+    /// `initial_role` is written only when creating a fresh database; existing
+    /// databases preserve their stored role.
+    pub async fn open(
+        path: &Path,
+        backend: DbBackend,
+        initial_role: Role,
+        cancel: CancellationToken,
+    ) -> Result<Self, StoreError> {
+        if cancel.is_cancelled() {
+            return Err(StoreError::Cancelled);
+        }
+        if path.as_os_str().as_bytes().contains(&0) {
+            return Err(StoreError::InvalidArgument("DB path contains NUL".into()));
+        }
+        let poisoned = Arc::new(AtomicBool::new(false));
+        match backend {
+            DbBackend::Native => Self::open_native(path, initial_role, poisoned, cancel).await,
+            DbBackend::Vfs(vfs) => Self::open_vfs(path, vfs, initial_role, poisoned, cancel).await,
+        }
+    }
+
+    async fn open_native(
+        path: &Path,
+        initial_role: Role,
+        poisoned: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> Result<Self, StoreError> {
+        let db_path = path.to_path_buf();
+        let (tx, mut rx) = mpsc::channel::<NativeCmd>(NATIVE_QUEUE_CAPACITY);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<InterruptHandle, StoreError>>();
+        let poisoned_thread = poisoned.clone();
+        let cancel_thread = cancel.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = shutdown.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let closing_thread = closing.clone();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "RealDisk/Native SQLite uses one dedicated OS thread per folder (F10)"
+        )]
+        let thread = std::thread::Builder::new()
+            .name("attnsync-store".into())
+            .spawn(move || {
+                let rolling_back = Arc::new(AtomicBool::new(false));
+                let mut state = match open_connection(&db_path, None, initial_role, rolling_back) {
+                    Ok(mut st) => {
+                        let conn = st.conn.as_mut().expect("opened connection");
+                        let cancel_prog = cancel_thread.clone();
+                        let shutdown_prog = shutdown_thread.clone();
+                        let closing_prog = closing_thread.clone();
+                        let rb_prog = st.rolling_back.clone();
+                        if let Err(e) = conn.progress_handler(
+                            100,
+                            Some(move || {
+                                !closing_prog.load(Ordering::Acquire)
+                                    && !rb_prog.load(Ordering::Acquire)
+                                    && (shutdown_prog.load(Ordering::Acquire)
+                                        || cancel_prog.is_cancelled())
+                            }),
+                        ) {
+                            disable_ckpt_on_close(conn);
+                            drop(st.conn.take());
+                            let _ = ready_tx.send(Err(map_sqlite_err(e)));
+                            return;
+                        }
+                        let ih = conn.get_interrupt_handle();
+                        let _ = ready_tx.send(Ok(ih));
+                        st
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let stop = StopCheck {
+                    cancel: &cancel_thread,
+                    shutdown: &shutdown_thread,
+                };
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        NativeCmd::Exec { job, on_abort } => {
+                            if let Err(err) = stop.check() {
+                                on_abort(err);
+                                continue;
+                            }
+                            job(&mut state, &poisoned_thread, &stop);
+                        }
+                        NativeCmd::Close { reply } => {
+                            closing_thread.store(true, Ordering::Release);
+                            let res = close_conn(&mut state.conn, &poisoned_thread);
+                            let _ = reply.send(res);
+                            break;
+                        }
+                    }
+                }
+                // Unclosed drops never run a silent checkpoint; committed data
+                // is already durable in `-wal`.
+                if let Some(c) = state.conn.take() {
+                    disable_ckpt_on_close(&c);
+                    drop(c);
+                }
+            })
+            .map_err(StoreError::Io)?;
+
+        match ready_rx.await {
+            Ok(Ok(interrupt)) => {
+                let store = Self {
+                    inner: StoreInner::Native {
+                        tx: Some(tx),
+                        interrupt,
+                        interrupted: Arc::new(AtomicBool::new(false)),
+                        shutdown,
+                        thread: Some(thread),
+                    },
+                    poisoned,
+                    cancel: cancel.clone(),
+                };
+                if cancel.is_cancelled() {
+                    drop(store);
+                    return Err(StoreError::Cancelled);
+                }
+                Ok(store)
+            }
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(StoreError::Closed)
+            }
+        }
+    }
+
+    async fn open_vfs(
+        path: &Path,
+        vfs: Arc<dyn VfsDisk>,
+        initial_role: Role,
+        poisoned: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> Result<Self, StoreError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(StoreError::Cancelled),
+            () = vfs.delay() => {}
+        }
+        if cancel.is_cancelled() {
+            return Err(StoreError::Cancelled);
+        }
+        let slot = VfsSlot::register(vfs.clone(), path)?;
+        let _guard = ActiveVfsGuard::enter(vfs.clone());
+        let state = open_connection(
+            path,
+            Some((&slot, &*vfs)),
+            initial_role,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        drop(_guard);
+        Ok(Self {
+            inner: StoreInner::Vfs(Mutex::new(Some(VfsConn { state, slot }))),
+            poisoned,
+            cancel,
+        })
+    }
+
+    /// Returns `true` if a prior I/O or write failure poisoned this store.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        if self.is_poisoned() {
+            return Err(StoreError::Poisoned);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(StoreError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Cleanly closes the database: checkpoints WAL (`TRUNCATE`) unless
+    /// poisoned, closes the connection, and joins the OS thread (Native) or
+    /// unregisters the VFS slot (Vfs). Bypasses `cancel` so shutdown always
+    /// completes cleanly.
+    pub async fn close(mut self) -> Result<(), StoreError> {
+        match &mut self.inner {
+            StoreInner::Native { tx, thread, .. } => {
+                let res = if let Some(sender) = tx.take() {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if sender
+                        .send(NativeCmd::Close { reply: reply_tx })
+                        .await
+                        .is_ok()
+                    {
+                        reply_rx.await.unwrap_or(Err(StoreError::Closed))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                res
+            }
+            StoreInner::Vfs(cell) => {
+                let vfs_opt = {
+                    let guard = cell.get_mut().expect("vfs store lock");
+                    guard.as_ref().map(|vc| vc.slot.vfs().clone())
+                };
+                if let Some(vfs) = vfs_opt {
+                    vfs.delay().await;
+                }
+                let guard = cell.get_mut().expect("vfs store lock");
+                let Some(mut vc) = guard.take() else {
+                    return Ok(());
+                };
+                let _vfs_guard = ActiveVfsGuard::enter(vc.slot.vfs().clone());
+                let res = close_conn(&mut vc.state.conn, &self.poisoned);
+                drop(vc);
+                res
+            }
+        }
+    }
+
+    async fn exec<T, F>(&self, mutating: bool, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection, &StopCheck<'_>, &AtomicBool) -> Result<T, StoreError>
+            + Send
+            + 'static,
+    {
+        self.check_ready()?;
+        match &self.inner {
+            StoreInner::Native {
+                tx,
+                interrupt,
+                interrupted,
+                ..
+            } => {
+                let sender = tx.as_ref().ok_or(StoreError::Closed)?;
+                let (reply_tx, mut reply_rx) = oneshot::channel::<Result<T, StoreError>>();
+                let reply_tx = Arc::new(Mutex::new(Some(reply_tx)));
+                let reply_abort = reply_tx.clone();
+                let cmd = NativeCmd::Exec {
+                    job: Box::new(move |state, poisoned, stop| {
+                        let res = run_on_conn(state, poisoned, mutating, None, |conn, rb| {
+                            f(conn, stop, rb)
+                        });
+                        if let Some(tx) = reply_tx.lock().expect("reply lock").take() {
+                            let _ = tx.send(res);
+                        }
+                    }),
+                    on_abort: Box::new(move |err| {
+                        if let Some(tx) = reply_abort.lock().expect("reply lock").take() {
+                            let _ = tx.send(Err(err));
+                        }
+                    }),
+                };
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(StoreError::Cancelled),
+                    sent = sender.send(cmd) => {
+                        if sent.is_err() {
+                            return Err(StoreError::Closed);
+                        }
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    res = &mut reply_rx => res.map_err(|_| StoreError::Closed)?,
+                    () = self.cancel.cancelled() => {
+                        // Signal `sqlite3_interrupt` at most once so concurrent
+                        // waiters cannot interrupt an in-flight `ROLLBACK`.
+                        if !interrupted.swap(true, Ordering::AcqRel) {
+                            interrupt.interrupt();
+                        }
+                        // Return the worker's actual outcome: if the write had
+                        // already committed before `cancel`, return `Ok(val)`
+                        // rather than discarding the committed result.
+                        reply_rx.await.map_err(|_| StoreError::Closed)?
+                    }
+                }
+            }
+            StoreInner::Vfs(cell) => {
+                let vfs = {
+                    let guard = cell.lock().expect("vfs store lock");
+                    guard.as_ref().ok_or(StoreError::Closed)?.slot.vfs().clone()
+                };
+
+                // If a mutating future is dropped mid-delay, draw from the seed
+                // whether the write still commits (matching `Native`'s worker
+                // thread committing an already-queued mutation when the caller
+                // drops its future, and matching `MemDisk`'s `CancelApply`).
+                struct CancelApply<'a, F, T>
+                where
+                    F: FnOnce(
+                        &mut Connection,
+                        &StopCheck<'_>,
+                        &AtomicBool,
+                    ) -> Result<T, StoreError>,
+                {
+                    store: &'a Store,
+                    cell: &'a Mutex<Option<VfsConn>>,
+                    vfs: Arc<dyn VfsDisk>,
+                    mutating: bool,
+                    f: Option<F>,
+                }
+                impl<F, T> Drop for CancelApply<'_, F, T>
+                where
+                    F: FnOnce(
+                        &mut Connection,
+                        &StopCheck<'_>,
+                        &AtomicBool,
+                    ) -> Result<T, StoreError>,
+                {
+                    fn drop(&mut self) {
+                        if !self.mutating {
+                            return;
+                        }
+                        let Some(f) = self.f.take() else {
+                            return;
+                        };
+                        if self.store.is_poisoned()
+                            || self.store.cancel.is_cancelled()
+                            || !self.vfs.drop_should_apply()
+                        {
+                            return;
+                        }
+                        if let Ok(mut guard) = self.cell.lock()
+                            && let Some(vc) = guard.as_mut()
+                        {
+                            let _vfs_guard = ActiveVfsGuard::enter(self.vfs.clone());
+                            let never_shutdown = AtomicBool::new(false);
+                            let stop = StopCheck {
+                                cancel: &self.store.cancel,
+                                shutdown: &never_shutdown,
+                            };
+                            let _ = run_on_conn(
+                                &mut vc.state,
+                                &self.store.poisoned,
+                                true,
+                                Some(&*self.vfs),
+                                |conn, rb| f(conn, &stop, rb),
+                            );
+                            if self.store.is_poisoned() {
+                                *guard = None;
+                            }
+                        }
+                    }
+                }
+
+                let mut cancel_apply = CancelApply {
+                    store: self,
+                    cell,
+                    vfs: vfs.clone(),
+                    mutating,
+                    f: Some(f),
+                };
+
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => {
+                        cancel_apply.f.take();
+                        return Err(StoreError::Cancelled);
+                    }
+                    () = vfs.delay() => {}
+                }
+                let f = cancel_apply.f.take().expect("not dropped");
+                self.check_ready()?;
+                let mut guard = cell.lock().expect("vfs store lock");
+                let vc = guard.as_mut().ok_or(StoreError::Closed)?;
+                let _vfs_guard = ActiveVfsGuard::enter(vfs);
+                let never_shutdown = AtomicBool::new(false);
+                let stop = StopCheck {
+                    cancel: &self.cancel,
+                    shutdown: &never_shutdown,
+                };
+                let res = run_on_conn(
+                    &mut vc.state,
+                    &self.poisoned,
+                    mutating,
+                    Some(&*vc.slot.vfs().clone()),
+                    |conn, rb| f(conn, &stop, rb),
+                );
+                if self.is_poisoned() {
+                    // Drop `VfsSlot` immediately on poison (matching Native's
+                    // immediate exclusive-lock release on `conn` drop).
+                    *guard = None;
+                }
+                res
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Paths
+    // ------------------------------------------------------------------
+
+    pub async fn get_path(&self, path: &NfcPath) -> Result<Option<PathRow>, StoreError> {
+        let key = path.as_str().to_owned();
+        self.exec(false, move |conn, _stop, _rb| {
+            conn.query_row(
+                "SELECT path, kind, hash, target, exec, size, mtime_sec, mtime_nsec,
+                        inode, device, is_conflict, original
+                 FROM paths WHERE path = ?1",
+                [&key],
+                row_to_path_row,
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .transpose()
+        })
+        .await
+    }
+
+    /// Lists paths in deterministic `ORDER BY path ASC` order.
+    ///
+    /// When `prefix` is `Some(p)`, returns `p` itself (if present) and every
+    /// descendant under `"{p}/"`, using an exact binary range (`>= "{p}/" AND
+    /// < "{p}0"`), never `LIKE`.
+    pub async fn list_paths(&self, prefix: Option<&NfcPath>) -> Result<Vec<PathRow>, StoreError> {
+        let prefix = prefix.map(|p| p.as_str().to_owned());
+        self.exec(false, move |conn, _stop, _rb| match prefix {
+            None => query_all_paths(conn),
+            Some(p) => {
+                let lo = format!("{p}/");
+                let hi = format!("{p}0");
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT path, kind, hash, target, exec, size, mtime_sec, mtime_nsec,
+                                inode, device, is_conflict, original
+                         FROM paths
+                         WHERE path = ?1 OR (path >= ?2 AND path < ?3)
+                         ORDER BY path ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![p, lo, hi], row_to_path_row)
+                    .map_err(map_sqlite_err)?;
+                collect_rows(rows)
+            }
+        })
+        .await
+    }
+
+    /// Index-only scan over `idx_paths_conflicts` in deterministic `ORDER BY path ASC`.
+    pub async fn list_conflicts(&self) -> Result<Vec<(NfcPath, Option<NfcPath>)>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let mut stmt = conn
+                .prepare("SELECT path, original FROM paths WHERE is_conflict = 1 ORDER BY path ASC")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let path: String = r.get(0)?;
+                    let original: Option<String> = r.get(1)?;
+                    Ok((path, original))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (p, orig) = item.map_err(map_sqlite_err)?;
+                let path = parse_db_path(p)?;
+                let original = orig.map(parse_db_path).transpose()?;
+                out.push((path, original));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Single read transaction returning `(meta, all local paths)` ordered by
+    /// `path ASC` for Home's List snapshot.
+    pub async fn snapshot(&self) -> Result<(FolderMeta, Vec<PathRow>), StoreError> {
+        self.exec(false, |conn, stop, rb| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(map_sqlite_err)?;
+            let res = (|| {
+                let meta = read_meta(&tx)?;
+                stop.check()?;
+                let paths = query_all_paths(&tx)?;
+                Ok((meta, paths))
+            })();
+            match res {
+                Ok(val) => {
+                    tx.commit().map_err(map_sqlite_err)?;
+                    Ok(val)
+                }
+                Err(err) => {
+                    rb.store(true, Ordering::Release);
+                    let r = tx.rollback();
+                    finish_rollback(r, conn, rb)?;
+                    Err(err)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Applies a scan diff in one transaction.
+    ///
+    /// When `upserts` and `deletes` are both empty, performs ZERO SQLite writes
+    /// and returns the current `meta.counter`.
+    pub async fn apply_scan_batch(
+        &self,
+        upserts: Vec<PathRow>,
+        deletes: Vec<NfcPath>,
+        bump_counter: bool,
+    ) -> Result<u64, StoreError> {
+        if upserts.is_empty() && deletes.is_empty() {
+            return self
+                .exec(false, |conn, _stop, _rb| read_counter(conn))
+                .await;
+        }
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                for row in &upserts {
+                    stop.check()?;
+                    upsert_path(tx, row)?;
+                }
+                for path in &deletes {
+                    stop.check()?;
+                    tx.execute("DELETE FROM paths WHERE path = ?1", [path.as_str()])
+                        .map_err(map_sqlite_err)?;
+                }
+                stop.check()?;
+                if bump_counter {
+                    bump_meta_counter(tx)
+                } else {
+                    read_counter(tx)
+                }
+            })
+        })
+        .await
+    }
+
+    /// Renames a directory entry and all of its descendants (plus any conflict
+    /// `original` pointers under `from`) in one transaction.
+    ///
+    /// Uses Unicode character counts for SQLite's `substr()` so multi-byte
+    /// UTF-8 prefixes rename accurately. Performs zero writes if `from == to`
+    /// or no rows match. Rejects overlapping ancestor/descendant renames and
+    /// destination collisions without poisoning the store.
+    pub async fn rename_path_prefix(
+        &self,
+        from: &NfcPath,
+        to: &NfcPath,
+        bump_counter: bool,
+    ) -> Result<u64, StoreError> {
+        if from == to {
+            return self
+                .exec(false, |conn, _stop, _rb| read_counter(conn))
+                .await;
+        }
+        if to.starts_with_dir(from) || from.starts_with_dir(to) {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot rename overlapping prefix {from} -> {to}"
+            )));
+        }
+        let from_s = from.as_str().to_owned();
+        let to_s = to.as_str().to_owned();
+        let substr_start = i64::try_from(from_s.chars().count() + 1)
+            .map_err(|_| StoreError::InvalidArgument("prefix length overflow".into()))?;
+
+        self.exec(true, move |conn, stop, rb| {
+            let lo = format!("{from_s}/");
+            let hi = format!("{from_s}0");
+
+            // Check outside a write transaction first so a zero-match call
+            // performs zero SQLite writes.
+            let matched: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM paths
+                        WHERE path = ?1 OR (path >= ?2 AND path < ?3)
+                           OR original = ?1 OR (original >= ?2 AND original < ?3)
+                    )",
+                    params![from_s, lo, hi],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            if matched == 0 {
+                return read_counter(conn);
+            }
+
+            with_write_tx(conn, stop, rb, |tx| {
+                tx.execute(
+                    "UPDATE paths SET path = ?1 WHERE path = ?2",
+                    params![to_s, from_s],
+                )
+                .map_err(map_rename_err)?;
+                tx.execute(
+                    "UPDATE paths
+                     SET path = ?1 || substr(path, ?2)
+                     WHERE path >= ?3 AND path < ?4",
+                    params![to_s, substr_start, lo, hi],
+                )
+                .map_err(map_rename_err)?;
+                tx.execute(
+                    "UPDATE paths SET original = ?1 WHERE original = ?2",
+                    params![to_s, from_s],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute(
+                    "UPDATE paths
+                     SET original = ?1 || substr(original, ?2)
+                     WHERE original >= ?3 AND original < ?4",
+                    params![to_s, substr_start, lo, hi],
+                )
+                .map_err(map_sqlite_err)?;
+
+                stop.check()?;
+                if bump_counter {
+                    bump_meta_counter(tx)
+                } else {
+                    read_counter(tx)
+                }
+            })
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // Intents + atomic completion
+    // ------------------------------------------------------------------
+
+    pub async fn insert_intent(&self, intent: NewIntent) -> Result<i64, StoreError> {
+        let acc_op_id = intent
+            .accepted
+            .as_ref()
+            .map(|(_, id)| u64_to_ordered_i64(*id, "accepted_op_id"))
+            .transpose()?;
+
+        self.exec(true, move |conn, stop, rb| {
+            let (exp_kind, exp_hash, exp_target, exp_exec) = match intent.expected.as_ref() {
+                Some(k) => {
+                    let (ki, h, t, e) = split_entry(k);
+                    (Some(ki), h, t, Some(e))
+                }
+                None => (None, None, None, None),
+            };
+            let (new_kind, new_hash, new_target, new_exec) = match intent.new_entry.as_ref() {
+                Some(k) => {
+                    let (ki, h, t, e) = split_entry(k);
+                    (Some(ki), h, t, Some(e))
+                }
+                None => (None, None, None, None),
+            };
+            let acc_outpost = intent.accepted.as_ref().map(|(o, _)| o.as_str());
+
+            with_write_tx(conn, stop, rb, |tx| {
+                tx.execute(
+                    "INSERT INTO intents (
+                        op, path, stage_path, stage_inode, parent_was_ro,
+                        expected_kind, expected_hash, expected_target, expected_exec,
+                        new_kind, new_hash, new_target, new_exec,
+                        accepted_outpost, accepted_op_id
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9,
+                        ?10, ?11, ?12, ?13,
+                        ?14, ?15
+                     )",
+                    params![
+                        intent.op.as_str(),
+                        intent.path.as_str(),
+                        intent.stage_path,
+                        intent.stage_inode as i64,
+                        i64::from(intent.parent_was_ro),
+                        exp_kind,
+                        exp_hash,
+                        exp_target,
+                        exp_exec,
+                        new_kind,
+                        new_hash,
+                        new_target,
+                        new_exec,
+                        acc_outpost,
+                        acc_op_id,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(tx.last_insert_rowid())
+            })
+        })
+        .await
+    }
+
+    pub async fn list_intents(&self) -> Result<Vec<Intent>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, op, path, stage_path, stage_inode, parent_was_ro,
+                            expected_kind, expected_hash, expected_target, expected_exec,
+                            new_kind, new_hash, new_target, new_exec,
+                            accepted_outpost, accepted_op_id
+                     FROM intents ORDER BY id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt.query_map([], row_to_intent).map_err(map_sqlite_err)?;
+            collect_rows(rows)
+        })
+        .await
+    }
+
+    /// Atomically deletes intent `id` (verifying 1 row existed) and applies
+    /// the target path change, optional conflict row, optional agreed change
+    /// (always paired with its [`AgreedStamp`] so `agreed` rows never carry a
+    /// mismatched `(agreed_term, agreed_counter)` stamp), optional accepted op
+    /// (pruning by insertion order to `keep_last` per outpost), and optional
+    /// counter bump in one SQLite transaction.
+    pub async fn complete_intent(
+        &self,
+        id: i64,
+        target: Option<PathChange>,
+        conflict_row: Option<PathRow>,
+        agreed: Option<(AgreedChange, AgreedStamp)>,
+        accepted: Option<(AcceptedOp, usize)>,
+        bump_counter: bool,
+    ) -> Result<u64, StoreError> {
+        let agreed_stamp_i64 = agreed
+            .as_ref()
+            .map(|(_, s)| u64_to_ordered_i64(s.counter, "agreed_counter"))
+            .transpose()?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let deleted = tx
+                    .execute("DELETE FROM intents WHERE id = ?1", [id])
+                    .map_err(map_sqlite_err)?;
+                if deleted != 1 {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "intent {id} not found"
+                    )));
+                }
+
+                if let Some(change) = &target {
+                    match change {
+                        PathChange::Upsert(row) => upsert_path(tx, row)?,
+                        PathChange::Delete(p) => {
+                            tx.execute("DELETE FROM paths WHERE path = ?1", [p.as_str()])
+                                .map_err(map_sqlite_err)?;
+                        }
+                    }
+                }
+                if let Some(c_row) = &conflict_row {
+                    upsert_path(tx, c_row)?;
+                }
+                if let Some((a_change, stamp)) = &agreed {
+                    match a_change {
+                        AgreedChange::Upsert(row) => upsert_agreed(tx, row)?,
+                        AgreedChange::Delete(p) => {
+                            tx.execute("DELETE FROM agreed WHERE path = ?1", [p.as_str()])
+                                .map_err(map_sqlite_err)?;
+                        }
+                    }
+                    let counter_i64 = agreed_stamp_i64.expect("validated above");
+                    tx.execute(
+                        "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2 WHERE id = 1",
+                        params![stamp.term, counter_i64],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                if let Some((op, keep_last)) = &accepted {
+                    upsert_accepted(tx, op, *keep_last)?;
+                }
+                stop.check()?;
+                if bump_counter {
+                    bump_meta_counter(tx)
+                } else {
+                    read_counter(tx)
+                }
+            })
+        })
+        .await
+    }
+
+    pub async fn clear_intent(&self, id: i64) -> Result<(), StoreError> {
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                tx.execute("DELETE FROM intents WHERE id = ?1", [id])
+                    .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // Agreed list
+    // ------------------------------------------------------------------
+
+    pub async fn list_agreed(&self) -> Result<Vec<AgreedRow>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let mut stmt = conn
+                .prepare("SELECT path, kind, hash, target, exec FROM agreed ORDER BY path ASC")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt.query_map([], row_to_agreed).map_err(map_sqlite_err)?;
+            collect_rows(rows)
+        })
+        .await
+    }
+
+    /// Atomically updates `agreed` rows and stamps `(agreed_term, agreed_counter)`
+    /// together from `stamp`, so `agreed` rows never carry a mismatched stamp.
+    pub async fn record_agreed_batch(
+        &self,
+        upserts: Vec<AgreedRow>,
+        deletes: Vec<NfcPath>,
+        stamp: AgreedStamp,
+    ) -> Result<(), StoreError> {
+        self.check_ready()?;
+        let agreed_counter_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                for row in &upserts {
+                    stop.check()?;
+                    upsert_agreed(tx, row)?;
+                }
+                for p in &deletes {
+                    stop.check()?;
+                    tx.execute("DELETE FROM agreed WHERE path = ?1", [p.as_str()])
+                        .map_err(map_sqlite_err)?;
+                }
+                tx.execute(
+                    "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2 WHERE id = 1",
+                    params![stamp.term, agreed_counter_i64],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // Meta & accepted
+    // ------------------------------------------------------------------
+
+    pub async fn meta(&self) -> Result<FolderMeta, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(map_sqlite_err)?;
+            let meta = read_meta(&tx)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(meta)
+        })
+        .await
+    }
+
+    /// Atomically transitions `role`, `term`, and `follows`, optionally
+    /// freezing `paths` into `agreed` stamped with the store's own current
+    /// `(term, counter)` (for Home Move).
+    ///
+    /// Local `meta.counter` is owned exclusively by [`Store`] and is never
+    /// overwritten or decreased by callers. When closing the store's own term
+    /// ([`FollowsUpdate::CloseOwnTerm`]), the end counter comes strictly from
+    /// the store's own `counter`.
+    pub async fn transition_meta(
+        &self,
+        new_role: Role,
+        new_term: String,
+        follows: FollowsUpdate,
+        freeze_agreed: bool,
+    ) -> Result<FolderMeta, StoreError> {
+        let encoded_adopt = match follows {
+            FollowsUpdate::Keep => None,
+            FollowsUpdate::CloseOwnTerm => Some(None),
+            FollowsUpdate::AdoptChain(chain) => {
+                let mut v = Vec::with_capacity(chain.len());
+                for (t, c) in chain {
+                    v.push((t, u64_to_ordered_i64(c, "follows.end_counter")?));
+                }
+                Some(Some(v))
+            }
+        };
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let (cur_term, cur_counter): (String, i64) = tx
+                    .query_row("SELECT term, counter FROM meta WHERE id = 1", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .map_err(map_sqlite_err)?;
+
+                if freeze_agreed {
+                    tx.execute("DELETE FROM agreed", [])
+                        .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "INSERT INTO agreed (path, kind, hash, target, exec)
+                         SELECT path, kind, hash, target, exec FROM paths",
+                        [],
+                    )
+                    .map_err(map_sqlite_err)?;
+                    tx.execute(
+                        "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2 WHERE id = 1",
+                        params![cur_term, cur_counter],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+
+                match &encoded_adopt {
+                    None => {}
+                    Some(None) => {
+                        // Close our own current term using the store's own counter.
+                        if !cur_term.is_empty() {
+                            tx.execute(
+                                "INSERT INTO follows (term, end_counter) VALUES (?1, ?2)",
+                                params![cur_term, cur_counter],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                    }
+                    Some(Some(chain)) => {
+                        if !cur_term.is_empty()
+                            && chain.iter().any(|(t, end)| *t == cur_term && *end > cur_counter)
+                        {
+                            return Err(StoreError::InvalidArgument(format!(
+                                "follows end_counter for current term {cur_term:?} exceeds store counter {cur_counter}"
+                            )));
+                        }
+                        tx.execute("DELETE FROM follows", [])
+                            .map_err(map_sqlite_err)?;
+                        for (t, c) in chain {
+                            stop.check()?;
+                            tx.execute(
+                                "INSERT INTO follows (term, end_counter) VALUES (?1, ?2)",
+                                params![t, c],
+                            )
+                            .map_err(map_sqlite_err)?;
+                        }
+                    }
+                }
+
+                tx.execute(
+                    "UPDATE meta SET role = ?1, term = ?2 WHERE id = 1",
+                    params![new_role.as_str(), new_term],
+                )
+                .map_err(map_sqlite_err)?;
+
+                read_meta(tx)
+            })
+        })
+        .await
+    }
+
+    pub async fn list_accepted(
+        &self,
+        outpost: &str,
+        op_ids: &[u64],
+    ) -> Result<Vec<AcceptedOp>, StoreError> {
+        self.check_ready()?;
+        if op_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let outpost = outpost.to_owned();
+        let mut ids: Vec<i64> = Vec::with_capacity(op_ids.len());
+        for &id in op_ids {
+            ids.push(u64_to_ordered_i64(id, "op_id")?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.exec(false, move |conn, stop, _rb| {
+            let mut out = Vec::new();
+            // Chunk by 500 to stay well below SQLite's variable limit (999/32766).
+            // Because `ids` is already sorted and deduped and each chunk query
+            // uses `ORDER BY op_id ASC`, `out` is already globally ordered.
+            for chunk in ids.chunks(500) {
+                stop.check()?;
+                let mut sql = String::from(
+                    "SELECT outpost, op_id, path, kind, hash, target, exec
+                     FROM accepted WHERE outpost = ? AND op_id IN (",
+                );
+                for idx in 0..chunk.len() {
+                    if idx > 0 {
+                        sql.push(',');
+                    }
+                    sql.push('?');
+                }
+                sql.push_str(") ORDER BY op_id ASC");
+
+                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+                let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+                bind.push(rusqlite::types::Value::Text(outpost.clone()));
+                for &id in chunk {
+                    bind.push(rusqlite::types::Value::Integer(id));
+                }
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind), row_to_accepted)
+                    .map_err(map_sqlite_err)?;
+                out.extend(collect_rows(rows)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let StoreInner::Native {
+            tx,
+            interrupt,
+            interrupted,
+            shutdown,
+            thread,
+        } = &mut self.inner
+        {
+            shutdown.store(true, Ordering::Release);
+            if !interrupted.swap(true, Ordering::AcqRel) {
+                interrupt.interrupt();
+            }
+            tx.take();
+            if let Some(handle) = thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Connection lifecycle & durability helpers
+// ----------------------------------------------------------------------
+
+fn disable_ckpt_on_close(conn: &Connection) {
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+}
+
+fn open_connection(
+    real_path: &Path,
+    vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
+    initial_role: Role,
+    rolling_back: Arc<AtomicBool>,
+) -> Result<ConnState, StoreError> {
+    let exists = path_exists_nofollow(real_path, vfs_info.map(|(_, v)| v))?;
+    if !exists {
+        publish_fresh_db(real_path, vfs_info, initial_role)?;
+    }
+    open_existing_connection(real_path, vfs_info, rolling_back)
+}
+
+fn path_exists_nofollow(real_path: &Path, vfs: Option<&dyn VfsDisk>) -> Result<bool, StoreError> {
+    match vfs {
+        Some(v) => v
+            .access(real_path, VfsAccess::Exists)
+            .map_err(StoreError::Io),
+        None => {
+            use rustix::fs::{AtFlags, CWD, statat};
+            use rustix::io::Errno;
+            match statat(CWD, real_path, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(Errno::NOENT) => Ok(false),
+                Err(e) => Err(StoreError::Io(io::Error::from(e))),
+            }
+        }
+    }
+}
+
+/// Builds a fresh schema-v1 database under a unique temporary filename in
+/// `real_path`'s parent directory, checkpoints & closes it cleanly, and
+/// publishes it to `real_path` with `rename_noreplace` + `sync_dir`.
+///
+/// Never unlinks or modifies `real_path`. If another opener wins the race
+/// (`AlreadyExists`), removes only our own temp file and returns `Ok(())` so
+/// the caller opens the published database.
+fn publish_fresh_db(
+    real_path: &Path,
+    vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
+    initial_role: Role,
+) -> Result<(), StoreError> {
+    let parent = db_parent(real_path);
+    let fname = real_path.file_name().ok_or_else(|| {
+        StoreError::InvalidArgument(format!("DB path has no filename: {}", real_path.display()))
+    })?;
+
+    // Allocate a unique temporary file exclusively (`O_CREAT | O_EXCL`), trying
+    // the next sequence number on collision (e.g. reused PID after `kill -9`).
+    let (tmp_name, tmp_path) = create_exclusive_init_file(parent, fname, vfs_info)?;
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut tmp_conn = match match vfs_info {
+        Some((slot, _)) => {
+            let vpath = slot.virtual_path_for(&tmp_path)?;
+            Connection::open_with_flags_and_vfs(&vpath, flags, VFS_NAME)
+        }
+        None => Connection::open_with_flags(&tmp_path, flags),
+    } {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup_temp_db(&tmp_path, vfs_info.map(|(_, v)| v));
+            if path_exists_nofollow(real_path, vfs_info.map(|(_, v)| v)).unwrap_or(false) {
+                return Ok(());
+            }
+            return Err(map_sqlite_err(e));
+        }
+    };
+
+    let build_res = (|| -> Result<(), StoreError> {
+        apply_base_pragmas(&tmp_conn, vfs_info.is_none())?;
+        enable_wal_verified(&tmp_conn)?;
+        tmp_conn
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(map_sqlite_err)?;
+        init_schema_v1(&mut tmp_conn, initial_role).map_err(map_sqlite_err)?;
+        run_wal_checkpoint_truncate(&tmp_conn)?;
+        Ok(())
+    })();
+
+    if let Err(err) = build_res {
+        disable_ckpt_on_close(&tmp_conn);
+        drop(tmp_conn);
+        cleanup_temp_db(&tmp_path, vfs_info.map(|(_, v)| v));
+        if path_exists_nofollow(real_path, vfs_info.map(|(_, v)| v)).unwrap_or(false) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+
+    // Close cleanly (after `wal_checkpoint(TRUNCATE)`) so `-wal`/`-shm` are
+    // gone and `tmp_path` is completely self-contained before rename.
+    drop(tmp_conn);
+
+    let rename_res = match vfs_info {
+        Some((_, vfs)) => vfs.rename_noreplace(&tmp_path, real_path),
+        None => native_rename_noreplace(parent, &tmp_name, fname),
+    };
+    match rename_res {
+        Ok(()) => {
+            match vfs_info {
+                Some((_, vfs)) => vfs.sync_dir(parent).map_err(StoreError::Io)?,
+                None => native_sync_dir(parent).map_err(StoreError::Io)?,
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            cleanup_temp_db(&tmp_path, vfs_info.map(|(_, v)| v));
+            Ok(())
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && path_exists_nofollow(real_path, vfs_info.map(|(_, v)| v)).unwrap_or(false) =>
+        {
+            // Another opener already published `real_path` and swept leftovers.
+            cleanup_temp_db(&tmp_path, vfs_info.map(|(_, v)| v));
+            Ok(())
+        }
+        Err(e) => {
+            cleanup_temp_db(&tmp_path, vfs_info.map(|(_, v)| v));
+            Err(StoreError::Io(e))
+        }
+    }
+}
+
+fn create_exclusive_init_file(
+    parent: &Path,
+    fname: &std::ffi::OsStr,
+    vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
+) -> Result<(OsString, PathBuf), StoreError> {
+    // 1024 attempts easily outlives any leftover `.init-*` files from prior crashes.
+    for _ in 0..1024 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(fname);
+        match vfs_info {
+            Some((_, vfs)) => tmp_name.push(format!(".init-{}", vfs.next_init_id())),
+            None => {
+                let pid = std::process::id();
+                let seq = INIT_SEQ.fetch_add(1, Ordering::Relaxed);
+                tmp_name.push(format!(".init-{pid}-{seq}"));
+            }
+        }
+        let tmp_path = parent.join(&tmp_name);
+        let res = match vfs_info {
+            Some((_, vfs)) => vfs.open_file(&tmp_path, true, true, false).map(|_| ()),
+            None => native_create_exclusive(parent, &tmp_name),
+        };
+        match res {
+            Ok(()) => return Ok((tmp_name, tmp_path)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+    }
+    Err(StoreError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique database init temp file",
+    )))
+}
+
+fn native_create_exclusive(parent: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    #[cfg(target_os = "macos")]
+    let dir_flags = OFlags::RDONLY
+        | OFlags::DIRECTORY
+        | OFlags::NOFOLLOW
+        | OFlags::NOFOLLOW_ANY
+        | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "macos"))]
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let parent_fd = open(parent, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let _fd = openat(
+        &parent_fd,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn open_existing_connection(
+    real_path: &Path,
+    vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
+    rolling_back: Arc<AtomicBool>,
+) -> Result<ConnState, StoreError> {
+    // Open WITHOUT `SQLITE_OPEN_CREATE` and WITHOUT `SQLITE_OPEN_URI`.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut conn = match vfs_info {
+        Some((slot, _)) => {
+            Connection::open_with_flags_and_vfs(slot.virtual_path(), flags, VFS_NAME)
+        }
+        None => Connection::open_with_flags(real_path, flags),
+    }
+    .map_err(map_sqlite_err)?;
+
+    let wal_pages = Arc::new(AtomicU32::new(0));
+    let init_res = (|| -> Result<(), StoreError> {
+        apply_base_pragmas(&conn, vfs_info.is_none())?;
+
+        // Check `user_version` BEFORE switching to WAL or mutating the DB, so
+        // an unsupported newer or foreign (`user_version == 0`) database is
+        // never modified or deleted.
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(version));
+        }
+        if version == 0 {
+            return Err(StoreError::Sqlite(
+                "existing database has user_version 0 (uninitialized or foreign)".into(),
+            ));
+        }
+
+        enable_wal_verified(&conn)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(map_sqlite_err)?;
+        verify_existing_schema(&conn, map_sqlite_err)?;
+
+        // Checkpoint & truncate `-wal` on open: after an unclean shutdown or
+        // failed WAL fsync without power loss, this rewrites every recovered
+        // page into the main DB and truncates `-wal` to 0 bytes so subsequent
+        // appends can never sit behind writeback-lost bytes. On a cleanly
+        // closed DB this is an instant `(0, 0, 0)` no-op.
+        run_wal_checkpoint_truncate(&conn)?;
+
+        let wal_pages_hook = wal_pages.clone();
+        conn.wal_hook(Some(
+            move |_wal: &mut rusqlite::hooks::Wal, pages: c_int| {
+                wal_pages_hook.store(pages.max(0) as u32, Ordering::Relaxed);
+                Ok(())
+            },
+        ))
+        .map_err(map_sqlite_err)?;
+
+        let parent = db_parent(real_path);
+        // Now that `real_path` is open under its exclusive lock, sweep any
+        // leftover `.init-*` temp files from prior crashes (best-effort).
+        if let Some(fname) = real_path.file_name() {
+            sweep_leftover_init_files(parent, fname, vfs_info.map(|(_, v)| v));
+        }
+        match vfs_info {
+            Some((_, vfs)) => vfs.sync_dir(parent).map_err(StoreError::Io)?,
+            None => native_sync_dir(parent).map_err(StoreError::Io)?,
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = init_res {
+        disable_ckpt_on_close(&conn);
+        drop(conn);
+        return Err(err);
+    }
+
+    Ok(ConnState {
+        conn: Some(conn),
+        wal_pages,
+        rolling_back,
+    })
+}
+
+fn apply_base_pragmas(conn: &Connection, is_native: bool) -> Result<(), StoreError> {
+    // rusqlite installs a 5 s default busy_timeout; clear it so unexpected
+    // lock contention surfaces immediately as `StoreError::Locked`.
+    conn.busy_timeout(Duration::ZERO).map_err(map_sqlite_err)?;
+
+    // Identical pragma sequence on BOTH Native and Vfs. Disable SQLite's
+    // silent auto-checkpoint (`wal_autocheckpoint = 0`) so checkpoint errors
+    // are never swallowed inside `COMMIT`; `Store` runs checked checkpoints
+    // explicitly at `WAL_CHECKPOINT_PAGES`.
+    conn.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA synchronous = FULL;
+         PRAGMA wal_autocheckpoint = 0;",
+    )
+    .map_err(map_sqlite_err)?;
+
+    #[cfg(target_os = "macos")]
+    if is_native {
+        conn.execute_batch(
+            "PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;",
+        )
+        .map_err(map_sqlite_err)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = is_native;
+
+    Ok(())
+}
+
+fn enable_wal_verified(conn: &Connection) -> Result<(), StoreError> {
+    // Do NOT use `pragma_update_and_check` / `query_row` here: `OP_JournalMode`
+    // yields `"wal"` at `OP_ResultRow` *before* autocommit finishes at `OP_Halt`,
+    // so `query_row` drops the statement without checking `SQLITE_DONE` and
+    // swallows an I/O error during the rollback-journal commit that writes the
+    // WAL header. Step to `SQLITE_DONE` and finalize explicitly, then re-read.
+    let mut stmt = conn
+        .prepare("PRAGMA journal_mode = WAL;")
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    let mut journal_mode = String::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        journal_mode = row.get(0).map_err(map_sqlite_err)?;
+    }
+    drop(rows);
+    stmt.finalize().map_err(map_sqlite_err)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Sqlite(format!(
+            "failed to enable WAL mode, got {journal_mode:?}"
+        )));
+    }
+    let verified_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    if !verified_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Sqlite(format!(
+            "journal_mode did not persist as WAL, got {verified_mode:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn db_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn cleanup_temp_db(tmp_path: &Path, vfs: Option<&dyn VfsDisk>) {
+    let mut wal = tmp_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut journal = tmp_path.as_os_str().to_os_string();
+    journal.push("-journal");
+    let mut shm = tmp_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let targets = [
+        tmp_path.to_path_buf(),
+        PathBuf::from(wal),
+        PathBuf::from(journal),
+        PathBuf::from(shm),
+    ];
+    for p in &targets {
+        match vfs {
+            Some(v) => {
+                let _ = v.delete_file(p);
+            }
+            None => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Native SQLite cleanup removes only our own unique `.init-*` temp file"
+                )]
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn native_rename_noreplace(
+    parent: &Path,
+    from_name: &std::ffi::OsStr,
+    to_name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+
+    #[cfg(target_os = "macos")]
+    let dir_flags = OFlags::RDONLY
+        | OFlags::DIRECTORY
+        | OFlags::NOFOLLOW
+        | OFlags::NOFOLLOW_ANY
+        | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "macos"))]
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let parent_fd = open(parent, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+
+    #[cfg(target_os = "macos")]
+    let rflags = RenameFlags::EXCL;
+    #[cfg(not(target_os = "macos"))]
+    let rflags = RenameFlags::NOREPLACE;
+
+    match renameat_with(&parent_fd, from_name, &parent_fd, to_name, rflags) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem does not support atomic rename without replace (RENAME_NOREPLACE / RENAME_EXCL)",
+            ))
+        }
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+fn sweep_leftover_init_files(parent: &Path, fname: &std::ffi::OsStr, vfs: Option<&dyn VfsDisk>) {
+    let mut prefix = Vec::with_capacity(fname.as_bytes().len() + 7);
+    prefix.push(b'.');
+    prefix.extend_from_slice(fname.as_bytes());
+    prefix.extend_from_slice(b".init-");
+
+    match vfs {
+        Some(v) => {
+            if let Ok(names) = v.list_dir_names(parent) {
+                for name in names {
+                    if name.as_bytes().starts_with(&prefix) {
+                        let _ = v.delete_file(&parent.join(name));
+                    }
+                }
+            }
+        }
+        None =>
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Native SQLite sweeps leftover `.init-*` temp files under exclusive DB lock"
+            )]
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    if name.as_bytes().starts_with(&prefix) {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "Native SQLite removes leftover `.init-*` temp files under exclusive DB lock"
+                        )]
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    let mut result = None;
+    while let Some(r) = rows.next().map_err(map_sqlite_err)? {
+        let busy: i64 = r.get(0).map_err(map_sqlite_err)?;
+        let log: i64 = r.get(1).map_err(map_sqlite_err)?;
+        let checkpointed: i64 = r.get(2).map_err(map_sqlite_err)?;
+        result = Some((busy, log, checkpointed));
+    }
+    drop(rows);
+    stmt.finalize().map_err(map_sqlite_err)?;
+    let Some((busy, log, checkpointed)) = result else {
+        return Err(StoreError::Sqlite(
+            "wal_checkpoint(TRUNCATE) returned no row".into(),
+        ));
+    };
+    if busy != 0 {
+        return Err(StoreError::Sqlite(format!(
+            "wal_checkpoint(TRUNCATE) incomplete: busy={busy} log={log} checkpointed={checkpointed}"
+        )));
+    }
+    Ok(())
+}
+
+fn native_sync_dir(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    #[cfg(target_os = "macos")]
+    let flags = OFlags::RDONLY
+        | OFlags::DIRECTORY
+        | OFlags::NOFOLLOW
+        | OFlags::NOFOLLOW_ANY
+        | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "macos"))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let fd = open(dir, flags, Mode::empty()).map_err(io::Error::from)?;
+    #[cfg(target_os = "macos")]
+    {
+        match rustix::fs::fcntl_fullfsync(&fd) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {
+                rustix::fs::fsync(&fd).map_err(io::Error::from)
+            }
+            Err(e) => Err(io::Error::from(e)),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        rustix::fs::fsync(&fd).map_err(io::Error::from)
+    }
+}
+
+fn with_write_tx<T>(
+    conn: &mut Connection,
+    stop: &StopCheck<'_>,
+    rolling_back: &AtomicBool,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sqlite_err)?;
+    match f(&tx) {
+        Ok(val) => {
+            if let Err(err) = stop.check() {
+                rolling_back.store(true, Ordering::Release);
+                let rb = tx.rollback();
+                finish_rollback(rb, conn, rolling_back)?;
+                return Err(err);
+            }
+            match tx.commit() {
+                Ok(()) => Ok(val),
+                Err(e) => {
+                    if !conn.is_autocommit() {
+                        rolling_back.store(true, Ordering::Release);
+                        let rb = conn.execute_batch("ROLLBACK");
+                        rolling_back.store(false, Ordering::Release);
+                        if rb.is_err() || !conn.is_autocommit() {
+                            return Err(StoreError::Io(io::Error::other(format!(
+                                "commit failed ({e}) and rollback failed"
+                            ))));
+                        }
+                    }
+                    Err(map_sqlite_err(e))
+                }
+            }
+        }
+        Err(err) => {
+            rolling_back.store(true, Ordering::Release);
+            let rb = tx.rollback();
+            finish_rollback(rb, conn, rolling_back)?;
+            Err(err)
+        }
+    }
+}
+
+fn finish_rollback(
+    rb: rusqlite::Result<()>,
+    conn: &mut Connection,
+    rolling_back: &AtomicBool,
+) -> Result<(), StoreError> {
+    // SQLite may have already rolled back automatically on `SQLITE_INTERRUPT`
+    // or `SQLITE_FULL` (leaving `conn.is_autocommit() == true`), in which case
+    // `tx.rollback()` returns "cannot rollback - no transaction is active".
+    // If a transaction is STILL active (e.g. a one-shot `sqlite3_interrupt()`
+    // landed right as `tx.rollback()` started), retry `ROLLBACK` once with
+    // `rolling_back = true` (progress_handler suppressed) before poisoning.
+    let final_rb = match rb {
+        Ok(()) => Ok(()),
+        Err(_) if conn.is_autocommit() => Ok(()),
+        Err(_) => conn.execute_batch("ROLLBACK"),
+    };
+    rolling_back.store(false, Ordering::Release);
+    if let Err(e) = final_rb {
+        return Err(StoreError::Io(io::Error::other(format!(
+            "transaction rollback failed: {e}"
+        ))));
+    }
+    if !conn.is_autocommit() {
+        return Err(StoreError::Io(io::Error::other(
+            "connection remained in open transaction after rollback",
+        )));
+    }
+    Ok(())
+}
+
+fn run_on_conn<T>(
+    state: &mut ConnState,
+    poisoned: &AtomicBool,
+    mutating: bool,
+    vfs_opt: Option<&dyn VfsDisk>,
+    f: impl FnOnce(&mut Connection, &AtomicBool) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    if poisoned.load(Ordering::Acquire) {
+        return Err(StoreError::Poisoned);
+    }
+    let Some(conn) = state.conn.as_mut() else {
+        return Err(StoreError::Closed);
+    };
+    let mut res = f(conn, &state.rolling_back);
+
+    // Checked periodic WAL checkpoint (replaces SQLite's silent autocheckpoint).
+    // If cancellation arrives during this post-commit checkpoint, keep the
+    // already-committed `Ok(val)` — the transaction is durable in `-wal`.
+    if res.is_ok() && mutating && state.wal_pages.load(Ordering::Relaxed) >= WAL_CHECKPOINT_PAGES {
+        let ckpt_res = if vfs_opt.is_some_and(|v| v.checkpoint_should_cancel()) {
+            Err(StoreError::Cancelled)
+        } else {
+            run_wal_checkpoint_truncate(conn)
+        };
+        match ckpt_res {
+            Ok(()) => state.wal_pages.store(0, Ordering::Relaxed),
+            Err(StoreError::Cancelled) => {
+                // Keep `res = Ok(val)`; leave `wal_pages` nonzero so the next
+                // commit or `close()` retries the checkpoint.
+            }
+            Err(err) => res = Err(err),
+        }
+    }
+
+    // Never allow a connection to escape `run_on_conn` with an open transaction
+    // (e.g. from an interrupted or failed rollback): poison and drop immediately.
+    let leaked_tx = state.conn.as_ref().is_some_and(|c| !c.is_autocommit());
+    if leaked_tx {
+        poisoned.store(true, Ordering::Release);
+        if let Some(c) = state.conn.take() {
+            disable_ckpt_on_close(&c);
+            drop(c);
+        }
+        return Err(StoreError::Io(io::Error::other(
+            "connection left an open transaction after operation",
+        )));
+    }
+
+    if let Err(ref err) = res
+        && should_poison(err, mutating)
+    {
+        poisoned.store(true, Ordering::Release);
+        if let Some(c) = state.conn.take() {
+            disable_ckpt_on_close(&c);
+            drop(c);
+        }
+    }
+    res
+}
+
+fn close_conn(conn_slot: &mut Option<Connection>, poisoned: &AtomicBool) -> Result<(), StoreError> {
+    let Some(conn) = conn_slot.take() else {
+        return Ok(());
+    };
+    if poisoned.load(Ordering::Acquire) {
+        disable_ckpt_on_close(&conn);
+        drop(conn);
+        return Ok(());
+    }
+    match run_wal_checkpoint_truncate(&conn) {
+        Ok(()) => {
+            drop(conn);
+            Ok(())
+        }
+        Err(err) => {
+            disable_ckpt_on_close(&conn);
+            drop(conn);
+            Err(err)
+        }
+    }
+}
+
+fn should_poison(err: &StoreError, mutating: bool) -> bool {
+    match err {
+        StoreError::Cancelled | StoreError::InvalidArgument(_) | StoreError::Locked => false,
+        StoreError::Io(_) | StoreError::Poisoned => true,
+        StoreError::Sqlite(_) => mutating,
+        StoreError::UnsupportedSchema(_) | StoreError::Closed => false,
+    }
+}
+
+fn map_rename_err(err: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err
+        && ffi_err.code == ErrorCode::ConstraintViolation
+    {
+        return StoreError::InvalidArgument(format!("rename destination collides: {err}"));
+    }
+    map_sqlite_err(err)
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(ffi_err, ref msg) = err {
+        match ffi_err.code {
+            ErrorCode::OperationInterrupted => return StoreError::Cancelled,
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return StoreError::Locked,
+            ErrorCode::DiskFull => {
+                return StoreError::Io(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    msg.clone().unwrap_or_else(|| err.to_string()),
+                ));
+            }
+            ErrorCode::ReadOnly => {
+                return StoreError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    msg.clone().unwrap_or_else(|| err.to_string()),
+                ));
+            }
+            ErrorCode::SystemIoFailure | ErrorCode::CannotOpen => {
+                return StoreError::Io(io::Error::other(
+                    msg.clone().unwrap_or_else(|| err.to_string()),
+                ));
+            }
+            _ => {}
+        }
+    }
+    StoreError::Sqlite(err.to_string())
+}
+
+// ----------------------------------------------------------------------
+// SQL row & write helpers
+// ----------------------------------------------------------------------
+
+fn parse_db_path(raw: String) -> Result<NfcPath, StoreError> {
+    NfcPath::parse(raw).map_err(|e| StoreError::Sqlite(format!("corrupt path in database: {e}")))
+}
+
+fn parse_db_hash(bytes: &[u8]) -> Result<Hash, StoreError> {
+    Hash::from_slice(bytes)
+        .map_err(|e| StoreError::Sqlite(format!("corrupt hash in database: {e}")))
+}
+
+fn split_entry(kind: &EntryKind) -> (i64, Option<&[u8]>, Option<&str>, i64) {
+    match kind {
+        EntryKind::File { hash, exec } => (0, Some(hash.as_bytes()), None, i64::from(*exec)),
+        EntryKind::Folder => (1, None, None, 0),
+        EntryKind::Symlink { target } => (2, None, Some(target.as_str()), 0),
+    }
+}
+
+fn parse_entry(
+    kind: i64,
+    hash: Option<Vec<u8>>,
+    target: Option<String>,
+    exec: i64,
+) -> Result<EntryKind, StoreError> {
+    match kind {
+        0 => {
+            let bytes = hash.ok_or_else(|| StoreError::Sqlite("file row missing hash".into()))?;
+            Ok(EntryKind::File {
+                hash: parse_db_hash(&bytes)?,
+                exec: exec != 0,
+            })
+        }
+        1 => Ok(EntryKind::Folder),
+        2 => {
+            let target =
+                target.ok_or_else(|| StoreError::Sqlite("symlink row missing target".into()))?;
+            Ok(EntryKind::Symlink { target })
+        }
+        other => Err(StoreError::Sqlite(format!("invalid entry kind {other}"))),
+    }
+}
+
+fn row_to_path_row(r: &Row<'_>) -> rusqlite::Result<Result<PathRow, StoreError>> {
+    let path_s: String = r.get(0)?;
+    let kind_i: i64 = r.get(1)?;
+    let hash: Option<Vec<u8>> = r.get(2)?;
+    let target: Option<String> = r.get(3)?;
+    let exec: i64 = r.get(4)?;
+    let size_i: i64 = r.get(5)?;
+    let mtime_sec: i64 = r.get(6)?;
+    let mtime_nsec: i64 = r.get(7)?;
+    let inode_i: i64 = r.get(8)?;
+    let device_i: i64 = r.get(9)?;
+    let is_conflict_i: i64 = r.get(10)?;
+    let original_s: Option<String> = r.get(11)?;
+
+    Ok((|| {
+        Ok(PathRow {
+            path: parse_db_path(path_s)?,
+            kind: parse_entry(kind_i, hash, target, exec)?,
+            size: ordered_i64_to_u64(size_i, "size")?,
+            mtime: parts_to_system_time(mtime_sec, mtime_nsec)?,
+            inode: inode_i as u64,
+            device: device_i as u64,
+            is_conflict: is_conflict_i != 0,
+            original: original_s.map(parse_db_path).transpose()?,
+        })
+    })())
+}
+
+fn row_to_agreed(r: &Row<'_>) -> rusqlite::Result<Result<AgreedRow, StoreError>> {
+    let path_s: String = r.get(0)?;
+    let kind_i: i64 = r.get(1)?;
+    let hash: Option<Vec<u8>> = r.get(2)?;
+    let target: Option<String> = r.get(3)?;
+    let exec: i64 = r.get(4)?;
+    Ok((|| {
+        Ok(AgreedRow {
+            path: parse_db_path(path_s)?,
+            kind: parse_entry(kind_i, hash, target, exec)?,
+        })
+    })())
+}
+
+fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+    let id: i64 = r.get(0)?;
+    let op_s: String = r.get(1)?;
+    let path_s: String = r.get(2)?;
+    let stage_path: String = r.get(3)?;
+    let stage_inode_i: i64 = r.get(4)?;
+    let parent_was_ro_i: i64 = r.get(5)?;
+    let exp_kind: Option<i64> = r.get(6)?;
+    let exp_hash: Option<Vec<u8>> = r.get(7)?;
+    let exp_target: Option<String> = r.get(8)?;
+    let exp_exec: Option<i64> = r.get(9)?;
+    let new_kind: Option<i64> = r.get(10)?;
+    let new_hash: Option<Vec<u8>> = r.get(11)?;
+    let new_target: Option<String> = r.get(12)?;
+    let new_exec: Option<i64> = r.get(13)?;
+    let acc_outpost: Option<String> = r.get(14)?;
+    let acc_op_id: Option<i64> = r.get(15)?;
+
+    Ok((|| {
+        let expected = match exp_kind {
+            Some(k) => Some(parse_entry(k, exp_hash, exp_target, exp_exec.unwrap_or(0))?),
+            None => None,
+        };
+        let new_entry = match new_kind {
+            Some(k) => Some(parse_entry(k, new_hash, new_target, new_exec.unwrap_or(0))?),
+            None => None,
+        };
+        let accepted = match (acc_outpost, acc_op_id) {
+            (Some(o), Some(id_i)) => Some((o, ordered_i64_to_u64(id_i, "accepted_op_id")?)),
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::Sqlite(
+                    "intent has partial accepted_outpost/accepted_op_id".into(),
+                ));
+            }
+        };
+        Ok(Intent {
+            id,
+            op: IntentOp::from_str(&op_s)?,
+            path: parse_db_path(path_s)?,
+            stage_path,
+            stage_inode: stage_inode_i as u64,
+            parent_was_ro: parent_was_ro_i != 0,
+            expected,
+            new_entry,
+            accepted,
+        })
+    })())
+}
+
+fn row_to_accepted(r: &Row<'_>) -> rusqlite::Result<Result<AcceptedOp, StoreError>> {
+    let outpost: String = r.get(0)?;
+    let op_id_i: i64 = r.get(1)?;
+    let path_s: String = r.get(2)?;
+    let kind_opt: Option<i64> = r.get(3)?;
+    let hash: Option<Vec<u8>> = r.get(4)?;
+    let target: Option<String> = r.get(5)?;
+    let exec: i64 = r.get(6)?;
+    Ok((|| {
+        let kind = match kind_opt {
+            Some(k) => Some(parse_entry(k, hash, target, exec)?),
+            None => None,
+        };
+        Ok(AcceptedOp {
+            outpost,
+            op_id: ordered_i64_to_u64(op_id_i, "op_id")?,
+            path: parse_db_path(path_s)?,
+            kind,
+        })
+    })())
+}
+
+fn collect_rows<T>(
+    rows: impl Iterator<Item = rusqlite::Result<Result<T, StoreError>>>,
+) -> Result<Vec<T>, StoreError> {
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(map_sqlite_err)??);
+    }
+    Ok(out)
+}
+
+fn query_all_paths(conn: &Connection) -> Result<Vec<PathRow>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, kind, hash, target, exec, size, mtime_sec, mtime_nsec,
+                    inode, device, is_conflict, original
+             FROM paths ORDER BY path ASC",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], row_to_path_row)
+        .map_err(map_sqlite_err)?;
+    collect_rows(rows)
+}
+
+fn upsert_path(conn: &Connection, row: &PathRow) -> Result<(), StoreError> {
+    let (kind, hash, target, exec) = split_entry(&row.kind);
+    let size = u64_to_ordered_i64(row.size, "size")?;
+    let (mtime_sec, mtime_nsec) = system_time_to_parts(row.mtime)?;
+    let inode = row.inode as i64;
+    let device = row.device as i64;
+    let is_conflict = i64::from(row.is_conflict);
+    let original = row.original.as_ref().map(NfcPath::as_str);
+
+    conn.execute(
+        "INSERT INTO paths (
+            path, kind, hash, target, exec, size, mtime_sec, mtime_nsec,
+            inode, device, is_conflict, original
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(path) DO UPDATE SET
+            kind = excluded.kind,
+            hash = excluded.hash,
+            target = excluded.target,
+            exec = excluded.exec,
+            size = excluded.size,
+            mtime_sec = excluded.mtime_sec,
+            mtime_nsec = excluded.mtime_nsec,
+            inode = excluded.inode,
+            device = excluded.device,
+            is_conflict = excluded.is_conflict,
+            original = excluded.original",
+        params![
+            row.path.as_str(),
+            kind,
+            hash,
+            target,
+            exec,
+            size,
+            mtime_sec,
+            mtime_nsec,
+            inode,
+            device,
+            is_conflict,
+            original,
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+fn upsert_agreed(conn: &Connection, row: &AgreedRow) -> Result<(), StoreError> {
+    let (kind, hash, target, exec) = split_entry(&row.kind);
+    conn.execute(
+        "INSERT INTO agreed (path, kind, hash, target, exec)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET
+            kind = excluded.kind,
+            hash = excluded.hash,
+            target = excluded.target,
+            exec = excluded.exec",
+        params![row.path.as_str(), kind, hash, target, exec],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+fn upsert_accepted(conn: &Connection, op: &AcceptedOp, keep_last: usize) -> Result<(), StoreError> {
+    let op_id = u64_to_ordered_i64(op.op_id, "op_id")?;
+    let (kind, hash, target, exec) = match &op.kind {
+        Some(k) => {
+            let (ki, h, t, e) = split_entry(k);
+            (Some(ki), h, t, e)
+        }
+        None => (None, None, None, 0),
+    };
+    let next_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM accepted WHERE outpost = ?1",
+            [&op.outpost],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    conn.execute(
+        "INSERT INTO accepted (outpost, op_id, seq, path, kind, hash, target, exec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(outpost, op_id) DO UPDATE SET
+            seq = excluded.seq,
+            path = excluded.path,
+            kind = excluded.kind,
+            hash = excluded.hash,
+            target = excluded.target,
+            exec = excluded.exec",
+        params![
+            op.outpost,
+            op_id,
+            next_seq,
+            op.path.as_str(),
+            kind,
+            hash,
+            target,
+            exec
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+
+    let keep_i64 = i64::try_from(keep_last)
+        .map_err(|_| StoreError::InvalidArgument("keep_last exceeds i64::MAX".into()))?;
+    conn.execute(
+        "DELETE FROM accepted
+         WHERE outpost = ?1
+           AND op_id NOT IN (
+               SELECT op_id FROM accepted
+               WHERE outpost = ?1
+               ORDER BY seq DESC
+               LIMIT ?2
+           )",
+        params![op.outpost, keep_i64],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+fn read_meta(conn: &Connection) -> Result<FolderMeta, StoreError> {
+    let (role_s, term, counter_i, agreed_term, agreed_counter_i): (
+        String,
+        String,
+        i64,
+        String,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT role, term, counter, agreed_term, agreed_counter
+             FROM meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(map_sqlite_err)?;
+
+    let mut stmt = conn
+        .prepare("SELECT term, end_counter FROM follows ORDER BY seq ASC")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let t: String = r.get(0)?;
+            let c: i64 = r.get(1)?;
+            Ok((t, c))
+        })
+        .map_err(map_sqlite_err)?;
+    let mut follows = Vec::new();
+    for item in rows {
+        let (t, c) = item.map_err(map_sqlite_err)?;
+        follows.push((t, ordered_i64_to_u64(c, "follows.end_counter")?));
+    }
+
+    Ok(FolderMeta {
+        role: Role::from_str(&role_s)?,
+        term,
+        counter: ordered_i64_to_u64(counter_i, "counter")?,
+        follows,
+        agreed_term,
+        agreed_counter: ordered_i64_to_u64(agreed_counter_i, "agreed_counter")?,
+    })
+}
+
+fn read_counter(conn: &Connection) -> Result<u64, StoreError> {
+    let c: i64 = conn
+        .query_row("SELECT counter FROM meta WHERE id = 1", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    ordered_i64_to_u64(c, "counter")
+}
+
+fn bump_meta_counter(conn: &Connection) -> Result<u64, StoreError> {
+    let cur = read_counter(conn)?;
+    let next = cur
+        .checked_add(1)
+        .ok_or_else(|| StoreError::InvalidArgument("counter overflow".into()))?;
+    let next_i64 = u64_to_ordered_i64(next, "counter")?;
+    conn.execute("UPDATE meta SET counter = ?1 WHERE id = 1", [next_i64])
+        .map_err(map_sqlite_err)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn native_open_connection_sets_effective_durability_pragmas() {
+        let tmp = TempDir::new().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "unit test canonicalizes TempDir")]
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let db = root.join("pragmas.db");
+        let state = open_connection(&db, None, Role::Home, Arc::new(AtomicBool::new(false)))
+            .expect("open_connection");
+        let conn = state.conn.as_ref().unwrap();
+
+        let jm: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(jm.to_ascii_lowercase(), "wal");
+
+        let lm: String = conn
+            .pragma_query_value(None, "locking_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(lm.to_ascii_lowercase(), "exclusive");
+
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2, "synchronous must be FULL (2)");
+
+        let temp: i64 = conn
+            .pragma_query_value(None, "temp_store", |r| r.get(0))
+            .unwrap();
+        assert_eq!(temp, 2, "temp_store must be MEMORY (2)");
+
+        let fk: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1, "foreign_keys must be ON (1)");
+
+        let auto_ckpt: i64 = conn
+            .pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_ckpt, 0, "wal_autocheckpoint must be disabled (0)");
+
+        let busy_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, 0, "busy_timeout must be 0");
+
+        #[cfg(target_os = "macos")]
+        {
+            let fullfsync: i64 = conn
+                .pragma_query_value(None, "fullfsync", |r| r.get(0))
+                .unwrap();
+            let ckpt_fullfsync: i64 = conn
+                .pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0))
+                .unwrap();
+            assert_eq!(fullfsync, 1);
+            assert_eq!(ckpt_fullfsync, 1);
+        }
+    }
+
+    /// Deterministic point-based cancellation tests (zero wall-clock spinning):
+    /// 1. Before the call
+    /// 2. Inside a statement (via SQLite `update_hook` on row 5)
+    /// 3. At `COMMIT` (via SQLite `commit_hook`)
+    /// 4. During the post-commit WAL checkpoint (proves committed `Ok` is kept,
+    ///    never converted to `Cancelled`)
+    #[test]
+    fn deterministic_cancel_before_statement_commit_and_checkpoint() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::UNIX_EPOCH;
+
+        let tmp = TempDir::new().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "unit test canonicalizes TempDir")]
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+
+        let make_row = |i: usize| PathRow {
+            path: NfcPath::parse(format!("p/f-{i:04}")).unwrap(),
+            kind: EntryKind::File {
+                hash: Hash([(i % 251) as u8; 32]),
+                exec: false,
+            },
+            size: i as u64,
+            mtime: UNIX_EPOCH,
+            inode: i as u64,
+            device: 1,
+            is_conflict: false,
+            original: None,
+        };
+
+        let install_progress =
+            |conn: &mut Connection, cancel: &CancellationToken, rb: &Arc<AtomicBool>| {
+                let c = cancel.clone();
+                let r = rb.clone();
+                conn.progress_handler(
+                    1,
+                    Some(move || !r.load(Ordering::Acquire) && c.is_cancelled()),
+                )
+                .unwrap();
+            };
+
+        // 1. Cancel BEFORE the call.
+        {
+            let db = root.join("c_before.db");
+            let rb = Arc::new(AtomicBool::new(false));
+            let mut st = open_connection(&db, None, Role::Home, rb.clone()).unwrap();
+            let cancel = CancellationToken::new();
+            let shutdown = AtomicBool::new(false);
+            let poisoned = AtomicBool::new(false);
+            install_progress(st.conn.as_mut().unwrap(), &cancel, &rb);
+            cancel.cancel();
+            let stop = StopCheck {
+                cancel: &cancel,
+                shutdown: &shutdown,
+            };
+            let res = run_on_conn(&mut st, &poisoned, true, None, |conn, rb| {
+                with_write_tx(conn, &stop, rb, |tx| {
+                    stop.check()?;
+                    upsert_path(tx, &make_row(0))?;
+                    bump_meta_counter(tx)
+                })
+            });
+            assert!(matches!(res, Err(StoreError::Cancelled)));
+            assert!(!poisoned.load(Ordering::Acquire));
+            assert!(st.conn.as_ref().unwrap().is_autocommit());
+            st.conn
+                .as_mut()
+                .unwrap()
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            close_conn(&mut st.conn, &poisoned).unwrap();
+        }
+
+        // 2. Cancel INSIDE a statement (update_hook cancels on 5th row of a 20-row batch).
+        {
+            let db = root.join("c_stmt.db");
+            let rb = Arc::new(AtomicBool::new(false));
+            let mut st = open_connection(&db, None, Role::Home, rb.clone()).unwrap();
+            let cancel = CancellationToken::new();
+            let shutdown = AtomicBool::new(false);
+            let poisoned = AtomicBool::new(false);
+            install_progress(st.conn.as_mut().unwrap(), &cancel, &rb);
+            let seen = Arc::new(AtomicUsize::new(0));
+            let seen_hook = seen.clone();
+            let cancel_hook = cancel.clone();
+            st.conn
+                .as_mut()
+                .unwrap()
+                .update_hook(Some(
+                    move |_action: rusqlite::hooks::Action,
+                          _db: &str,
+                          _table: &str,
+                          _rowid: i64| {
+                        if seen_hook.fetch_add(1, Ordering::Relaxed) + 1 == 5 {
+                            cancel_hook.cancel();
+                        }
+                    },
+                ))
+                .unwrap();
+            let stop = StopCheck {
+                cancel: &cancel,
+                shutdown: &shutdown,
+            };
+            let rows: Vec<PathRow> = (0..20).map(&make_row).collect();
+            let res = run_on_conn(&mut st, &poisoned, true, None, |conn, rb| {
+                with_write_tx(conn, &stop, rb, |tx| {
+                    for r in &rows {
+                        stop.check()?;
+                        upsert_path(tx, r)?;
+                    }
+                    bump_meta_counter(tx)
+                })
+            });
+            assert!(matches!(res, Err(StoreError::Cancelled)));
+            assert!(!poisoned.load(Ordering::Acquire));
+            assert!(st.conn.as_ref().unwrap().is_autocommit());
+            // Disable cancel before reading back / closing (Store::close bypasses progress_handler).
+            st.conn
+                .as_mut()
+                .unwrap()
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert_eq!(query_all_paths(st.conn.as_ref().unwrap()).unwrap().len(), 0);
+            close_conn(&mut st.conn, &poisoned).unwrap();
+        }
+
+        // 3. Cancel AT COMMIT (commit_hook cancels and aborts commit cleanly).
+        {
+            let db = root.join("c_commit.db");
+            let rb = Arc::new(AtomicBool::new(false));
+            let mut st = open_connection(&db, None, Role::Home, rb.clone()).unwrap();
+            let cancel = CancellationToken::new();
+            let shutdown = AtomicBool::new(false);
+            let poisoned = AtomicBool::new(false);
+            install_progress(st.conn.as_mut().unwrap(), &cancel, &rb);
+            let cancel_hook = cancel.clone();
+            st.conn
+                .as_mut()
+                .unwrap()
+                .commit_hook(Some(move || {
+                    cancel_hook.cancel();
+                    true // abort commit -> SQLITE_CONSTRAINT_COMMITHOOK / rollback
+                }))
+                .unwrap();
+            let stop = StopCheck {
+                cancel: &cancel,
+                shutdown: &shutdown,
+            };
+            let res = run_on_conn(&mut st, &poisoned, true, None, |conn, rb| {
+                with_write_tx(conn, &stop, rb, |tx| {
+                    upsert_path(tx, &make_row(1))?;
+                    bump_meta_counter(tx)
+                })
+            });
+            assert!(res.is_err());
+            assert!(st.conn.as_ref().is_none_or(|c| c.is_autocommit()));
+            if let Some(c) = st.conn.as_mut() {
+                c.progress_handler(0, None::<fn() -> bool>).unwrap();
+                assert_eq!(query_all_paths(c).unwrap().len(), 0);
+            }
+            close_conn(&mut st.conn, &poisoned).unwrap();
+        }
+
+        // 4. Cancel DURING POST-COMMIT CHECKPOINT: commit succeeds durably in
+        //    `-wal`, `wal_hook` sees >= WAL_CHECKPOINT_PAGES and fires `cancel`
+        //    right before `run_wal_checkpoint_truncate` runs -> `run_on_conn`
+        //    MUST return `Ok(counter)` (NOT `Cancelled`) with all rows intact!
+        {
+            let db = root.join("c_ckpt.db");
+            let rb = Arc::new(AtomicBool::new(false));
+            let mut st = open_connection(&db, None, Role::Home, rb.clone()).unwrap();
+            let cancel = CancellationToken::new();
+            let shutdown = AtomicBool::new(false);
+            let poisoned = AtomicBool::new(false);
+            install_progress(st.conn.as_mut().unwrap(), &cancel, &rb);
+
+            // Force post-commit checkpoint to trigger on this commit, and
+            // cancel inside wal_hook right after commit finishes.
+            let wal_pages = st.wal_pages.clone();
+            let cancel_wal = cancel.clone();
+            st.conn
+                .as_mut()
+                .unwrap()
+                .wal_hook(Some(
+                    move |_wal: &mut rusqlite::hooks::Wal, _pages: c_int| {
+                        wal_pages.store(WAL_CHECKPOINT_PAGES, Ordering::Relaxed);
+                        cancel_wal.cancel();
+                        Ok(())
+                    },
+                ))
+                .unwrap();
+
+            let stop = StopCheck {
+                cancel: &cancel,
+                shutdown: &shutdown,
+            };
+            let rows: Vec<PathRow> = (0..100).map(&make_row).collect();
+            let res = run_on_conn(&mut st, &poisoned, true, None, |conn, rb| {
+                with_write_tx(conn, &stop, rb, |tx| {
+                    for r in &rows {
+                        upsert_path(tx, r)?;
+                    }
+                    bump_meta_counter(tx)
+                })
+            });
+            assert_eq!(
+                res.expect("cancel during post-commit checkpoint must keep committed Ok"),
+                1
+            );
+            assert!(!poisoned.load(Ordering::Acquire));
+            st.conn
+                .as_mut()
+                .unwrap()
+                .progress_handler(0, None::<fn() -> bool>)
+                .unwrap();
+            assert_eq!(
+                query_all_paths(st.conn.as_ref().unwrap()).unwrap().len(),
+                100
+            );
+            close_conn(&mut st.conn, &poisoned).unwrap();
+        }
+    }
+}

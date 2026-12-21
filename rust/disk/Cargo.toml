@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+attnsync-store.workspace = true
 notify.workspace = true
 rustix.workspace = true
 tokio = { workspace = true, features = ["sync"] }

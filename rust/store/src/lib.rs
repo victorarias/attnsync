@@ -1,0 +1,22 @@
+//! Per-folder SQLite store for attnsync (`paths`, `agreed`, `meta`, `intents`,
+//! `accepted` — schema v1).
+//!
+//! Production runs SQLite's native OS VFS on one dedicated OS thread per folder
+//! ([`DbBackend::Native`]). The simulation runs SQLite inline on its single
+//! runtime thread through a minimal VFS (`sqlite3_io_methods.iVersion = 1`)
+//! backed by [`VfsDisk`] ([`DbBackend::Vfs`]), so every database write, sync,
+//! truncate, and delete goes through the simulation's crash, torn-write, and
+//! power-loss faults.
+
+mod schema;
+mod store;
+mod types;
+mod vfs;
+
+pub use schema::CURRENT_SCHEMA_VERSION;
+pub use store::Store;
+pub use types::{
+    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, EntryKind, FolderMeta, FollowsUpdate, Hash,
+    Intent, IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, StoreError,
+};
+pub use vfs::{DbBackend, VfsAccess, VfsDisk, VfsFile};

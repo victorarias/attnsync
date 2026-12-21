@@ -1,0 +1,1067 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "real-disk Store integration tests use tokio::test, threads, and inspect fixture files"
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, UNIX_EPOCH};
+
+use attnsync_store::{
+    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, DbBackend, EntryKind, FollowsUpdate, Hash,
+    IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, Store, StoreError,
+};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+/// Canonicalizes `TempDir` once (matching `Disk::resolve_root`) so macOS's
+/// `/var -> /private/var` symlink never trips `SQLITE_OPEN_NOFOLLOW`.
+fn temp_root() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let canon = std::fs::canonicalize(tmp.path()).unwrap();
+    (tmp, canon)
+}
+
+fn hash_byte(b: u8) -> Hash {
+    Hash([b; 32])
+}
+
+fn sample_file(path: &str, h: u8, exec: bool, size: u64, mtime: std::time::SystemTime) -> PathRow {
+    PathRow {
+        path: NfcPath::parse(path).unwrap(),
+        kind: EntryKind::File {
+            hash: hash_byte(h),
+            exec,
+        },
+        size,
+        mtime,
+        inode: 0x8000_0000_0000_0000 | u64::from(h), // exercises high-bit inode bitcast
+        device: 0xF000_0000_0000_0000 | u64::from(h),
+        is_conflict: false,
+        original: None,
+    }
+}
+
+async fn poll_once_drop<F: std::future::Future>(f: F) -> bool {
+    tokio::select! {
+        biased;
+        _ = f => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+async fn populate_fixture(db_path: &Path) {
+    let cancel = CancellationToken::new();
+    let store = Store::open(db_path, DbBackend::Native, Role::Home, cancel)
+        .await
+        .expect("open fixture store");
+
+    store
+        .transition_meta(
+            Role::Home,
+            "term-alpha".into(),
+            FollowsUpdate::AdoptChain(vec![("term-zero".into(), 12)]),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let pre_1970 = UNIX_EPOCH - Duration::new(0, 500_000_000);
+    let post_2025 = UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_789);
+
+    let file_row = sample_file("notes/café.md", 0x11, true, 128, pre_1970);
+    let dir_row = PathRow {
+        path: NfcPath::parse("notes").unwrap(),
+        kind: EntryKind::Folder,
+        size: 0,
+        mtime: post_2025,
+        inode: 101,
+        device: 7,
+        is_conflict: false,
+        original: None,
+    };
+    let link_row = PathRow {
+        path: NfcPath::parse("notes/latest").unwrap(),
+        kind: EntryKind::Symlink {
+            target: "café.md".into(),
+        },
+        size: 0,
+        mtime: post_2025,
+        inode: 102,
+        device: 7,
+        is_conflict: false,
+        original: None,
+    };
+    let conflict_row = PathRow {
+        path: NfcPath::parse("notes/café.sync-conflict-mac-11111111.md").unwrap(),
+        kind: EntryKind::File {
+            hash: hash_byte(0x22),
+            exec: false,
+        },
+        size: 64,
+        mtime: post_2025,
+        inode: 103,
+        device: 7,
+        is_conflict: true,
+        original: Some(NfcPath::parse("notes/café.md").unwrap()),
+    };
+
+    let c = store
+        .apply_scan_batch(
+            vec![dir_row, file_row, link_row, conflict_row],
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c, 1);
+
+    store
+        .record_agreed_batch(
+            vec![AgreedRow {
+                path: NfcPath::parse("notes/café.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(0x11),
+                    exec: true,
+                },
+            }],
+            vec![],
+            AgreedStamp {
+                term: "term-alpha".into(),
+                counter: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Complete one intent to seed the `accepted` table, then insert one live
+    // intent so all 6 tables in the fixture have representative rows.
+    let done_id = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Create,
+            path: NfcPath::parse("notes/added.txt").unwrap(),
+            stage_path: "stage-done".into(),
+            stage_inode: 555,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: Some(EntryKind::File {
+                hash: hash_byte(0x33),
+                exec: false,
+            }),
+            accepted: Some(("outpost-a".into(), 7)),
+        })
+        .await
+        .unwrap();
+    store
+        .complete_intent(
+            done_id,
+            None,
+            None,
+            None,
+            Some((
+                AcceptedOp {
+                    outpost: "outpost-a".into(),
+                    op_id: 7,
+                    path: NfcPath::parse("notes/added.txt").unwrap(),
+                    kind: Some(EntryKind::File {
+                        hash: hash_byte(0x33),
+                        exec: false,
+                    }),
+                },
+                10,
+            )),
+            false,
+        )
+        .await
+        .unwrap();
+
+    store
+        .insert_intent(NewIntent {
+            op: IntentOp::Replace,
+            path: NfcPath::parse("notes/café.md").unwrap(),
+            stage_path: "stage-pending".into(),
+            stage_inode: 0x9000_0000_0000_0001,
+            parent_was_ro: true,
+            expected: Some(EntryKind::File {
+                hash: hash_byte(0x11),
+                exec: true,
+            }),
+            new_entry: Some(EntryKind::File {
+                hash: hash_byte(0x44),
+                exec: false,
+            }),
+            accepted: Some(("outpost-a".into(), 8)),
+        })
+        .await
+        .unwrap();
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run once manually to regenerate tests/fixtures/schema_v1.db"]
+async fn generate_schema_v1_fixture() {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let dst = fixture_dir.join("schema_v1.db");
+    let _ = std::fs::remove_file(&dst);
+    populate_fixture(&dst).await;
+    let _ = std::fs::remove_file(fixture_dir.join("schema_v1.db-wal"));
+    let _ = std::fs::remove_file(fixture_dir.join("schema_v1.db-shm"));
+}
+
+#[tokio::test]
+async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
+    let (_tmp, root) = temp_root();
+    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/schema_v1.db");
+    let db_path = root.join("schema_v1.db");
+    std::fs::copy(&fixture_src, &db_path).expect("schema_v1.db fixture must exist");
+
+    // Passing Role::Outpost must NOT overwrite the existing DB's Role::Home.
+    let store = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Outpost,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("open schema_v1 fixture");
+
+    let (meta, paths) = store.snapshot().await.unwrap();
+    assert_eq!(meta.role, Role::Home);
+    assert_eq!(meta.term, "term-alpha");
+    assert_eq!(meta.counter, 1);
+    assert_eq!(meta.follows, vec![("term-zero".to_owned(), 12)]);
+    assert_eq!(meta.agreed_term, "term-alpha");
+    assert_eq!(meta.agreed_counter, 1);
+
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[0].path.as_str(), "notes");
+    assert_eq!(paths[0].kind, EntryKind::Folder);
+    assert_eq!(paths[1].path.as_str(), "notes/café.md");
+    assert_eq!(
+        paths[1].kind,
+        EntryKind::File {
+            hash: hash_byte(0x11),
+            exec: true,
+        }
+    );
+    assert_eq!(paths[1].mtime, UNIX_EPOCH - Duration::new(0, 500_000_000));
+    assert_eq!(paths[1].inode, 0x8000_0000_0000_0011);
+    assert_eq!(paths[1].device, 0xF000_0000_0000_0011);
+
+    assert_eq!(
+        paths[2].path.as_str(),
+        "notes/café.sync-conflict-mac-11111111.md"
+    );
+    assert!(paths[2].is_conflict);
+    assert_eq!(
+        paths[2].original.as_ref().map(NfcPath::as_str),
+        Some("notes/café.md")
+    );
+    assert_eq!(paths[3].path.as_str(), "notes/latest");
+    assert_eq!(
+        paths[3].kind,
+        EntryKind::Symlink {
+            target: "café.md".into(),
+        }
+    );
+
+    let agreed = store.list_agreed().await.unwrap();
+    assert_eq!(agreed.len(), 1);
+    assert_eq!(agreed[0].path.as_str(), "notes/café.md");
+
+    let intents = store.list_intents().await.unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].op, IntentOp::Replace);
+    assert_eq!(intents[0].stage_path, "stage-pending");
+    assert_eq!(intents[0].stage_inode, 0x9000_0000_0000_0001);
+    assert!(intents[0].parent_was_ro);
+    assert_eq!(intents[0].accepted, Some(("outpost-a".into(), 8)));
+
+    let accepted = store.list_accepted("outpost-a", &[7, 99]).await.unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].op_id, 7);
+    assert_eq!(accepted[0].path.as_str(), "notes/added.txt");
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_and_foreign_databases_fail_without_modifying_or_deleting() {
+    let (_tmp, root) = temp_root();
+
+    // 1. Future schema version (user_version = 99).
+    let future_db = root.join("future.db");
+    {
+        let conn = rusqlite::Connection::open(&future_db).unwrap();
+        conn.pragma_update(None, "user_version", 99u32).unwrap();
+    }
+    let before = std::fs::read(&future_db).unwrap();
+    let err = Store::open(
+        &future_db,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("must reject future schema");
+    assert!(matches!(err, StoreError::UnsupportedSchema(99)), "{err:?}");
+    assert_eq!(before, std::fs::read(&future_db).unwrap());
+
+    // 2. Foreign SQLite file with user_version = 0 (held by an active reader).
+    let locked_foreign = root.join("foreign-locked.db");
+    let reader = rusqlite::Connection::open(&locked_foreign).unwrap();
+    reader
+        .execute_batch("CREATE TABLE notes(x); INSERT INTO notes VALUES (1),(2); BEGIN;")
+        .unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+        .unwrap();
+    let err = Store::open(
+        &locked_foreign,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("must refuse foreign locked DB");
+    assert!(matches!(err, StoreError::Locked | StoreError::Sqlite(_)));
+    assert!(locked_foreign.exists(), "open must NEVER unlink foreign DB");
+    drop(reader);
+
+    // 3. Foreign SQLite file with user_version = 0 and a conflicting `meta` table.
+    let table_foreign = root.join("foreign-table.db");
+    {
+        let c = rusqlite::Connection::open(&table_foreign).unwrap();
+        c.execute_batch("CREATE TABLE meta(x); INSERT INTO meta VALUES (1);")
+            .unwrap();
+    }
+    let before_foreign = std::fs::read(&table_foreign).unwrap();
+    let err = Store::open(
+        &table_foreign,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("must refuse user_version=0 foreign DB");
+    assert!(matches!(err, StoreError::Sqlite(_)), "{err:?}");
+    assert_eq!(
+        before_foreign,
+        std::fs::read(&table_foreign).unwrap(),
+        "open must never modify or delete foreign user_version=0 DB"
+    );
+}
+
+#[test]
+fn concurrent_openers_and_dropped_open_never_lose_acknowledged_commit() {
+    let (_tmp, root) = temp_root();
+
+    // 1. Three concurrent openers racing on fresh DB creation (8 rounds).
+    for i in 0..8usize {
+        let db = root.join(format!("race-{i}.db"));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..3usize)
+            .map(|t| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        barrier.wait();
+                        match Store::open(
+                            &db,
+                            DbBackend::Native,
+                            Role::Home,
+                            CancellationToken::new(),
+                        )
+                        .await
+                        {
+                            Ok(s) => {
+                                let c = s
+                                    .apply_scan_batch(
+                                        vec![sample_file(
+                                            &format!("t{t}.txt"),
+                                            t as u8 + 1,
+                                            false,
+                                            1,
+                                            UNIX_EPOCH,
+                                        )],
+                                        vec![],
+                                        true,
+                                    )
+                                    .await;
+                                let cl = s.close().await;
+                                Ok((c.is_ok(), cl.is_ok()))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let wins = results
+            .iter()
+            .filter(|r| matches!(r, Ok((true, true))))
+            .count();
+        if wins > 0 {
+            assert!(db.exists(), "DB vanished after concurrent open round {i}");
+            let c = rusqlite::Connection::open(&db).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM paths", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n as usize, wins, "lost acknowledged commit on round {i}");
+        }
+    }
+
+    // 2. Dropped `Store::open` future followed by a single open attempt (no
+    //    Locked spin-loop): if open succeeds and commits, the commit is never
+    //    lost.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for i in 0..8usize {
+        let db = root.join(format!("reopen-{i}.db"));
+        rt.block_on(async {
+            let _ = poll_once_drop(Store::open(
+                &db,
+                DbBackend::Native,
+                Role::Home,
+                CancellationToken::new(),
+            ))
+            .await;
+            match Store::open(&db, DbBackend::Native, Role::Home, CancellationToken::new()).await {
+                Ok(s) => {
+                    s.apply_scan_batch(
+                        vec![sample_file("keep.txt", 1, false, 1, UNIX_EPOCH)],
+                        vec![],
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                    s.close().await.unwrap();
+                    assert!(db.exists(), "DB vanished after dropped open on round {i}");
+                    let c = rusqlite::Connection::open(&db).unwrap();
+                    let n: i64 = c
+                        .query_row("SELECT COUNT(*) FROM paths", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(n, 1, "lost commit after dropped open on round {i}");
+                }
+                Err(StoreError::Locked) => {}
+                Err(e) => panic!("unexpected reopen err on round {i}: {e:?}"),
+            }
+        });
+    }
+
+    // 3. Pre-existing leftover `.init-*` files (e.g. from prior crashes or PID
+    //    reuse) never fail `Store::open` and are swept once open under lock.
+    let sweep_db = root.join("sweep.db");
+    let pid = std::process::id();
+    for seq in 0..10u64 {
+        std::fs::write(root.join(format!(".sweep.db.init-{pid}-{seq}")), b"stale").unwrap();
+    }
+    std::fs::write(root.join(".sweep.db.init-99999-0"), b"stale").unwrap();
+    rt.block_on(async {
+        let s = Store::open(
+            &sweep_db,
+            DbBackend::Native,
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("open must skip colliding .init-* files");
+        s.close().await.unwrap();
+    });
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".sweep.db.init-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected leftover .init-* files to be swept, found {leftovers:?}"
+    );
+}
+
+#[tokio::test]
+async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
+    let (_tmp, root) = temp_root();
+    let db_path = root.join("store.db");
+    let store = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let rows = vec![
+        sample_file("a", 1, false, 1, t),
+        sample_file("a/b", 2, false, 2, t),
+        sample_file("a/b/c", 3, false, 3, t),
+        sample_file("a-other/x", 4, false, 4, t),
+        sample_file("a0/x", 5, false, 5, t),
+        sample_file("a_%/y", 6, false, 6, t),
+        PathRow {
+            is_conflict: true,
+            original: Some(NfcPath::parse("a/b").unwrap()),
+            ..sample_file("a/b.sync-conflict-x-02020202", 7, false, 7, t)
+        },
+    ];
+    assert_eq!(store.apply_scan_batch(rows, vec![], true).await.unwrap(), 1);
+    assert_eq!(
+        store.apply_scan_batch(vec![], vec![], true).await.unwrap(),
+        1
+    );
+
+    let prefix_a = store
+        .list_paths(Some(&NfcPath::parse("a").unwrap()))
+        .await
+        .unwrap();
+    let names: Vec<&str> = prefix_a.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["a", "a/b", "a/b.sync-conflict-x-02020202", "a/b/c"]
+    );
+
+    let conflicts = store.list_conflicts().await.unwrap();
+    assert_eq!(
+        conflicts,
+        vec![(
+            NfcPath::parse("a/b.sync-conflict-x-02020202").unwrap(),
+            Some(NfcPath::parse("a/b").unwrap()),
+        )]
+    );
+
+    // Exercise record_agreed_batch: paired AgreedStamp always updates both term & counter.
+    store
+        .record_agreed_batch(
+            vec![
+                AgreedRow {
+                    path: NfcPath::parse("a/b").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(2),
+                        exec: false,
+                    },
+                },
+                AgreedRow {
+                    path: NfcPath::parse("a/b/c").unwrap(),
+                    kind: EntryKind::Folder,
+                },
+            ],
+            vec![],
+            AgreedStamp {
+                term: "term-1".into(),
+                counter: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.list_agreed().await.unwrap().len(), 2);
+    assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 5);
+    store
+        .record_agreed_batch(
+            vec![],
+            vec![NfcPath::parse("a/b/c").unwrap()],
+            AgreedStamp {
+                term: "term-1".into(),
+                counter: 6,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.list_agreed().await.unwrap().len(), 1);
+    assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 6);
+
+    assert_eq!(
+        store
+            .apply_scan_batch(vec![], vec![NfcPath::parse("a/b/c").unwrap()], true)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        store
+            .get_path(&NfcPath::parse("a/b/c").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_without_poison() {
+    let (_tmp, root) = temp_root();
+    let db_path = root.join("rename.db");
+    let store = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let rows = vec![
+        PathRow {
+            path: NfcPath::parse("café").unwrap(),
+            kind: EntryKind::Folder,
+            size: 0,
+            mtime: t,
+            inode: 1,
+            device: 1,
+            is_conflict: false,
+            original: None,
+        },
+        sample_file("café/sub/note.md", 1, false, 10, t),
+        PathRow {
+            is_conflict: true,
+            original: Some(NfcPath::parse("café/sub/note.md").unwrap()),
+            ..sample_file("café/sub/note.sync-conflict-m-01010101.md", 2, false, 10, t)
+        },
+        sample_file("café-other/keep.md", 3, false, 10, t),
+        sample_file("taken/sub/note.md", 4, false, 10, t),
+    ];
+    store.apply_scan_batch(rows, vec![], false).await.unwrap();
+
+    let from = NfcPath::parse("café").unwrap();
+    let to = NfcPath::parse("Café").unwrap();
+    assert_eq!(
+        store.rename_path_prefix(&from, &from, true).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .rename_path_prefix(
+                &NfcPath::parse("missing").unwrap(),
+                &NfcPath::parse("other").unwrap(),
+                true
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        store
+            .rename_path_prefix(&from, &NfcPath::parse("café/child").unwrap(), true)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store
+            .rename_path_prefix(&NfcPath::parse("café/child").unwrap(), &from, true)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store
+            .rename_path_prefix(&from, &NfcPath::parse("taken").unwrap(), true)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(!store.is_poisoned());
+
+    assert_eq!(store.rename_path_prefix(&from, &to, true).await.unwrap(), 1);
+    let all = store.list_paths(None).await.unwrap();
+    let names: Vec<&str> = all.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Café",
+            "Café/sub/note.md",
+            "Café/sub/note.sync-conflict-m-01010101.md",
+            "café-other/keep.md",
+            "taken/sub/note.md",
+        ]
+    );
+    let conflicts = store.list_conflicts().await.unwrap();
+    assert_eq!(
+        conflicts,
+        vec![(
+            NfcPath::parse("Café/sub/note.sync-conflict-m-01010101.md").unwrap(),
+            Some(NfcPath::parse("Café/sub/note.md").unwrap()),
+        )]
+    );
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() {
+    let (_tmp, root) = temp_root();
+    let db_path = root.join("intents.db");
+    let store = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // Missing intent id fails and rolls back all side effects.
+    let err = store
+        .complete_intent(
+            999,
+            Some(PathChange::Upsert(sample_file("ghost.txt", 1, false, 5, t))),
+            None,
+            Some((
+                AgreedChange::Upsert(AgreedRow {
+                    path: NfcPath::parse("ghost.txt").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(1),
+                        exec: false,
+                    },
+                }),
+                AgreedStamp {
+                    term: "t".into(),
+                    counter: 1,
+                },
+            )),
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidArgument(_)));
+    assert!(store.list_paths(None).await.unwrap().is_empty());
+    assert!(store.list_agreed().await.unwrap().is_empty());
+    assert_eq!(store.meta().await.unwrap().counter, 0);
+
+    // Insert and clear an aborted intent via `clear_intent`.
+    let aborted = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Create,
+            path: NfcPath::parse("aborted.txt").unwrap(),
+            stage_path: "st-abort".into(),
+            stage_inode: 11,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: None,
+            accepted: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.list_intents().await.unwrap().len(), 1);
+    store.clear_intent(aborted).await.unwrap();
+    assert!(store.list_intents().await.unwrap().is_empty());
+    store.clear_intent(aborted).await.unwrap();
+
+    // Insert non-monotonic op_ids [100, 101, 102, 1] with keep_last=3:
+    // pruning MUST go by insertion order (retaining [1, 101, 102], dropping 100),
+    // NOT by op_id (which would drop 1 in the commit that inserted it!).
+    for (idx, &op_id) in [100u64, 101, 102, 1].iter().enumerate() {
+        let id = store
+            .insert_intent(NewIntent {
+                op: IntentOp::Replace,
+                path: NfcPath::parse("doc.md").unwrap(),
+                stage_path: format!("st-{op_id}"),
+                stage_inode: op_id,
+                parent_was_ro: false,
+                expected: None,
+                new_entry: Some(EntryKind::File {
+                    hash: hash_byte(op_id as u8),
+                    exec: false,
+                }),
+                accepted: Some(("outpost-1".into(), op_id)),
+            })
+            .await
+            .unwrap();
+        let conflict_row = if idx == 3 {
+            Some(PathRow {
+                is_conflict: true,
+                original: Some(NfcPath::parse("doc.md").unwrap()),
+                ..sample_file("doc.sync-conflict-host-05050505.md", 0x55, false, 12, t)
+            })
+        } else {
+            None
+        };
+        let c = store
+            .complete_intent(
+                id,
+                Some(PathChange::Upsert(sample_file(
+                    "doc.md",
+                    op_id as u8,
+                    false,
+                    op_id,
+                    t,
+                ))),
+                conflict_row,
+                Some((
+                    AgreedChange::Upsert(AgreedRow {
+                        path: NfcPath::parse("doc.md").unwrap(),
+                        kind: EntryKind::File {
+                            hash: hash_byte(op_id as u8),
+                            exec: false,
+                        },
+                    }),
+                    AgreedStamp {
+                        term: "term-remote".into(),
+                        counter: (idx + 1) as u64,
+                    },
+                )),
+                Some((
+                    AcceptedOp {
+                        outpost: "outpost-1".into(),
+                        op_id,
+                        path: NfcPath::parse("doc.md").unwrap(),
+                        kind: Some(EntryKind::File {
+                            hash: hash_byte(op_id as u8),
+                            exec: false,
+                        }),
+                    },
+                    3,
+                )),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c, (idx + 1) as u64);
+    }
+
+    assert_eq!(store.list_conflicts().await.unwrap().len(), 1);
+    let many_ids: Vec<u64> = (1..=650).collect();
+    let acc1 = store.list_accepted("outpost-1", &many_ids).await.unwrap();
+    let got_ids: Vec<u64> = acc1.iter().map(|a| a.op_id).collect();
+    assert_eq!(
+        got_ids,
+        vec![1, 101, 102],
+        "keep_last=3 must prune by insertion order, keeping 101, 102, 1"
+    );
+
+    assert_eq!(store.meta().await.unwrap().agreed_term, "term-remote");
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 4);
+
+    // `transition_meta` adopts upstream chain, rejects forged own-term end > counter,
+    // and `CloseOwnTerm` records the store's own exact `counter`.
+    let m1 = store
+        .transition_meta(
+            Role::Home,
+            "term-home-1".into(),
+            FollowsUpdate::AdoptChain(vec![("term \"quoted\" \\ \n\t café 😀".into(), 0)]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.counter, 4);
+    assert_eq!(m1.term, "term-home-1");
+
+    // Trying to forge an end_counter > store counter (4) for current term fails!
+    let forged = store
+        .transition_meta(
+            Role::Home,
+            "term-home-2".into(),
+            FollowsUpdate::AdoptChain(vec![("term-home-1".into(), 9999)]),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(forged, StoreError::InvalidArgument(_)),
+        "{forged:?}"
+    );
+    assert!(!store.is_poisoned());
+
+    // Bump counter to 5, then close our own term & freeze `agreed` atomically:
+    // the end counter (5) comes strictly from the store itself.
+    let c5 = store
+        .apply_scan_batch(vec![sample_file("extra.md", 9, false, 9, t)], vec![], true)
+        .await
+        .unwrap();
+    assert_eq!(c5, 5);
+    let m2 = store
+        .transition_meta(
+            Role::Outpost,
+            "term-home-2".into(),
+            FollowsUpdate::CloseOwnTerm,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m2.role, Role::Outpost);
+    assert_eq!(m2.term, "term-home-2");
+    assert_eq!(m2.counter, 5, "counter must stay owned by store");
+    assert_eq!(m2.agreed_term, "term-home-1");
+    assert_eq!(m2.agreed_counter, 5);
+    assert_eq!(
+        m2.follows,
+        vec![
+            ("term \"quoted\" \\ \n\t café 😀".to_owned(), 0),
+            ("term-home-1".to_owned(), 5),
+        ]
+    );
+    assert_eq!(store.list_agreed().await.unwrap().len(), 3);
+
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_double_open_locked_nofollow_cancel_and_corrupt_rows() {
+    let (_tmp, root) = temp_root();
+    let db_path = root.join("excl.db");
+    let cancel = CancellationToken::new();
+    let store1 = Store::open(&db_path, DbBackend::Native, Role::Home, cancel.clone())
+        .await
+        .unwrap();
+
+    let err = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("second open must fail");
+    assert!(matches!(err, StoreError::Locked), "{err:?}");
+
+    cancel.cancel();
+    assert!(matches!(store1.meta().await, Err(StoreError::Cancelled)));
+    assert!(matches!(
+        store1
+            .record_agreed_batch(
+                vec![],
+                vec![],
+                AgreedStamp {
+                    term: "t".into(),
+                    counter: 0,
+                }
+            )
+            .await,
+        Err(StoreError::Cancelled)
+    ));
+    assert!(matches!(
+        store1.list_accepted("o1", &[]).await,
+        Err(StoreError::Cancelled)
+    ));
+    assert!(!store1.is_poisoned());
+    store1.close().await.unwrap();
+
+    // Reopen existing WAL DB (no writes yet) -> second open still fails Locked.
+    let reopened = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let err2 = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("double open on existing WAL DB must fail");
+    assert!(matches!(err2, StoreError::Locked), "{err2:?}");
+    reopened.close().await.unwrap();
+
+    // Corrupted rows (non-NFC path, bad hash len) surface as StoreError::Sqlite.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "INSERT INTO paths (path, kind, hash) VALUES ('cafe\u{0301}', 0, X'0102')",
+            [],
+        )
+        .unwrap();
+    }
+    let corrupt = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        corrupt.list_paths(None).await,
+        Err(StoreError::Sqlite(_))
+    ));
+    corrupt.close().await.unwrap();
+
+    // Symlink at DB path must be rejected (SQLITE_OPEN_NOFOLLOW).
+    let link_path = root.join("link.db");
+    std::os::unix::fs::symlink(&db_path, &link_path).unwrap();
+    let link_err = Store::open(
+        &link_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("symlink DB path must fail");
+    assert!(
+        matches!(link_err, StoreError::Io(_) | StoreError::Sqlite(_)),
+        "{link_err:?}"
+    );
+
+    // NfcPath validation rejects invalid paths and NFD.
+    for bad in [
+        "",
+        "/abs",
+        "trailing/",
+        "a//b",
+        ".",
+        "a/./b",
+        "..",
+        "a/../b",
+        "a\0b",
+        "cafe\u{0301}",
+    ] {
+        assert!(NfcPath::parse(bad).is_err(), "expected error for {bad:?}");
+    }
+    assert_eq!(NfcPath::normalize("cafe\u{0301}").unwrap().as_str(), "café");
+}
+
+#[tokio::test]
+async fn native_drop_aborts_large_in_flight_batch_without_committing() {
+    let (_tmp, root) = temp_root();
+    let db = root.join("dropblock.db");
+    let store = Store::open(&db, DbBackend::Native, Role::Home, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Queue a 50,000-row batch, drop the future immediately, and drop `Store`.
+    // That nothing committed is the deterministic proof `Drop` aborted the batch.
+    let rows: Vec<PathRow> = (0..50_000u64)
+        .map(|k| sample_file(&format!("dir/some/long/path/p{k}"), 1, false, k, UNIX_EPOCH))
+        .collect();
+    let completed = poll_once_drop(store.apply_scan_batch(rows, vec![], true)).await;
+    assert!(!completed);
+
+    drop(store);
+
+    let reopened = Store::open(&db, DbBackend::Native, Role::Home, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.list_paths(None).await.unwrap().len(),
+        0,
+        "dropped batch must roll back cleanly instead of committing 50k rows"
+    );
+    reopened.close().await.unwrap();
+}

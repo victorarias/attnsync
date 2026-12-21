@@ -27,8 +27,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -37,6 +40,7 @@ use attnsync_disk::{
     DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Space, Watch, WatchEvent,
     swap_unsupported_error, symlink_error,
 };
+use attnsync_store::{DbBackend, VfsAccess, VfsDisk, VfsFile};
 use tokio::sync::Notify;
 use unicode_normalization::UnicodeNormalization;
 
@@ -141,7 +145,10 @@ pub struct MemDisk {
     life: Arc<Life>,
 }
 
+static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct State {
+    id: u64,
     fss: Vec<Fs>,
     /// Mount points as path components, longest first.
     mounts: Vec<(Vec<String>, usize)>,
@@ -158,6 +165,7 @@ struct State {
     watches: Vec<Weak<WatchShared>>,
     trace: Fnv,
     fired: Fired,
+    init_seq: u64,
 }
 
 /// Faults that fired on a machine.
@@ -968,6 +976,10 @@ impl State {
         }
     }
 
+    /// Writes `bytes` at `offset`. On `Tear`, only a prefix `0..keep` within
+    /// `[offset..offset + bytes.len()]` is written — untouched bytes outside
+    /// that range (even in the same 4096-byte sector) are never corrupted,
+    /// honoring SQLite's `SQLITE_IOCAP_POWERSAFE_OVERWRITE` contract.
     fn write_at(
         &mut self,
         fs: usize,
@@ -1063,6 +1075,7 @@ impl Storage {
 
     pub(crate) fn with(cfg: &StorageConfig, rng: Rng, clock: SimClock) -> Self {
         let now = clock.now();
+        let id = NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed);
         let mut fss = vec![Fs::new(1, cfg, now)];
         let mut mounts = Vec::new();
         if let Some(at) = &cfg.second_fs {
@@ -1070,6 +1083,7 @@ impl Storage {
             mounts.push((components(at).expect("mount point is absolute"), 1));
         }
         let st = State {
+            id,
             fss,
             mounts,
             clock,
@@ -1085,6 +1099,7 @@ impl Storage {
             watches: Vec::new(),
             trace: Fnv::default(),
             fired: Fired::default(),
+            init_seq: 0,
         };
         Self {
             st: Arc::new(Mutex::new(st)),
@@ -1411,6 +1426,10 @@ impl Disk for MemDisk {
     type File = MemFile;
     type Watch = MemWatch;
 
+    fn db_backend(&self) -> DbBackend {
+        DbBackend::Vfs(Arc::new(self.clone()))
+    }
+
     async fn resolve_root(&self, path: &Path) -> io::Result<PathBuf> {
         self.read(|st| {
             let mut cur = path.to_path_buf();
@@ -1723,16 +1742,7 @@ impl DiskFile for MemFile {
         let path = self.path.clone();
         self.disk
             .write("truncate", &self.path, |st, _| {
-                let len = usize::try_from(len)
-                    .map_err(|_| io::Error::new(io::ErrorKind::FileTooLarge, "length"))?;
-                let old = st.file_mut(fs, ino).0.len();
-                st.fss[fs].room_for(len.saturating_sub(old) as u64)?;
-                let now = st.now();
-                st.file_mut(fs, ino).0.resize(len, 0);
-                st.fss[fs].inode_mut(ino).writeback_lost.truncate(len);
-                st.fss[fs].touch(ino, now);
-                st.emit(&path);
-                Ok(())
+                st.set_file_len(fs, ino, &path, len)
             })
             .await
     }
@@ -1743,28 +1753,7 @@ impl DiskFile for MemFile {
             .write_or_fail(
                 "fsync",
                 &self.path,
-                |st, _| {
-                    let Inode {
-                        body,
-                        attr,
-                        durable_attr,
-                        writeback_lost,
-                        ..
-                    } = st.fss[fs].inode_mut(ino);
-                    if let Body::File { data, durable } = body {
-                        let old = std::mem::take(durable);
-                        *durable = data
-                            .iter()
-                            .enumerate()
-                            .map(|(i, b)| match writeback_lost.get(i) {
-                                Some(true) => old.get(i).copied().unwrap_or(0),
-                                _ => *b,
-                            })
-                            .collect();
-                    }
-                    *durable_attr = *attr;
-                    Ok(())
-                },
+                |st, _| st.sync_file(fs, ino),
                 |st| st.writeback_failed(fs, ino),
             )
             .await
@@ -1773,6 +1762,297 @@ impl DiskFile for MemFile {
     async fn meta(&mut self) -> io::Result<Meta> {
         let (fs, ino) = (self.fs, self.ino);
         self.disk.read(|st| Ok(st.meta(fs, ino))).await
+    }
+}
+
+impl State {
+    fn set_file_len(&mut self, fs: usize, ino: u64, path: &Path, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::FileTooLarge, "length"))?;
+        let old = self.file_mut(fs, ino).0.len();
+        self.fss[fs].room_for(len.saturating_sub(old) as u64)?;
+        let now = self.now();
+        self.file_mut(fs, ino).0.resize(len, 0);
+        self.fss[fs].inode_mut(ino).writeback_lost.truncate(len);
+        self.fss[fs].touch(ino, now);
+        self.emit(path);
+        Ok(())
+    }
+
+    fn sync_file(&mut self, fs: usize, ino: u64) -> io::Result<()> {
+        let Inode {
+            body,
+            attr,
+            durable_attr,
+            writeback_lost,
+            ..
+        } = self.fss[fs].inode_mut(ino);
+        if let Body::File { data, durable } = body {
+            let old = std::mem::take(durable);
+            *durable = data
+                .iter()
+                .enumerate()
+                .map(|(i, b)| match writeback_lost.get(i) {
+                    Some(true) => old.get(i).copied().unwrap_or(0),
+                    _ => *b,
+                })
+                .collect();
+        }
+        *durable_attr = *attr;
+        Ok(())
+    }
+}
+
+struct MemVfsFile {
+    disk: MemDisk,
+    fs: usize,
+    ino: u64,
+    path: PathBuf,
+    writable: bool,
+}
+
+impl VfsFile for MemVfsFile {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut st = self.disk.lock()?;
+        let data = st.file_mut(self.fs, self.ino).0;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let avail = data.len() - start;
+        let n = avail.min(buf.len());
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        Ok(n)
+    }
+
+    /// Writes `bytes` at `offset`. On `Tear`, only a prefix `0..keep` within
+    /// `[offset..offset + bytes.len()]` is written — untouched bytes outside
+    /// that range (even in the same 4096-byte sector) are never corrupted,
+    /// honoring SQLite's `SQLITE_IOCAP_POWERSAFE_OVERWRITE` contract.
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "opened read-only",
+            ));
+        }
+        let (fs, ino) = (self.fs, self.ino);
+        let path = self.path.clone();
+        let mut st = self.disk.lock()?;
+        st.apply_write(
+            "write",
+            &path,
+            |st, tear| {
+                st.write_at(fs, ino, offset, data, tear)?;
+                st.emit(&path);
+                Ok(())
+            },
+            |_| {},
+        )
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "opened read-only",
+            ));
+        }
+        let (fs, ino) = (self.fs, self.ino);
+        let path = self.path.clone();
+        let mut st = self.disk.lock()?;
+        st.apply_write(
+            "truncate",
+            &path,
+            |st, _| st.set_file_len(fs, ino, &path, len),
+            |_| {},
+        )
+    }
+
+    fn file_size(&mut self) -> io::Result<u64> {
+        let mut st = self.disk.lock()?;
+        Ok(st.file_mut(self.fs, self.ino).0.len() as u64)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        let (fs, ino) = (self.fs, self.ino);
+        let path = self.path.clone();
+        let mut st = self.disk.lock()?;
+        st.apply_write(
+            "fsync",
+            &path,
+            |st, _| st.sync_file(fs, ino),
+            |st| st.writeback_failed(fs, ino),
+        )
+    }
+}
+
+impl VfsDisk for MemDisk {
+    fn delay(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(MemDisk::delay(self))
+    }
+
+    fn storage_id(&self) -> u64 {
+        self.st.lock().expect("storage lock").id
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.life.is_dead()
+    }
+
+    fn lock_key(&self, path: &Path) -> io::Result<String> {
+        let st = self.st.lock().expect("storage lock");
+        let (fs, comps) = st.route(path)?;
+        let keys = st.fss[fs].keys(&comps);
+        Ok(format!("{fs}:/{}", keys.join("/")))
+    }
+
+    fn now(&self) -> SystemTime {
+        self.st.lock().expect("storage lock").now()
+    }
+
+    fn open_file(
+        &self,
+        path: &Path,
+        create: bool,
+        excl: bool,
+        read_only: bool,
+    ) -> io::Result<(Box<dyn VfsFile>, bool)> {
+        let mut st = self.lock()?;
+        match st.resolve(path) {
+            Ok((fs, ino)) => {
+                if create && excl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} already exists", path.display()),
+                    ));
+                }
+                let inode = st.fss[fs].inode(ino);
+                match &inode.body {
+                    Body::File { .. } => {}
+                    Body::Dir { .. } => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::IsADirectory,
+                            format!("{} is a folder", path.display()),
+                        ));
+                    }
+                    Body::Symlink(_) => return Err(symlink_error()),
+                }
+                if !read_only && !inode.attr.owner_writable() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{} is read-only", path.display()),
+                    ));
+                }
+                Ok((
+                    Box::new(MemVfsFile {
+                        disk: self.clone(),
+                        fs,
+                        ino,
+                        path: path.to_path_buf(),
+                        writable: !read_only,
+                    }),
+                    false,
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+                let (fs, ino) = st.apply_write(
+                    "create",
+                    path,
+                    |st, _| {
+                        st.create(
+                            path,
+                            Body::File {
+                                data: Vec::new(),
+                                durable: Vec::new(),
+                            },
+                        )
+                    },
+                    |_| {},
+                )?;
+                Ok((
+                    Box::new(MemVfsFile {
+                        disk: self.clone(),
+                        fs,
+                        ino,
+                        path: path.to_path_buf(),
+                        writable: !read_only,
+                    }),
+                    true,
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete_file(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.lock()?;
+        st.apply_write("remove", path, |st, _| st.remove(path, false), |_| {})
+    }
+
+    fn access(&self, path: &Path, mode: VfsAccess) -> io::Result<bool> {
+        let st = self.lock()?;
+        match st.resolve(path) {
+            Ok((fs, ino)) => {
+                let inode = st.fss[fs].inode(ino);
+                Ok(match mode {
+                    VfsAccess::Exists => true,
+                    VfsAccess::Read => matches!(inode.body, Body::File { .. }),
+                    VfsAccess::ReadWrite => {
+                        matches!(inode.body, Body::File { .. }) && inode.attr.owner_writable()
+                    }
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.lock()?;
+        st.apply_write("fsync dir", path, |st, _| st.sync_dir(path), |_| {})
+    }
+
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut st = self.lock()?;
+        st.apply_write(
+            "rename_noreplace",
+            to,
+            |st, _| st.rename_noreplace(from, to),
+            |_| {},
+        )
+    }
+
+    fn drop_should_apply(&self) -> bool {
+        if self.life.is_dead() {
+            return false;
+        }
+        self.st
+            .lock()
+            .map(|mut st| st.rng.chance(50))
+            .unwrap_or(false)
+    }
+
+    fn next_init_id(&self) -> u64 {
+        let mut st = self.st.lock().expect("storage lock");
+        st.init_seq += 1;
+        st.init_seq
+    }
+
+    fn list_dir_names(&self, dir: &Path) -> io::Result<Vec<String>> {
+        let st = self.lock()?;
+        let (fs, ino) = st.resolve(dir)?;
+        let entries = st.fss[fs].entries(ino)?;
+        Ok(entries.values().map(|(name, _)| name.clone()).collect())
+    }
+
+    fn checkpoint_should_cancel(&self) -> bool {
+        if self.life.is_dead() {
+            return false;
+        }
+        self.st
+            .lock()
+            .map(|mut st| st.rng.chance(15))
+            .unwrap_or(false)
     }
 }
 

@@ -574,6 +574,10 @@ impl Disk for RealDisk {
     type File = RealFile;
     type Watch = RealWatch;
 
+    fn db_backend(&self) -> attnsync_store::DbBackend {
+        attnsync_store::DbBackend::Native
+    }
+
     async fn resolve_root(&self, path: &Path) -> io::Result<PathBuf> {
         let path = path.to_path_buf();
         self.pool

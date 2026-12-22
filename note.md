@@ -1,0 +1,13 @@
+Adds `rust/kernel/` (`attnsync-kernel`), the pure synchronous three-way comparison kernel for the Rust attnsync engine (seed `s-69c7c7`, plot `s-0s7rx7`), unifies `fold_key` across `kernel`, `disk`, and `sim`, and adds CI mutation testing on `rust/kernel/` changes.
+
+**What changed**
+- `rust/kernel/` (`attnsync-kernel`): trie-backed prefix-closed `Tree`, validated `RelPath`/`Segment`/`MachineTag`/`Hash`/`Kind`, `compare(&agreed, &outpost, &home, trust, &machine) -> Plan { actions, name_errors }` under both `Trust::Agreed` and `Trust::ContentOnly`, conflict-copy naming (`<stem>.sync-conflict-<machine>-<hash8><ext>`, 255-byte NFC truncation, non-nesting tags matching `notebookConflictOriginal` & `IsConflict`), folder-vs-file pruning into one conflict-copy folder, folder-delete vs edit-inside, independent spelling and `exec`-bit settlement, `expected` preconditions on `Fetch`/`RemoveLocal`/`ConflictCopy`/`RenameCase`, and Unicode 3.13 full canonical caseless `fold_key` (`NFC(CaseFold(NFD(s)))`).
+- `rust/disk/` & `rust/sim/`: `RealDisk::nfc_fold` and `MemDisk` now call `attnsync_kernel::fold_key` (one fold function across all three crates), with `fold_key_matches_host_filesystem_collisions` in `rust/disk/tests/kernel_calls.rs` verifying collisions (including near-misses) against real APFS in macOS CI.
+- `rust/kernel/tests/properties.rs`: C410 `proptest` suite (9 properties + 25 targeted regression tests) over 1 home + 2 outposts with independent trust, shuffled/partial batches, concurrent snapshots, local+Home races between `compare` and `apply`, and 3+ case spellings per name.
+- `.github/workflows/engine.yml` & `AGENTS.md`: adds `kernel-mutants` job pinned to `cargo-mutants` 27.1.0 running whenever `rust/kernel/`, `rust/Cargo.*`, `rust/rust-toolchain.toml`, or `rust/.cargo/config.toml` changes (C411).
+
+**Verification**
+- `scripts/gate.sh`: PASS across workspace (`attnsync-disk` 11/11, `attnsync-kernel` 34/34 in 0.44s, `attnsync-sim` 32/32, zero clippy warnings).
+- C410 1,080,000 generated cases (`PROPTEST_CASES=120000 cargo test -p attnsync-kernel --release --locked`): 34 passed, 0 failed in 163.19s.
+- C411 `cargo-mutants` 27.1.0 (`PROPTEST_CASES=128 cargo mutants -p attnsync-kernel -j 6 --cargo-arg=--locked`): 245 mutants tested — 217 caught, 28 unviable, 0 missed, 0 timeouts.
+- Reviews (D9 risky class): pre-code interface review by Gemini 4 Neon (13 findings, all incorporated); three pre-landing adversarial readers (Gemini 4 Neon Correctness, Every surface, Extra machinery & tests — 0 P0s in `compare.rs`, 6 P1s + P2s fixed); two cross-vendor review rounds by the Orchestrator + Claude Opus reader (8 round-1 items + 5 round-2 items fixed and re-verified, including catch proofs for `seedD` and `expected` checks).

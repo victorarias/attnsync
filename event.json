@@ -1,0 +1,7 @@
+{
+  "kind": "repair",
+  "state": "pass",
+  "title": "Fixed: Missing -wal fsync after wal_checkpoint(TRUNCATE) corrupts DB on power loss",
+  "at": "2026-12-22T02:27:39.503Z",
+  "fixesBug": "df50fe488cbe61b5f223b14ed6382a946a8af508"
+}

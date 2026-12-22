@@ -1,0 +1,8 @@
+{
+  "kind": "repair",
+  "state": "pass",
+  "title": "fix: pass O_NOFOLLOW_ANY alone on macOS in rust/store",
+  "at": "2026-12-22T00:39:18.478Z",
+  "url": "https://github.com/victorarias/attnsync/actions/runs/50936310099",
+  "repairs": "44df3457e"
+}

@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, RecoveryReport, StageAllocator,
-    StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_replace,
-    fallback_trash_dir, recover_intents,
+    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, IgnoreRule, RecoveryReport,
+    StageAllocator, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_delete,
+    apply_delete_dir, apply_replace, fallback_trash_dir, recover_intents,
 };
 use attnsync_kernel::MachineTag;
-use attnsync_sim::{Item, MemDisk, Storage, StorageConfig, block_on};
+use attnsync_sim::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, block_on};
 use attnsync_store::{
     AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role, Store,
 };
@@ -32,7 +32,7 @@ fn file_kind(body: &[u8]) -> EntryKind {
     }
 }
 
-/// One folder, with a replace of `doc.md` (OLD to NEW) noted as pending.
+/// One folder and its table.
 struct Rig {
     st: Storage,
     disk: MemDisk,
@@ -42,7 +42,37 @@ struct Rig {
 
 impl Rig {
     async fn with_pending_replace(seed: u64) -> Self {
-        let st = Storage::new(&StorageConfig::default(), seed);
+        Self::with_pending_replace_of("doc.md", &StorageConfig::default(), seed).await
+    }
+
+    async fn with_pending_replace_of(rel: &str, cfg: &StorageConfig, seed: u64) -> Self {
+        let rig = Self::new(cfg, seed).await;
+        rig.store
+            .insert_intent(NewIntent {
+                op: IntentOp::Replace,
+                path: NfcPath::parse(rel).unwrap(),
+                to_path: None,
+                agreed_from: None,
+                stage_path: "stage-1".into(),
+                stage_inode: 9_999,
+                parent_was_ro: false,
+                target_was_ro: false,
+                expected: Some(file_kind(b"OLD")),
+                new_entry: Some(file_kind(b"NEW")),
+                agreed_stamp: Some(AgreedStamp {
+                    term: "T1".into(),
+                    counter: 3,
+                }),
+                accepted: Some(("outpost-1".into(), 55)),
+                bump_counter: true,
+            })
+            .await
+            .unwrap();
+        rig
+    }
+
+    async fn new(cfg: &StorageConfig, seed: u64) -> Self {
+        let st = Storage::new(cfg, seed);
         st.user_mkdir(Path::new(STAGE)).unwrap();
         st.user_write(Path::new(MARKER), b"marker", false).unwrap();
         st.user_mkdir(Path::new(TRASH)).unwrap();
@@ -61,27 +91,6 @@ impl Rig {
             .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
             .await
             .unwrap();
-        store
-            .insert_intent(NewIntent {
-                op: IntentOp::Replace,
-                path: NfcPath::parse("doc.md").unwrap(),
-                to_path: None,
-                agreed_from: None,
-                stage_path: "stage-1".into(),
-                stage_inode: 9_999,
-                parent_was_ro: false,
-                target_was_ro: false,
-                expected: Some(file_kind(b"OLD")),
-                new_entry: Some(file_kind(b"NEW")),
-                agreed_stamp: Some(AgreedStamp {
-                    term: "T1".into(),
-                    counter: 3,
-                }),
-                accepted: Some(("outpost-1".into(), 55)),
-                bump_counter: true,
-            })
-            .await
-            .unwrap();
         Self {
             st,
             disk,
@@ -92,6 +101,46 @@ impl Rig {
 
     fn write(&self, path: &str, body: &[u8]) {
         self.st.user_write(Path::new(path), body, false).unwrap();
+    }
+
+    fn context<'a>(
+        &self,
+        (ignores, machine): &'a (IgnoreList, MachineTag),
+        stage_alloc: &'a StageAllocator,
+        hook: Option<&'a dyn SwapHook>,
+    ) -> SwapContext<'a> {
+        SwapContext {
+            root: Path::new(FOLDER),
+            stage_dir: Path::new(STAGE),
+            marker_abs: Path::new(MARKER),
+            trash_dir: Path::new(TRASH),
+            fs_behavior: self.beh,
+            ignores,
+            machine,
+            stage_alloc,
+            accepted_keep_last: 16,
+            hook,
+        }
+    }
+
+    /// The next life of the machine, before recovery.
+    async fn restart(self) -> Self {
+        drop(self.store);
+        let disk = self.st.restart();
+        let store = Store::open(
+            Path::new("/data/index.sqlite"),
+            disk.db_backend(),
+            Role::Outpost,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        Self {
+            disk,
+            store,
+            st: self.st,
+            beh: self.beh,
+        }
     }
 
     async fn recover(&self) -> Result<RecoveryReport, SwapError> {
@@ -283,4 +332,159 @@ fn a_save_between_the_check_and_the_swap_back_is_kept() {
             rig.assert_nothing_accepted().await;
         });
     }
+}
+
+/// The rename of a delete reached the stage, a download beside it synced the
+/// stage, and the power went. btrfs then has the file under both names.
+#[test]
+fn a_file_left_under_two_names_is_one_file_again() {
+    /// Syncs the stage, and lets the machine die at the next write.
+    struct PowerCut(Storage);
+    impl SwapHook for PowerCut {
+        fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                if point == CrashPoint::AfterDeleteRenameBeforeDispose {
+                    self.0.disk().sync_dir(Path::new(STAGE)).await.unwrap();
+                    self.0.arm(Fault {
+                        after: 0,
+                        kind: FaultKind::CrashBefore {
+                            lose_unsynced: true,
+                        },
+                        under: None,
+                    });
+                }
+            })
+        }
+    }
+    let mut both = 0;
+    for seed in 20_100..20_120 {
+        block_on(seed, async {
+            let rig = Rig::new(&StorageConfig::default(), seed).await;
+            rig.write("/folder/p/doc.md", b"OLD");
+            let cut = PowerCut(rig.st.clone());
+            let ctx_parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+            let alloc = StageAllocator::new();
+            let ctx = rig.context(&ctx_parts, &alloc, Some(&cut));
+            let died = apply_delete(
+                &rig.disk,
+                &rig.st.clock(),
+                &rig.store,
+                &ctx,
+                NfcPath::parse("p/doc.md").unwrap(),
+                file_kind(b"OLD"),
+                ApplyMeta {
+                    agreed: None,
+                    accepted: Some(("outpost-1".into(), 55)),
+                    bump_counter: true,
+                },
+            )
+            .await;
+            assert!(died.is_err());
+            let rig = rig.restart().await;
+            let kept = !rig.st.files_with_two_names().is_empty();
+            both += usize::from(kept);
+            rig.recover().await.unwrap();
+            assert_eq!(rig.st.files_with_two_names(), vec![], "seed {seed}");
+            if kept {
+                // The delete is not recorded, and the file is there.
+                assert!(rig.holds(Path::new(FOLDER), b"OLD"));
+                rig.assert_nothing_accepted().await;
+            }
+        });
+    }
+    assert!(both > 0, "no seed left the file under both names");
+}
+
+/// A save that belongs in `doc.md` whose own folder cannot take it goes to the
+/// nearest one that can.
+#[test]
+fn a_folder_that_cannot_be_reached_does_not_stop_recovery() {
+    // Closed to everyone, two levels up.
+    block_on(20_200, async {
+        let rig =
+            Rig::with_pending_replace_of("g/p/doc.md", &StorageConfig::default(), 20_200).await;
+        rig.write("/folder/g/p/doc.md", b"NEW");
+        rig.write("/folder/.attn/stage/stage-1", b"USER-SAVE");
+        rig.st.user_set_mode(Path::new("/folder/g"), 0o000).unwrap();
+        rig.recover().await.unwrap();
+        assert!(rig.holds(Path::new(FOLDER), b"USER-SAVE"));
+    });
+    // Another filesystem is mounted on the parent.
+    block_on(20_201, async {
+        let cfg = StorageConfig {
+            second_fs: Some("/folder/m".into()),
+            ..StorageConfig::default()
+        };
+        let rig = Rig::with_pending_replace_of("m/doc.md", &cfg, 20_201).await;
+        rig.write("/folder/.attn/stage/stage-1", b"USER-SAVE");
+        rig.recover().await.unwrap();
+        assert!(rig.holds(Path::new(FOLDER), b"USER-SAVE"));
+    });
+}
+
+/// The delete of a read-only folder finished, the engine died, and the user made
+/// a folder of that name.
+#[test]
+fn a_folder_made_after_its_delete_keeps_its_own_mode() {
+    let mut recreated = 0;
+    for after in 0..12 {
+        block_on(20_300, async {
+            let rig = Rig::new(&StorageConfig::default(), 20_300).await;
+            let dir = Path::new("/folder/d");
+            rig.write("/folder/d/.DS_Store", b"junk");
+            rig.st.user_set_mode(dir, 0o555).unwrap();
+            let parts = (
+                IgnoreList::new(vec![IgnoreRule::new(".DS_Store", true)]),
+                MachineTag::parse("mac").unwrap(),
+            );
+            let alloc = StageAllocator::new();
+            let ctx = rig.context(&parts, &alloc, None);
+            rig.st.arm(Fault {
+                after,
+                kind: FaultKind::CrashAfter {
+                    lose_unsynced: false,
+                },
+                under: None,
+            });
+            let _ = apply_delete_dir(
+                &rig.disk,
+                &rig.st.clock(),
+                &rig.store,
+                &ctx,
+                NfcPath::parse("d").unwrap(),
+                ApplyMeta::default(),
+            )
+            .await;
+            rig.st.disarm();
+            let rig = rig.restart().await;
+            let deleted = rig.disk.lstat(dir).await.is_err();
+            if deleted {
+                rig.st.user_mkdir(dir).unwrap();
+                recreated += 1;
+            }
+            rig.recover().await.unwrap();
+            assert_eq!(
+                rig.disk.lstat(dir).await.unwrap().owner_writable,
+                deleted,
+                "after={after}"
+            );
+        });
+    }
+    assert!(recreated > 0, "no crash came after the delete");
+}
+
+/// The root is the last place for a conflict copy, so recovery lifts its
+/// read-only bit, and puts it back.
+#[test]
+fn a_read_only_root_takes_the_conflict_copy_and_stays_read_only() {
+    block_on(20_400, async {
+        let rig = Rig::with_pending_replace(20_400).await;
+        rig.write("/folder/doc.md", b"NEW");
+        rig.write("/folder/.attn/stage/stage-1", b"USER-SAVE");
+        rig.st.user_set_mode(Path::new(FOLDER), 0o555).unwrap();
+        rig.recover().await.unwrap();
+        assert!(rig.holds(Path::new(FOLDER), b"USER-SAVE"));
+        let root = rig.disk.lstat(Path::new(FOLDER)).await.unwrap();
+        assert!(!root.owner_writable, "the root stayed writable");
+    });
 }

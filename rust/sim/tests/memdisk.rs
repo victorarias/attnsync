@@ -1,6 +1,7 @@
 //! The in-memory disk's fault model, stated from outside: what survives a
 //! crash and a power loss. Every proof the simulation gives rests on it.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -772,31 +773,38 @@ fn cross_dir_rename_and_swap_are_atomic_across_power_loss() {
         });
     }
 
-    // 2. Cross-dir rename: syncing source side ALSO makes destination durable
-    //    (rename never vanishes between two directories).
+    // 2. Cross-dir rename: syncing the source commits both sides, and syncing
+    //    neither undoes both. Syncing the destination alone may leave both names.
+    let mut left_both = BTreeSet::new();
     for sync_side in [None, Some("/f/s"), Some("/f/t")] {
-        block_on(11, async move {
-            let (storage, disk) = fresh(&StorageConfig::default());
-            storage.user_mkdir(Path::new("/f/t")).unwrap();
-            storage
-                .user_write(Path::new("/f/s/a"), b"MOVED", false)
-                .unwrap();
-            disk.rename_noreplace(Path::new("/f/s/a"), Path::new("/f/t/b"))
-                .await
-                .unwrap();
-            if let Some(dir) = sync_side {
-                disk.sync_dir(Path::new(dir)).await.unwrap();
+        for seed in 0..20 {
+            let names = block_on(11, async move {
+                let storage = Storage::new(&StorageConfig::default(), seed);
+                let disk = storage.disk();
+                storage.user_mkdir(Path::new("/f/t")).unwrap();
+                storage
+                    .user_write(Path::new("/f/s/a"), b"MOVED", false)
+                    .unwrap();
+                disk.rename_noreplace(Path::new("/f/s/a"), Path::new("/f/t/b"))
+                    .await
+                    .unwrap();
+                if let Some(dir) = sync_side {
+                    disk.sync_dir(Path::new(dir)).await.unwrap();
+                }
+                crash(&storage, &disk, true).await;
+                ["s/a", "t/b"].map(|n| content(&storage, n).as_deref() == Some(&b"MOVED"[..]))
+            });
+            match sync_side {
+                None => assert_eq!(names, [true, false]),
+                Some("/f/s") => assert_eq!(names, [false, true]),
+                _ => {
+                    assert!(names[1]);
+                    left_both.insert(names[0]);
+                }
             }
-            crash(&storage, &disk, true).await;
-            if sync_side.is_some() {
-                assert!(content(&storage, "s/a").is_none());
-                assert_eq!(content(&storage, "t/b").as_deref(), Some(&b"MOVED"[..]));
-            } else {
-                assert_eq!(content(&storage, "s/a").as_deref(), Some(&b"MOVED"[..]));
-                assert!(content(&storage, "t/b").is_none());
-            }
-        });
+        }
     }
+    assert_eq!(left_both, BTreeSet::from([false, true]));
 }
 
 #[test]

@@ -358,8 +358,8 @@ pub async fn apply_delete_dir<D: Disk, C: Clock>(
     let changed = SwapOutcome::TargetChanged {
         restored_as_conflict: None,
     };
-    let target_writable = match disk.lstat(&target_abs).await {
-        Ok(m) if m.file_type == FileType::Dir => m.owner_writable,
+    let target = match disk.lstat(&target_abs).await {
+        Ok(m) if m.file_type == FileType::Dir => m,
         Ok(_) => return Ok(changed),
         Err(e) if is_special_file_error(&e) => return Ok(changed),
         Err(e) if is_missing_or_not_dir(&e) => return Ok(SwapOutcome::TargetMissing),
@@ -370,8 +370,9 @@ pub async fn apply_delete_dir<D: Disk, C: Clock>(
     else {
         return Ok(SwapOutcome::DirNotEmpty);
     };
-    let target_was_ro = !target_writable && !junk.is_empty();
+    let target_was_ro = !target.owner_writable && !junk.is_empty();
     let intent = NewIntent {
+        stage_inode: target.inode,
         parent_was_ro,
         target_was_ro,
         expected: Some(EntryKind::Folder),

@@ -13,7 +13,9 @@ use attnsync_disk::{
     prune_trash, recover_intents, scan_full, settle_pending,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
-use attnsync_sim::{Fault, FaultKind, Item, Rng, Storage, StorageConfig, block_on, for_each_seed};
+use attnsync_sim::{
+    Fault, FaultKind, Item, MemDisk, Rng, Storage, StorageConfig, block_on, for_each_seed,
+};
 use attnsync_store::{
     AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role,
     Store, StoreError,
@@ -4432,6 +4434,18 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
     });
 }
 
+/// A download that ends at every crash point of the apply beside it: it syncs
+/// the stage.
+struct DownloadEnds(MemDisk);
+
+impl SwapHook for DownloadEnds {
+    fn on_point(&self, _: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            let _ = self.0.sync_dir(Path::new(STAGE)).await;
+        })
+    }
+}
+
 #[test]
 fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() {
     // Item 11: random apply -> crash at random write -> random user action while
@@ -4533,7 +4547,10 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 },
             };
             let alloc = StageAllocator::new();
-            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            let download = DownloadEnds(disk.clone());
+            // Not drawn from `rng`, which would change what the corpus seeds do.
+            let hook: Option<&dyn SwapHook> = Rng::new(!seed).chance(40).then_some(&download);
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, hook);
             let meta = ApplyMeta {
                 agreed: Some(AgreedStamp {
                     term: "T1".into(),
@@ -4823,6 +4840,8 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 _ => {} // No downtime action.
             }
 
+            let parent_moved = matches!(user_action, 5 | 8 | 9) && parent_rel_opt.is_some();
+
             // Recovery attempt #1: inject a random crash OR failing write INSIDE recovery!
             if let Ok(store2) = Store::open(
                 Path::new(DB_PATH),
@@ -4926,6 +4945,16 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                     );
                 }
             }
+            // If the user moved the parent, or the file itself, while the engine
+            // was down, the second name is where recovery cannot find it. The two
+            // names stay one file: the moved one and the copy in the trash, or
+            // after a rejected delete two files in the folder, which both sync.
+            // Nothing is lost.
+            let twice = st.files_with_two_names();
+            assert!(
+                twice.is_empty() || parent_moved,
+                "round {round} (seed {seed:#x}, op={op_choice}, ua={user_action}): one file under two names: {twice:?}"
+            );
             let folder_tree = st.tree(Path::new(FOLDER), &[".attn"]);
             for body in &ledger {
                 assert!(

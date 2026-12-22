@@ -1,0 +1,3 @@
+Killed after a conflict copy was placed and before the stage was synced, then a
+save in that folder made only the copy's name durable, then the power went: the
+file had both names, and the next recovery made a second copy of it.

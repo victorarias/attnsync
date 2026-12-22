@@ -76,7 +76,8 @@ pub async fn move_to_trash<D: Disk>(
     };
     // A failed sync is the caller's error and never a reason to fall back: the
     // entry has left `src_abs`.
-    for dir in [dst.parent(), src_abs.parent()].into_iter().flatten() {
+    // The source first: see the module docs of `settle`.
+    for dir in [src_abs.parent(), dst.parent()].into_iter().flatten() {
         disk.sync_dir(dir).await?;
     }
     Ok(dst)

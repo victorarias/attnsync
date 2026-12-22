@@ -2,14 +2,20 @@
 //! code that looks at the stage and the target, decides where each content
 //! belongs, moves it there and commits.
 //!
-//! - It makes the parent and the stage durable before it decides anything. That
-//!   covers a move into the trash too, because a rename is one transaction on
-//!   both folders. A decision about names that a power loss can still undo
-//!   would be about another disk.
+//! - It makes the parent and the stage durable before it decides anything. A
+//!   decision about names that a power loss can still undo would be about
+//!   another disk.
+//! - After a rename between folders, the source folder is synced first. If only
+//!   the destination is durable when the power goes, btrfs keeps the file under
+//!   both names. Syncing the source makes both sides durable there, on ext4 and
+//!   on XFS.
 //! - What was at a user's path is moved, never unlinked: back to its path, to a
-//!   conflict copy, or to the trash. Only what equals the expected old content
-//!   or the new content goes to the trash. An inode number proves nothing about
-//!   content: it can be edited in place, and ext4 reuses numbers.
+//!   conflict copy, or to the trash. The one exception is such a file with two
+//!   names: its name in the stage is removed, because the other one stays
+//!   ([`Env::drop_stage_name`]).
+//! - Only what equals the expected old content or the new content goes to the
+//!   trash. An inode number proves nothing about content: it can be edited in
+//!   place, and ext4 reuses numbers.
 //! - After a crash an op is accepted only if the target shows that it happened.
 
 use std::collections::BTreeSet;
@@ -29,7 +35,7 @@ use crate::entry::{
 };
 use crate::swap::{CrashPoint, SwapContext, SwapError, SwapOutcome};
 use crate::trash::{fallback_trash_dir, move_to_trash};
-use crate::{Disk, is_special_file_error};
+use crate::{Disk, FileType, is_special_file_error};
 
 /// Receipt: the Notebook has ~35,000 files; the same tripwire as
 /// `attnsync_kernel::conflict::MAX_CONFLICT_ATTEMPTS`.
@@ -90,11 +96,23 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         intent: &Intent,
         change: Change,
     ) -> Result<Settled, SwapError> {
+        let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+        let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+        // The source of the last rename first: what is in the stage came from
+        // the parent, and what is not there any more left the stage.
+        let staged = !intent.stage_path.is_empty() && self.exists(&stage_abs).await?;
+        if !staged {
+            self.sync_folder(self.ctx.stage_dir).await?;
+        }
         // False if the parent is gone, is not a folder, or cannot be opened.
-        let parent_usable = self
-            .sync_folder(&parent_of_target(self.ctx.root, &intent.path))
-            .await?;
-        self.sync_folder(self.ctx.stage_dir).await?;
+        let parent_usable = self.sync_folder(&parent_abs).await?;
+        if staged {
+            self.sync_folder(self.ctx.stage_dir).await?;
+            if parent_usable {
+                let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+                self.drop_stage_name(&stage_abs, &target_abs).await?;
+            }
+        }
         match intent.op {
             IntentOp::Replace => self.settle_replace(intent, change, parent_usable).await,
             IntentOp::Create => self.settle_create(intent, change, parent_usable).await,
@@ -218,7 +236,10 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     ) -> Result<Settled, SwapError> {
         let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
         if parent_usable && self.exists(&target_abs).await? {
-            self.restore_read_only(&target_abs, intent.target_was_ro)
+            // A folder the user made there since keeps its own mode.
+            let ours = (self.reachable_folder(&target_abs).await?)
+                .is_some_and(|m| m.inode == intent.stage_inode);
+            self.restore_read_only(&target_abs, ours && intent.target_was_ro)
                 .await?;
             return self
                 .clear(intent, change.refusal(SwapOutcome::DirNotEmpty))
@@ -537,15 +558,11 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
         match self.disk.rename_noreplace(stage_abs, &target_abs).await {
             Ok(()) => {
-                self.disk.sync_dir(&parent_abs).await?;
                 self.disk.sync_dir(self.ctx.stage_dir).await?;
+                self.sync_folder(&parent_abs).await?;
                 Ok(true)
             }
-            Err(e)
-                if is_exists_or_is_dir(&e)
-                    || is_missing_or_not_dir(&e)
-                    || e.kind() == io::ErrorKind::PermissionDenied =>
-            {
+            Err(e) if is_exists_or_is_dir(&e) || is_missing_or_not_dir(&e) || is_no_place(&e) => {
                 Ok(false)
             }
             Err(e) => Err(SwapError::Io(e)),
@@ -571,7 +588,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                     .place_conflict(rel, &place, &dir_abs, src_abs, kind)
                     .await
                 {
-                    Err(SwapError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(SwapError::Io(e)) if is_no_place(&e) => {}
                     placed => return placed,
                 }
             }
@@ -619,11 +636,17 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             let op_start = self.clock.now();
             match self.disk.rename_noreplace(src_abs, &copy_abs).await {
                 Ok(()) => {
-                    self.disk.sync_dir(dir_abs).await?;
                     if let Some(src_dir) = src_abs.parent().filter(|p| *p != dir_abs) {
                         self.disk.sync_dir(src_dir).await?;
                     }
+                    // The entry has moved, so a folder that cannot be opened is
+                    // no reason to look for another place.
+                    self.sync_folder(dir_abs).await?;
                 }
+                Err(e)
+                    if is_exists_or_is_dir(&e)
+                        && src_abs.parent() == Some(self.ctx.stage_dir)
+                        && self.drop_stage_name(src_abs, &copy_abs).await? => {}
                 Err(e) if is_exists_or_is_dir(&e) => {
                     if !self.already_kept(&copy_rel, kind).await? {
                         tried.insert(candidate);
@@ -678,6 +701,28 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             .is_ok_and(|existing| existing == *kind))
     }
 
+    /// If a power loss left one file under two names, removes the one in the
+    /// stage. The content stays under `other_abs`. True if it did.
+    async fn drop_stage_name(&self, stage_abs: &Path, other_abs: &Path) -> Result<bool, SwapError> {
+        let mut found = Vec::new();
+        for abs in [stage_abs, other_abs] {
+            match self.disk.lstat(abs).await {
+                Ok(m) if m.file_type != FileType::Dir => found.push((m.device, m.inode)),
+                Ok(_) => return Ok(false),
+                Err(e) if is_missing_or_not_dir(&e) || is_special_file_error(&e) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(SwapError::Io(e)),
+            }
+        }
+        if found[0] != found[1] {
+            return Ok(false);
+        }
+        self.disk.remove_file(stage_abs).await?;
+        self.disk.sync_dir(self.ctx.stage_dir).await?;
+        Ok(true)
+    }
+
     pub(crate) async fn trash(&self, src_abs: &Path, rel: &NfcPath) -> Result<PathBuf, SwapError> {
         Ok(move_to_trash(
             self.disk,
@@ -703,10 +748,19 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         }
     }
 
+    /// [`folder_meta`], and `None` too for a folder below one that the user
+    /// closed to everyone.
+    async fn reachable_folder(&self, abs: &Path) -> Result<Option<crate::Meta>, SwapError> {
+        match folder_meta(self.disk, abs).await {
+            Err(SwapError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            meta => meta,
+        }
+    }
+
     /// Makes a folder's names durable. False if it is gone, is not a folder,
     /// or cannot be opened.
     async fn sync_folder(&self, abs: &Path) -> Result<bool, SwapError> {
-        if folder_meta(self.disk, abs).await?.is_none() {
+        if self.reachable_folder(abs).await?.is_none() {
             return Ok(false);
         }
         match self.disk.sync_dir(abs).await {
@@ -723,7 +777,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     /// any other one lifted for good. A folder the user made read-only since
     /// stays so, and what belongs in it goes to an ancestor.
     async fn may_write_in(&self, intent: &Intent, dir_abs: &Path) -> Result<bool, SwapError> {
-        let Some(meta) = folder_meta(self.disk, dir_abs).await? else {
+        let Some(meta) = self.reachable_folder(dir_abs).await? else {
             return Ok(false);
         };
         if meta.owner_writable {
@@ -753,7 +807,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         if !was_ro {
             return Ok(());
         }
-        let Some(meta) = folder_meta(self.disk, dir_abs).await? else {
+        let Some(meta) = self.reachable_folder(dir_abs).await? else {
             return Ok(());
         };
         if meta.owner_writable {
@@ -772,6 +826,15 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             hook.on_point(point).await;
         }
     }
+}
+
+/// Whether a rename failed because the folder cannot take the entry: it does not
+/// allow it, or another filesystem is mounted there.
+fn is_no_place(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::CrossesDevices
+    )
 }
 
 /// Eight hex digits that tell the copies of one file apart.

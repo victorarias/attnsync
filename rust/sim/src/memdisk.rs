@@ -8,10 +8,13 @@
 //! - Every call applies at once to what is on disk now.
 //! - [`DiskFile::sync`] makes a file's content, executable bit and time
 //!   durable. [`Disk::sync_dir`] makes one folder's names durable. Nothing else
-//!   does. A `rename` or `swap` is one atomic metadata transaction
-//!   (as on btrfs, ext4, XFS and APFS): syncing either side makes both sides
-//!   durable together, and a power loss before either side is synced undoes
-//!   both sides together.
+//!   does. A `rename` or `swap` never loses the entry: a power loss before
+//!   either folder is synced undoes both sides, and syncing the source folder
+//!   makes both sides durable.
+//! - Syncing only the destination folder of a `rename` between folders may
+//!   leave a file under both names after a power loss, until the source folder
+//!   is synced too. btrfs does that (measured with power cuts in a VM); ext4 and
+//!   XFS make both sides durable. The seed picks one of the two each time.
 //! - A crash ends the life: the call that crashes and every later call fail.
 //!   With `lose_unsynced`, every change not yet durable is lost at that
 //!   instant, all of it (no reordering: a loss never keeps a later change and
@@ -233,6 +236,9 @@ struct Fs {
     reuse_inodes: bool,
     free_inodes: Vec<u64>,
     pending_atomic: Vec<PendingAtomic>,
+    /// Draws whether a rename keeps its old name when only its destination is
+    /// synced.
+    old_names: Rng,
 }
 
 #[derive(Clone)]
@@ -327,7 +333,7 @@ fn components(path: &Path) -> io::Result<Vec<String>> {
 }
 
 impl Fs {
-    fn new(dev: u64, cfg: &StorageConfig, now: SystemTime) -> Self {
+    fn new(dev: u64, cfg: &StorageConfig, now: SystemTime, old_names: Rng) -> Self {
         let attr = Attr {
             mode: 0o755,
             mtime: now,
@@ -354,6 +360,7 @@ impl Fs {
             reuse_inodes: cfg.reuse_inodes,
             free_inodes: Vec::new(),
             pending_atomic: Vec::new(),
+            old_names,
         }
     }
 
@@ -536,8 +543,9 @@ impl Fs {
     }
 
     /// Commits every pending rename/swap transitively touching
-    /// `dir` atomically to BOTH directories' `durable` maps in chronological
-    /// order.
+    /// `dir` to BOTH directories' `durable` maps in chronological order. A file
+    /// renamed into `dir` from another folder may keep its old name there until
+    /// that folder is synced itself.
     fn flush_atomic_for(&mut self, dir: u64) {
         if self.pending_atomic.is_empty() {
             return;
@@ -568,7 +576,12 @@ impl Fs {
                     name,
                     ino,
                 } => {
-                    if let Some(in_from) = self.inodes.get_mut(&from_dir)
+                    let keeps_old_name = to_dir == dir
+                        && from_dir != dir
+                        && !matches!(self.inode(ino).body, Body::Dir { .. })
+                        && self.old_names.chance(50);
+                    if !keeps_old_name
+                        && let Some(in_from) = self.inodes.get_mut(&from_dir)
                         && let Body::Dir { durable, .. } = &mut in_from.body
                     {
                         durable.remove(&from_key);
@@ -1349,10 +1362,12 @@ impl Storage {
     pub(crate) fn with(cfg: &StorageConfig, rng: Rng, clock: SimClock) -> Self {
         let now = clock.now();
         let id = NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed);
-        let mut fss = vec![Fs::new(1, cfg, now)];
+        // A stream of its own, so it does not shift what the other seeds draw.
+        let mut old_names = rng.clone();
+        let mut fss = vec![Fs::new(1, cfg, now, old_names.fork())];
         let mut mounts = Vec::new();
         if let Some(at) = &cfg.second_fs {
-            fss.push(Fs::new(2, cfg, now));
+            fss.push(Fs::new(2, cfg, now, old_names.fork()));
             mounts.push((components(at).expect("mount point is absolute"), 1));
         }
         let st = State {
@@ -1592,6 +1607,30 @@ impl Storage {
             st.persist_entry(&at)?;
         }
         Ok(())
+    }
+
+    /// Every file that has more than one name on a disk, with how many. No
+    /// workload makes a hard link, so each one is an engine that left two copies
+    /// which are really one: an edit of one changes the other.
+    pub fn files_with_two_names(&self) -> Vec<(Vec<u8>, usize)> {
+        let st = self.lock();
+        let mut found = Vec::new();
+        for f in &st.fss {
+            let mut names: BTreeMap<u64, usize> = BTreeMap::new();
+            for inode in f.inodes.values() {
+                if let Body::Dir { entries, .. } = &inode.body {
+                    for (_, ino) in entries.values() {
+                        *names.entry(*ino).or_default() += 1;
+                    }
+                }
+            }
+            for (ino, count) in names.into_iter().filter(|(_, n)| *n > 1) {
+                if let Body::File { data, .. } = &f.inode(ino).body {
+                    found.push((data.clone(), count));
+                }
+            }
+        }
+        found
     }
 
     /// What a folder holds now, skipping the named entries at its top.

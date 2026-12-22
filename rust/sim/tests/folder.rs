@@ -833,6 +833,13 @@ async fn after_every_scan(folder: &Folder, mut check: impl FnMut(&BTreeMap<Strin
     }
 }
 
+/// The table at any moment, also between a change and the scan after it.
+async fn sound_table(folder: &Folder) -> Result<BTreeMap<String, EntryKind>, FolderError> {
+    let rows = table(folder).await?;
+    assert_makes_sense(&rows);
+    Ok(rows)
+}
+
 /// Every folder above a row is a row, and no two names differ only by case.
 fn assert_makes_sense(rows: &BTreeMap<String, EntryKind>) {
     let mut folded = BTreeSet::new();
@@ -1070,6 +1077,150 @@ fn a_delete_that_is_due_takes_no_other_with_it() {
             () = watched => panic!("the folder stopped"),
         }
         assert!(seen);
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// `rm -rf` of the whole folder falls silent for a moment, or for as long as it
+/// takes to delete a large ignored folder, and then goes on to the marker. More
+/// than a few rows are gone by then, so none is deleted.
+#[test]
+fn a_silence_in_the_delete_of_the_whole_folder_deletes_no_rows() {
+    for (before, silent_ms, after) in [
+        (50, 300, 50),
+        (50, 300, 5),
+        (100, 15_000, 0),
+        (11, 15_000, 89),
+    ] {
+        block_on(35, async {
+            let m = Machine::new(&StorageConfig::default(), 35);
+            let names: Vec<String> = (0..before + after).map(|i| format!("{i}.md")).collect();
+            for name in &names {
+                m.write(name, b"one");
+            }
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let delete = async {
+                for name in &names[..before] {
+                    m.remove(name);
+                }
+                m.sleep(Duration::from_millis(silent_ms)).await;
+                for name in &names[before..] {
+                    m.remove(name);
+                }
+                m.sleep(Duration::from_secs(1)).await;
+                m.remove(".attn/marker");
+            };
+            let watched = after_every_scan(&folder, |now| {
+                assert_eq!(now.len(), names.len(), "{before}, {silent_ms} ms, {after}");
+            });
+            tokio::join!(delete, watched);
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A person deletes many files and means it. That is recorded too, later than a
+/// single delete, and whoever asks for the table waits for it.
+#[test]
+fn a_mass_delete_is_recorded_after_a_while() {
+    for asks in [false, true] {
+        block_on(36, async {
+            let m = Machine::new(&StorageConfig::default(), 36);
+            for i in 0..100 {
+                m.write(&format!("d/{i}.md"), b"one");
+            }
+            m.write("a.md", b"one");
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            for i in 0..100 {
+                m.remove(&format!("d/{i}.md"));
+            }
+            m.sleep(Duration::from_secs(1)).await;
+            assert!(!generation(&folder).2);
+            if asks {
+                folder.wait_scan_current().await.unwrap();
+            } else {
+                m.sleep(Duration::from_secs(30)).await;
+            }
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            assert!(generation(&folder).2);
+
+            // The next one is a single delete again.
+            m.remove("a.md");
+            m.sleep(Duration::from_millis(300)).await;
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// Someone deletes what is in a folder, and before that is recorded the peer's
+/// change takes the folder away or puts a file in its place. No row is ever left
+/// without the folder it was in, and the others hear that it is gone.
+#[test]
+fn a_change_that_ends_a_folder_leaves_no_rows_below_it() {
+    for replaced in [false, true] {
+        block_on(37, async {
+            let m = Machine::new(&StorageConfig::default(), 37);
+            m.write("d/a.md", b"one");
+            m.write("d/e/b.md", b"one");
+            m.write("d.md", b"one");
+            let folder = m.open().await;
+            let before = folder.wait_scan_current().await.unwrap().counter;
+            m.remove("d/a.md");
+            m.remove("d/e/b.md");
+            m.st.user_remove_dir(Path::new("/folder/d/e")).unwrap();
+            let done = if replaced {
+                m.st.user_remove_dir(Path::new("/folder/d")).unwrap();
+                let new = bytes(b"a file now", &m.clock);
+                folder
+                    .apply_create(path("d"), new, ApplyMeta::default())
+                    .await
+            } else {
+                folder
+                    .apply_delete_dir(path("d"), ApplyMeta::default())
+                    .await
+            };
+            let Ok(SwapOutcome::Applied { counter, .. }) = done else {
+                panic!("{done:?}");
+            };
+            assert!(counter > before);
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// Someone makes a folder, and the peer's file arrives in it before a scan has
+/// seen it. The file's row comes with one for each folder above it, and the others
+/// hear of those.
+#[test]
+fn a_change_in_a_folder_no_scan_has_seen_records_the_folder_too() {
+    block_on(38, async {
+        let m = Machine::new(&StorageConfig::default(), 38);
+        m.write("d", b"a file for now");
+        let folder = m.open().await;
+        let before = folder.wait_scan_current().await.unwrap().counter;
+        m.remove("d");
+        m.st.user_mkdir(Path::new("/folder/d/e")).unwrap();
+        let done = folder
+            .apply_create(
+                path("d/e/a.md"),
+                bytes(b"one", &m.clock),
+                ApplyMeta::default(),
+            )
+            .await;
+        let Ok(SwapOutcome::Applied { counter, .. }) = done else {
+            panic!("{done:?}");
+        };
+        assert!(counter > before);
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.wait_scan_current().await.unwrap();
         assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         folder.close().await.unwrap();
         m.all_tasks_end().await;
@@ -1840,6 +1991,8 @@ struct Ledger {
     /// Contents an apply expected at its path, so the trash may hold them.
     expected: BTreeSet<Vec<u8>>,
     next: u64,
+    /// Deletes of folders that began and that ended.
+    folder_deletes: (u64, u64),
 }
 
 struct Run {
@@ -1861,6 +2014,26 @@ impl Run {
         }
     }
 
+    /// `rm -rf` of one folder.
+    fn delete_folder(&self, dir: &str) {
+        self.ledger.borrow_mut().folder_deletes.0 += 1;
+        let root = Path::new(FOLDER);
+        for rel in NAMES {
+            if path(rel).parent().is_none_or(|d| d.as_str() != dir) {
+                continue;
+            }
+            let before = self.at(rel);
+            if self.m.st.user_remove(&root.join(rel)).is_ok()
+                && let Some(b) = before
+            {
+                self.ledger.borrow_mut().alive.remove(&b);
+            }
+        }
+        // It may hold something else, or be gone.
+        let _ = self.m.st.user_remove_dir(&root.join(dir));
+        self.ledger.borrow_mut().folder_deletes.1 += 1;
+    }
+
     /// A person writes, moves away or deletes files, now and then.
     async fn edits(&self, mut rng: Rng, steps: u64) {
         for _ in 0..steps {
@@ -1868,6 +2041,12 @@ impl Run {
                 .sleep(Duration::from_micros(rng.below(120_000)))
                 .await;
             let rel = NAMES[rng.index(NAMES.len())];
+            if let Some(dir) = path(rel).parent()
+                && rng.chance(15)
+            {
+                self.delete_folder(dir.as_str());
+                continue;
+            }
             let abs = Path::new(FOLDER).join(rel);
             let before = self.at(rel);
             if rng.chance(25) {
@@ -1912,14 +2091,24 @@ impl Run {
             } else {
                 bytes(&new, &self.m.clock)
             };
-            let Ok(rows) = table(folder).await else {
+            let Ok(rows) = sound_table(folder).await else {
                 return;
             };
             let meta = ApplyMeta {
                 bump_counter: true,
                 ..ApplyMeta::default()
             };
+            let dir = path(rel).parent();
+            let folder_deletes = self.ledger.borrow().folder_deletes;
             let done = match rows.get(rel) {
+                _ if dir.as_ref().is_some_and(|d| rows.contains_key(d.as_str()))
+                    && rng.chance(15) =>
+                {
+                    self.ledger.borrow_mut().folder_deletes.0 += 1;
+                    let done = folder.apply_delete_dir(dir.unwrap(), meta).await;
+                    self.ledger.borrow_mut().folder_deletes.1 += 1;
+                    done
+                }
                 Some(expected @ EntryKind::File { .. }) => {
                     // Remember the bytes the table speaks of, if they are there.
                     if let Some(b) = self.at(rel)
@@ -1935,7 +2124,7 @@ impl Run {
                             .await
                     }
                 }
-                _ => match path(rel).parent() {
+                _ => match dir {
                     Some(dir) if !rows.contains_key(dir.as_str()) => {
                         folder.apply_create_dir(dir, meta).await
                     }
@@ -1945,9 +2134,14 @@ impl Run {
             match done {
                 Err(FolderError::Stopped(_)) => return,
                 // A person who removes a file while the apply looks at it is an
-                // outcome, not an error.
+                // outcome, not an error. If the whole folder goes, it may be an
+                // error, and the peer asks again.
                 Err(FolderError::Swap(SwapError::Io(e))) => {
-                    assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{rel}: {e}");
+                    assert!(
+                        e.kind() != std::io::ErrorKind::NotFound
+                            || self.ledger.borrow().folder_deletes != folder_deletes,
+                        "{rel}: {e}"
+                    );
                 }
                 _ => {}
             }
@@ -1959,10 +2153,11 @@ impl Run {
         for _ in 0..steps {
             self.m.sleep(Duration::from_micros(rng.below(90_000))).await;
             let before = kinds(&self.m.tree());
+            let (_, ended) = self.ledger.borrow().folder_deletes;
             if folder.wait_scan_current().await.is_err() {
                 return;
             }
-            let Ok(rows) = table(folder).await else {
+            let Ok(rows) = sound_table(folder).await else {
                 return;
             };
             if self.m.st.death().is_some() {
@@ -1970,8 +2165,10 @@ impl Run {
                 return;
             }
             let after = kinds(&self.m.tree());
+            // A folder that is there again looks as if it had been there all along.
+            let folders_stood = self.ledger.borrow().folder_deletes.0 == ended;
             for (p, kind) in &before {
-                if after.get(p) == Some(kind) {
+                if after.get(p) == Some(kind) && (folders_stood || *kind != EntryKind::Folder) {
                     assert_eq!(rows.get(p), Some(kind), "{p} was there before the wait");
                 }
             }
@@ -2087,7 +2284,7 @@ fn concurrent_edits_applies_and_crashes_lose_nothing_and_the_table_matches() {
             }
             let folder = run.m.open_on(disk).await.unwrap();
             folder.wait_scan_current().await.unwrap();
-            assert_eq!(table(&folder).await.unwrap(), kinds(&run.m.tree()));
+            assert_eq!(sound_table(&folder).await.unwrap(), kinds(&run.m.tree()));
             folder.close().await.unwrap();
             run.check_nothing_lost();
             run.m.all_tasks_end().await;

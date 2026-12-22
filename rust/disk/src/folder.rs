@@ -55,6 +55,25 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(3600);
 /// later, and of a delete 200 ms later.
 const WATCH_DELAY: Duration = Duration::from_millis(100);
 
+/// Once more rows than this have gone missing, the deletes wait for
+/// [`MASS_DELETE_DELAY`]. This is a judgment, not a measurement. It is about how
+/// many false deletes one silence at the start of an `rm -rf` of the whole folder
+/// can cost, against how many files a person deletes at once and expects to see
+/// gone elsewhere.
+const FEW_DELETES: usize = 10;
+
+/// Many rows gone may be the start of an `rm -rf` of the whole folder. This
+/// outlasts every silence in it, until the marker goes too and the folder stops.
+/// The longest is in ignored folders, which nobody watches: the Notebook has
+/// 11,294 files in them. To delete those took 9.2 s at most in 20 runs on btrfs
+/// at load 34, and 12.5 s at load 64. An ignored folder that takes longer than
+/// this, before the marker's turn comes, still costs the rows that are gone.
+///
+/// The price is that others hear of a mass delete, and of the old names of a
+/// large folder that moved, that much later. Until then the table is not current,
+/// and [`LocalFolder::wait_scan_current`] waits.
+const MASS_DELETE_DELAY: Duration = Duration::from_secs(20);
+
 /// Accepted changes remembered for each outpost, so that one whose answer got
 /// lost can ask again. It bounds how many changes an outpost may have sent
 /// without an answer: the home must not have forgotten any of them. Each is one
@@ -783,7 +802,7 @@ impl Reach {
 /// editor is saving it. Those of many may be the start of the whole folder going
 /// away, and the marker with it, which is no delete at all. So a row is deleted
 /// once its entry has been gone for [`WATCH_DELAY`], and only while no other entry
-/// goes missing.
+/// goes missing. If many are gone, it is [`MASS_DELETE_DELAY`].
 ///
 /// Each row can put the deletes off once, and one that is new since they began to
 /// wait cannot. Otherwise a program that keeps making and removing files would put
@@ -796,6 +815,8 @@ struct Missing {
     counted: BTreeSet<NfcPath>,
     /// When a row last put them off.
     last: Option<Instant>,
+    /// How many did, since the last deletes or since nothing was missing.
+    count: usize,
 }
 
 impl Missing {
@@ -806,6 +827,7 @@ impl Missing {
             .retain(|path, _| still.contains(path) || !scanned.covers(path.as_str()));
         if self.since.is_empty() {
             self.counted.clear();
+            self.count = 0;
         } else {
             self.counted.extend(report.added.iter().cloned());
         }
@@ -816,14 +838,23 @@ impl Missing {
             self.since.insert(path.clone(), now);
             if self.counted.insert(path.clone()) {
                 self.last = Some(now);
+                self.count += 1;
             }
+        }
+    }
+
+    fn delay(&self) -> Duration {
+        if self.count > FEW_DELETES {
+            MASS_DELETE_DELAY
+        } else {
+            WATCH_DELAY
         }
     }
 
     /// When the next deletes are due.
     fn due_at(&self) -> Option<Instant> {
         let first = self.since.values().min()?;
-        Some(self.last.map_or(*first, |last| last.max(*first)) + WATCH_DELAY)
+        Some(self.last.map_or(*first, |last| last.max(*first)) + self.delay())
     }
 
     /// The rows to delete now.
@@ -831,11 +862,13 @@ impl Missing {
         if self.due_at().is_none_or(|at| at > now) {
             return BTreeSet::new();
         }
+        let delay = self.delay();
         // Nothing puts these off any more. What goes missing next counts again.
         self.counted = self.since.keys().cloned().collect();
+        self.count = 0;
         self.since
             .iter()
-            .filter(|(_, since)| **since + WATCH_DELAY <= now)
+            .filter(|(_, since)| **since + delay <= now)
             .map(|(path, _)| path.clone())
             .collect()
     }

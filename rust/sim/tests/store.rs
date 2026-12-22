@@ -201,13 +201,14 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
             assert_eq!(
                 names,
                 vec![
+                    "Café",
                     "Café/a.sync-conflict-m-01010101.txt",
                     "Café/a.txt",
                     "Café/b.txt"
                 ]
             );
             assert_eq!(store2.list_conflicts().await.unwrap().len(), 1);
-            assert_eq!(store2.list_agreed().await.unwrap().len(), 3);
+            assert_eq!(store2.list_agreed().await.unwrap().len(), 4);
             assert_eq!(store2.list_accepted("o1", &[1]).await.unwrap().len(), 1);
             store2.close().await.unwrap();
             st.trace()

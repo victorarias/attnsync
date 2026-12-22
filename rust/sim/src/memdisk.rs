@@ -1569,6 +1569,15 @@ impl Storage {
         st.persist_entry(path)
     }
 
+    /// A person deletes an empty folder. Durable at once.
+    pub fn user_remove_dir(&self, path: &Path) -> io::Result<()> {
+        let mut st = self.lock();
+        st.trace
+            .add(format!("user remove dir {}", path.display()).as_bytes());
+        st.remove(path, true)?;
+        st.persist_entry(path)
+    }
+
     /// Creates a folder and the folders above it, durable at once.
     pub fn user_mkdir(&self, path: &Path) -> io::Result<()> {
         let mut st = self.lock();

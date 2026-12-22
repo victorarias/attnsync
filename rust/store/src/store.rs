@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
@@ -1028,6 +1028,10 @@ impl Store {
 
     /// Atomically deletes non-rename intent `id` (verifying 1 row existed) and
     /// applies `completion` (deletes before upserts) in one SQLite transaction.
+    /// Rows below a path that is no folder any more go too, and a folder above an
+    /// upsert gets its row if it has none. Both count as a change. So a row always
+    /// has the row of its folder, except on an ignored path: a scan keeps the rows
+    /// there, also when it deletes their folder's.
     ///
     /// The `agreed_stamp`, `accepted` op (`outpost`, `op_id`, `path`,
     /// `new_entry`), and `bump_counter` are taken directly from the stored
@@ -1067,20 +1071,39 @@ impl Store {
                 tx.execute("DELETE FROM intents WHERE id = ?1", [id])
                     .map_err(map_sqlite_err)?;
 
-                if !completion.path_deletes.is_empty() {
-                    let mut del_stmt = tx
-                        .prepare("DELETE FROM paths WHERE path = ?1")
+                // What is no folder any more has nothing below it. Rows still there
+                // are of entries that a scan has missed and not yet deleted.
+                let no_folder = completion.path_upserts.iter();
+                let no_folder = no_folder
+                    .filter(|row| row.kind != EntryKind::Folder)
+                    .map(|row| &row.path)
+                    .chain(&completion.path_deletes);
+                let mut also_changed = 0;
+                for p in no_folder {
+                    stop.check()?;
+                    let (first, end) = (format!("{p}/"), format!("{p}0"));
+                    also_changed += tx
+                        .execute(
+                            "DELETE FROM paths WHERE path >= ?1 AND path < ?2",
+                            [first, end],
+                        )
                         .map_err(map_sqlite_err)?;
-                    for p in &completion.path_deletes {
-                        stop.check()?;
-                        del_stmt.execute([p.as_str()]).map_err(map_sqlite_err)?;
-                    }
+                }
+                for p in &completion.path_deletes {
+                    stop.check()?;
+                    tx.execute("DELETE FROM paths WHERE path = ?1", [p.as_str()])
+                        .map_err(map_sqlite_err)?;
                 }
                 if !completion.path_upserts.is_empty() {
                     let mut up_stmt = prepare_upsert_path(tx)?;
                     for row in &completion.path_upserts {
                         stop.check()?;
                         exec_upsert_path(&mut up_stmt, row)?;
+                    }
+                    // What was just written has a folder. No scan may have seen
+                    // that yet, if someone has only now made it.
+                    for row in &completion.path_upserts {
+                        also_changed += add_folders_above(tx, &mut up_stmt, &row.path)?;
                     }
                 }
                 if let Some(ref stamp) = intent.agreed_stamp {
@@ -1113,7 +1136,7 @@ impl Store {
                     upsert_accepted(tx, &accepted_op, completion.accepted_keep_last)?;
                 }
                 stop.check()?;
-                if intent.bump_counter {
+                if intent.bump_counter || also_changed > 0 {
                     bump_meta_counter(tx)
                 } else {
                     read_counter(tx)
@@ -2712,6 +2735,47 @@ fn exec_upsert_path(stmt: &mut rusqlite::Statement<'_>, row: &PathRow) -> Result
     ])
     .map_err(map_sqlite_err)?;
     Ok(())
+}
+
+/// Gives every folder above `path` a row, up to the first that has one. The next
+/// scan fills in the rest of it. Returns how many it wrote.
+fn add_folders_above(
+    tx: &Transaction<'_>,
+    upsert: &mut rusqlite::Statement<'_>,
+    path: &NfcPath,
+) -> Result<usize, StoreError> {
+    let (folder, ..) = split_entry(&EntryKind::Folder);
+    let mut added = 0;
+    let mut above = path.parent();
+    while let Some(dir) = above {
+        let kind: Option<i64> = tx
+            .query_row(
+                "SELECT kind FROM paths WHERE path = ?1",
+                [dir.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if kind == Some(folder) {
+            break;
+        }
+        above = dir.parent();
+        let row = PathRow {
+            path: dir,
+            kind: EntryKind::Folder,
+            size: 0,
+            mtime: UNIX_EPOCH,
+            ctime: UNIX_EPOCH,
+            racy: true,
+            inode: 0,
+            device: 0,
+            is_conflict: false,
+            original: None,
+        };
+        exec_upsert_path(upsert, &row)?;
+        added += 1;
+    }
+    Ok(added)
 }
 
 #[cfg(test)]

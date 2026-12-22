@@ -2,9 +2,10 @@
 //! NFD names to NFC on normalization-sensitive filesystems, detects case/form
 //! collisions and unreadable entries without deleting live rows, skips
 //! re-hashing unchanged files via stored `(inode, device, size, mtime, ctime,
-//! exec, racy)`, and commits diffs in bounded batches with health checks before
-//! every batch.
+//! exec, racy)`, and commits diffs in prefix-closed bounded batches with health
+//! checks before every batch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -13,23 +14,32 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
-use attnsync_kernel::{RelPath, conflict_original_path, fold_key, is_conflict_path};
+use attnsync_kernel::{
+    CONFLICT_MARKER, RelPath, conflict_original_path, fold_key, is_conflict_path,
+};
 use attnsync_store::{EntryKind, Hash, NfcPath, PathRow, Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
-use crate::{Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, is_symlink_error};
+use crate::{
+    Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, is_special_file_error, is_symlink_error,
+};
 
 /// Number of `PathRow` mutations committed per SQLite transaction.
 ///
-/// Receipt: Slice 2 btrfs benchmark measured 512 WAL pages checkpointing in
-/// p50 10.8 ms (max 16.7 ms); 256 `PathRow`s (~45 KiB, ~11 WAL pages) commits
-/// in <2 ms while bounding transaction RAM and keeping cancellation responsive
-/// across a 35,000-file Notebook.
-pub const SCAN_BATCH_ROWS: usize = 256;
+/// Receipt (2026-12-22, ai-sandbox btrfs, `synchronous = FULL`, WAL, 4,096
+/// `PathRow`s):
+/// - `batch =   64`: total 198.1 ms (p50  2.6 ms, max 13.5 ms)
+/// - `batch =  256`: total  72.6 ms (p50  4.0 ms, max  8.2 ms)
+/// - `batch =  512`: total  29.9 ms (p50  3.4 ms, max  5.3 ms)  <-- knee
+/// - `batch = 1024`: total  44.2 ms (p50 13.0 ms, max 16.5 ms)
+///
+/// 512 rows is the throughput/latency knee (~255 ms for a 35,000-file Notebook)
+/// while keeping per-commit cancellation latency <= ~5 ms.
+pub const SCAN_BATCH_ROWS: usize = 512;
 
 /// Timestamp racy window: any file whose `mtime` or `ctime` is within 1 second
-/// of `scan_start` (or in the future relative to `clock.now()`) is recorded
+/// of `min(scan_start, now)` (or in the future relative to `now`) is recorded
 /// with `PathRow.racy = true` so the next scan re-hashes it once timestamps
 /// settle.
 ///
@@ -37,11 +47,14 @@ pub const SCAN_BATCH_ROWS: usize = 256;
 /// filesystems and coarse kernel timer ticks (standard racy-git 1 s margin).
 pub const RACY_WINDOW: Duration = Duration::from_secs(1);
 
-/// Streaming BLAKE3 read buffer size (64 KiB).
-///
-/// Reason: keeps per-file scanner RAM negligible against the 105 MB engine
-/// budget even on 500 MB files while amortizing `DiskFile::read_at` roundtrips.
-const HASH_BUF_BYTES: usize = 64 * 1024;
+/// Streaming BLAKE3 read chunk size, aligned to `RealDisk`'s measured
+/// `READ_CHUNK` (128 KiB, `rust/disk/src/real.rs`).
+const HASH_BUF_BYTES: usize = crate::real::READ_CHUNK;
+
+/// Attempts to read a stable BLAKE3 hash before deferring the path to the next
+/// scan via `ScanReport::unstable_paths` (1 initial read + 1 immediate retry
+/// when a concurrent writer mutates the file mid-read).
+const MAX_HASH_ATTEMPTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameErrorKind {
@@ -106,6 +119,10 @@ pub struct ScanReport {
     pub hashed_files: usize,
     pub name_errors: Vec<NameError>,
     pub unreadable_paths: Vec<NfcPath>,
+    /// Files skipped because they were actively changing during hashing (their
+    /// existing DB row, if any, was preserved; callers should rescan before
+    /// reporting "in sync").
+    pub unstable_paths: Vec<NfcPath>,
 }
 
 pub struct ScanOptions<'a> {
@@ -152,18 +169,25 @@ pub async fn scan_full<D: Disk, C: Clock>(
     check_folder_health(disk, opts.root, opts.marker_abs).await?;
 
     let scan_start = clock.now();
-    let existing_rows = store.list_paths(None).await?;
+    let (meta, existing_rows) = store.snapshot().await?;
     let existing: BTreeMap<NfcPath, PathRow> = existing_rows
         .into_iter()
         .map(|r| (r.path.clone(), r))
         .collect();
 
-    let mut acc = ScanAcc::new(scan_start, existing);
+    let mut acc = ScanAcc::new(scan_start, meta.counter, existing);
     walk_dir(disk, clock, opts, opts.root, None, 0, &mut acc).await?;
     commit_scan(disk, store, opts, acc).await
 }
 
 /// Scans only the specified relative subtrees/paths against `store`.
+///
+/// Ignored paths are filtered out before loading any store rows so ignored
+/// watcher events (such as `.DS_Store` or temp files) never touch SQLite or
+/// disturb live ancestor rows. For each active scope, inspects the scope's
+/// parent directory for fold-key siblings (applying Linux NFD->NFC
+/// normalization, collision detection, and APFS case-rename stale-row cleanup
+/// symmetrically with [`scan_full`]).
 pub async fn scan_scoped<D: Disk, C: Clock>(
     disk: &D,
     clock: &C,
@@ -174,8 +198,12 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
     check_cancel(opts.cancel)?;
     check_folder_health(disk, opts.root, opts.marker_abs).await?;
 
-    let collapsed = collapse_scopes(scopes);
-    if collapsed.is_empty() {
+    let active_scopes: Vec<NfcPath> = collapse_scopes(scopes)
+        .into_iter()
+        .filter(|s| !opts.ignores.is_ignored_path(s.as_str(), opts.fs_behavior))
+        .collect();
+
+    if active_scopes.is_empty() {
         let counter = store.apply_scan_batch(vec![], vec![], false).await?;
         return Ok(ScanReport {
             counter,
@@ -184,21 +212,54 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
             hashed_files: 0,
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
+            unstable_paths: Vec::new(),
         });
     }
 
     let scan_start = clock.now();
+    let initial_counter = store.meta().await?.counter;
+
+    // Group active scopes by parent directory so each parent is read once and
+    // sibling scopes share ancestor lookups cleanly.
+    let mut by_parent: BTreeMap<Option<NfcPath>, Vec<NfcPath>> = BTreeMap::new();
+    for scope in &active_scopes {
+        by_parent
+            .entry(scope.parent())
+            .or_default()
+            .push(scope.clone());
+    }
+
     let mut existing = BTreeMap::new();
-    for scope in &collapsed {
+    let mut context_ancestors: BTreeSet<NfcPath> = BTreeSet::new();
+
+    for (parent_opt, group) in &by_parent {
         check_cancel(opts.cancel)?;
-        for row in store.list_paths(Some(scope)).await? {
-            existing.insert(row.path.clone(), row);
+        let wanted_folds: BTreeSet<String> =
+            group.iter().map(|s| fold_key(s.file_name())).collect();
+
+        // Load every existing DB row under `parent_opt` whose direct child name
+        // shares a `fold_key` with any scoped entry (covers exact match AND
+        // APFS case-rename cleanup when only the new spelling was reported).
+        let parent_rows = store.list_paths(parent_opt.as_ref()).await?;
+        for row in parent_rows {
+            if parent_opt.as_ref() == Some(&row.path) {
+                context_ancestors.insert(row.path.clone());
+                existing.insert(row.path.clone(), row);
+                continue;
+            }
+            if let Some(child_seg) = direct_child_segment(&row.path, parent_opt.as_ref())
+                && wanted_folds.contains(&fold_key(child_seg))
+            {
+                existing.insert(row.path.clone(), row);
+            }
         }
-        // Load ancestor folder rows too so we can create missing ancestor
-        // Folder entries if a newly created file was reported directly.
-        let mut anc = scope.parent();
+
+        // Load higher ancestor rows purely as context (always protected from
+        // Pass-2 deletion).
+        let mut anc = parent_opt.clone();
         while let Some(a) = anc {
-            if !existing.contains_key(&a)
+            if context_ancestors.insert(a.clone())
+                && !existing.contains_key(&a)
                 && let Some(row) = store.get_path(&a).await?
             {
                 existing.insert(row.path.clone(), row);
@@ -207,87 +268,342 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
         }
     }
 
-    let mut acc = ScanAcc::new(scan_start, existing);
-    for scope in &collapsed {
-        check_cancel(opts.cancel)?;
-        if opts
-            .ignores
-            .is_ignored_path(scope.as_str(), opts.fs_behavior)
-        {
-            continue;
-        }
-        // Protect ancestor rows loaded purely for context from Pass-2 deletion.
-        let mut anc = scope.parent();
-        let mut ancestors = Vec::new();
-        while let Some(a) = anc {
-            acc.present_on_disk.insert(a.clone());
-            ancestors.push(a.clone());
-            anc = a.parent();
-        }
-        ancestors.reverse();
+    let mut acc = ScanAcc::new(scan_start, initial_counter, existing);
+    // Mark every context ancestor immediately so Pass 2 can NEVER delete one.
+    for a in &context_ancestors {
+        acc.present_on_disk.insert(a.clone());
+    }
+    let mut ensured_ancestors: BTreeSet<NfcPath> = BTreeSet::new();
 
-        let abs = join_rel_to_root(opts.root, scope);
-        // Check whether `scope` exists on disk (and verify spelling on
-        // case/norm-insensitive filesystems so a differently-cased sibling
-        // isn't misindexed under `scope`'s spelling).
-        match disk.lstat(&abs).await {
-            Ok(meta) => {
-                if (!opts.fs_behavior.case_sensitive || !opts.fs_behavior.normalization_sensitive)
-                    && !exact_chain_matches(disk, opts.root, scope, opts.fs_behavior).await?
-                {
+    for (parent_opt, group) in &by_parent {
+        check_cancel(opts.cancel)?;
+        let depth = parent_opt
+            .as_ref()
+            .map_or(0, |p| p.as_str().matches('/').count() + 1);
+        let wanted_folds: BTreeSet<String> =
+            group.iter().map(|s| fold_key(s.file_name())).collect();
+
+        // Verify ancestor chain spelling on case/norm-insensitive filesystems.
+        if let Some(parent) = parent_opt
+            && (!opts.fs_behavior.case_sensitive || !opts.fs_behavior.normalization_sensitive)
+        {
+            match exact_chain_matches(disk, opts.root, parent, opts.fs_behavior).await? {
+                ChainMatch::Matches => {}
+                ChainMatch::Mismatch => continue,
+                ChainMatch::PermissionDenied => {
+                    for s in group {
+                        acc.protect_entry(s.clone(), FileType::Dir);
+                        acc.unreadable_paths.push(s.clone());
+                    }
                     continue;
                 }
-                // Ensure ancestor directories exist in `paths` as Folder rows.
-                for a in &ancestors {
-                    let a_abs = join_rel_to_root(opts.root, a);
+            }
+        }
+
+        let parent_abs = match parent_opt {
+            Some(p) => join_rel_to_root(opts.root, p),
+            None => opts.root.to_path_buf(),
+        };
+
+        let entries = match disk.read_dir(&parent_abs).await {
+            Ok(e) => e,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) || is_symlink_error(&e) =>
+            {
+                // Parent vanished or was replaced by a file/symlink: all scopes
+                // under it are absent and Pass 2 will delete their stale rows.
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                for s in group {
+                    acc.protect_entry(s.clone(), FileType::Dir);
+                    acc.unreadable_paths.push(s.clone());
+                }
+                continue;
+            }
+            Err(e) => return Err(ScanError::Io(e)),
+        };
+
+        let mut prepared = prepare_dir_entries(
+            disk,
+            opts,
+            &parent_abs,
+            parent_opt.as_ref(),
+            depth,
+            entries,
+            Some(&wanted_folds),
+            &mut acc,
+        )
+        .await?;
+
+        if !prepared.is_empty() {
+            // Ensure ancestor Folder rows exist in `paths` (once per ancestor).
+            let mut chain = Vec::new();
+            let mut cur = parent_opt.clone();
+            while let Some(a) = cur {
+                chain.push(a.clone());
+                cur = a.parent();
+            }
+            chain.reverse();
+            for a in chain {
+                if ensured_ancestors.insert(a.clone()) {
+                    let a_abs = join_rel_to_root(opts.root, &a);
                     if let Ok(am) = disk.lstat(&a_abs).await
                         && am.file_type == FileType::Dir
                     {
-                        record_dir_row(a, &am, &mut acc);
+                        record_dir_row(&a, &am, &mut acc);
                     }
                 }
-                let depth = scope.as_str().matches('/').count();
-                scan_single_entry(disk, clock, opts, &abs, scope, &meta, depth, &mut acc).await?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound || is_symlink_error(&e) => {}
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                acc.present_on_disk.insert(scope.clone());
-                acc.protected_prefixes.push(scope.clone());
-                acc.unreadable_paths.push(scope.clone());
-            }
-            Err(e) => return Err(ScanError::Io(e)),
+        }
+
+        for item in prepared.drain(..) {
+            let entry_abs = parent_abs.join(&item.disk_name);
+            scan_prepared_entry(disk, clock, opts, &entry_abs, item, depth, &mut acc).await?;
         }
     }
 
     commit_scan(disk, store, opts, acc).await
 }
 
+struct PreparedEntry {
+    disk_name: OsString,
+    rel_nfc: NfcPath,
+    file_type: FileType,
+}
+
+enum FoldSlot {
+    One(PreparedEntry),
+    Many(Vec<PreparedEntry>),
+}
+
 struct ScanAcc {
     scan_start: SystemTime,
+    initial_counter: u64,
     existing: BTreeMap<NfcPath, PathRow>,
     present_on_disk: BTreeSet<NfcPath>,
     protected_prefixes: Vec<NfcPath>,
-    content_upserts: Vec<PathRow>,
-    meta_only_upserts: Vec<PathRow>,
+    /// Keyed by `NfcPath` to guarantee zero duplicate upserts across scopes.
+    content_upserts: BTreeMap<NfcPath, PathRow>,
+    meta_only_upserts: BTreeMap<NfcPath, PathRow>,
     hashed_files: usize,
     name_errors: Vec<NameError>,
     unreadable_paths: Vec<NfcPath>,
+    unstable_paths: Vec<NfcPath>,
 }
 
 impl ScanAcc {
-    fn new(scan_start: SystemTime, existing: BTreeMap<NfcPath, PathRow>) -> Self {
+    fn new(
+        scan_start: SystemTime,
+        initial_counter: u64,
+        existing: BTreeMap<NfcPath, PathRow>,
+    ) -> Self {
         Self {
             scan_start,
+            initial_counter,
             existing,
             present_on_disk: BTreeSet::new(),
             protected_prefixes: Vec::new(),
-            content_upserts: Vec::new(),
-            meta_only_upserts: Vec::new(),
+            content_upserts: BTreeMap::new(),
+            meta_only_upserts: BTreeMap::new(),
             hashed_files: 0,
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
+            unstable_paths: Vec::new(),
         }
     }
+
+    fn protect_entry(&mut self, path: NfcPath, file_type: FileType) {
+        self.present_on_disk.insert(path.clone());
+        if file_type == FileType::Dir {
+            self.protected_prefixes.push(path);
+        }
+    }
+}
+
+/// Shared directory-entry preparation for both [`walk_dir`] (full scan) and
+/// [`scan_scoped`] (parent lookup filtered by `only_folds`).
+///
+/// Handles ignores, non-UTF-8 names, Linux `.ATTN` reservation, Linux NFD->NFC
+/// normalization with RO parent lifting, `NfcCollision`, oversized NFC segments,
+/// and `CaseOrNormCollision` grouping via `attnsync_kernel::fold_key`.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_dir_entries<D: Disk>(
+    disk: &D,
+    opts: &ScanOptions<'_>,
+    dir_abs: &Path,
+    rel_prefix: Option<&NfcPath>,
+    depth: usize,
+    mut entries: Vec<crate::DirEntry>,
+    only_folds: Option<&BTreeSet<String>>,
+    acc: &mut ScanAcc,
+) -> Result<Vec<PreparedEntry>, ScanError> {
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut by_fold: BTreeMap<String, FoldSlot> = BTreeMap::new();
+    let mut nfc_collided: BTreeSet<NfcPath> = BTreeSet::new();
+
+    for entry in entries {
+        check_cancel(opts.cancel)?;
+
+        let Some(name_str) = entry.name.to_str() else {
+            if only_folds.is_none() {
+                let display = match rel_prefix {
+                    Some(p) => format!("{}/{}", p.as_str(), entry.name.to_string_lossy()),
+                    None => entry.name.to_string_lossy().into_owned(),
+                };
+                acc.name_errors.push(NameError {
+                    path: display,
+                    reason: NameErrorKind::NonUtf8,
+                });
+            }
+            continue;
+        };
+
+        if opts
+            .ignores
+            .is_ignored_component(name_str, depth, opts.fs_behavior)
+        {
+            continue;
+        }
+
+        // On case-sensitive filesystems (Linux), `.attn` at depth 0 is ignored
+        // above, while any other casing (e.g. `.ATTN`) would alias `.attn` on
+        // macOS APFS: flag it as `CaseOrNormCollision` instead of syncing it.
+        if depth == 0
+            && opts.fs_behavior.case_sensitive
+            && name_str.eq_ignore_ascii_case(".attn")
+            && name_str != ".attn"
+        {
+            let fk = fold_key(name_str);
+            if only_folds.is_none_or(|f| f.contains(&fk)) {
+                acc.name_errors.push(NameError {
+                    path: name_str.to_owned(),
+                    reason: NameErrorKind::CaseOrNormCollision,
+                });
+                if let Ok(rel) = NfcPath::parse(name_str) {
+                    acc.protect_entry(rel, entry.file_type);
+                }
+            }
+            continue;
+        }
+
+        let nfc_name: Cow<'_, str> = if is_str_nfc(name_str) {
+            Cow::Borrowed(name_str)
+        } else {
+            Cow::Owned(name_str.nfc().collect())
+        };
+
+        let fk = fold_key(&nfc_name);
+        if let Some(filter) = only_folds
+            && !filter.contains(&fk)
+        {
+            continue;
+        }
+
+        let rel_nfc = match join_nfc(rel_prefix, &nfc_name) {
+            Ok(p) => p,
+            Err(_) => {
+                let display = match rel_prefix {
+                    Some(p) => format!("{}/{}", p.as_str(), name_str),
+                    None => name_str.to_owned(),
+                };
+                acc.name_errors.push(NameError {
+                    path: display,
+                    reason: NameErrorKind::InvalidPath,
+                });
+                continue;
+            }
+        };
+
+        if opts
+            .ignores
+            .is_ignored_path_prefix(rel_nfc.as_str(), opts.fs_behavior)
+        {
+            continue;
+        }
+
+        let nfc_rename_target = (opts.fs_behavior.normalization_sensitive
+            && name_str != nfc_name.as_ref())
+        .then(|| nfc_name.into_owned());
+        let mut disk_name = entry.name;
+
+        if let Some(target_nfc) = nfc_rename_target {
+            let from_abs = dir_abs.join(&disk_name);
+            let to_abs = dir_abs.join(&target_nfc);
+            match normalize_entry_on_disk(disk, dir_abs, &from_abs, &to_abs).await {
+                Ok(()) => {
+                    disk_name = OsString::from(target_nfc);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    acc.name_errors.push(NameError {
+                        path: rel_nfc.as_str().to_owned(),
+                        reason: NameErrorKind::NfcCollision,
+                    });
+                    acc.protect_entry(rel_nfc.clone(), entry.file_type);
+                    nfc_collided.insert(rel_nfc);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    acc.protect_entry(rel_nfc.clone(), entry.file_type);
+                    acc.unreadable_paths.push(rel_nfc.clone());
+                    nfc_collided.insert(rel_nfc);
+                    continue;
+                }
+                Err(e) => return Err(ScanError::Io(e)),
+            }
+        }
+
+        let prepared = PreparedEntry {
+            disk_name,
+            rel_nfc,
+            file_type: entry.file_type,
+        };
+        match by_fold.remove(&fk) {
+            None => {
+                by_fold.insert(fk, FoldSlot::One(prepared));
+            }
+            Some(FoldSlot::One(prev)) => {
+                by_fold.insert(fk, FoldSlot::Many(vec![prev, prepared]));
+            }
+            Some(FoldSlot::Many(mut list)) => {
+                list.push(prepared);
+                by_fold.insert(fk, FoldSlot::Many(list));
+            }
+        }
+    }
+
+    let mut ready = Vec::with_capacity(by_fold.len());
+    for (_fk, slot) in by_fold {
+        match slot {
+            FoldSlot::Many(group) => {
+                for item in group {
+                    acc.name_errors.push(NameError {
+                        path: item.rel_nfc.as_str().to_owned(),
+                        reason: NameErrorKind::CaseOrNormCollision,
+                    });
+                    acc.protect_entry(item.rel_nfc, item.file_type);
+                }
+            }
+            FoldSlot::One(item) => {
+                if nfc_collided.contains(&item.rel_nfc) {
+                    acc.protect_entry(item.rel_nfc, item.file_type);
+                } else {
+                    ready.push(item);
+                }
+            }
+        }
+    }
+    Ok(ready)
 }
 
 fn walk_dir<'a, D: Disk, C: Clock>(
@@ -302,13 +618,24 @@ fn walk_dir<'a, D: Disk, C: Clock>(
     Box::pin(async move {
         check_cancel(opts.cancel)?;
 
-        let mut entries = match disk.read_dir(dir_abs).await {
+        let entries = match disk.read_dir(dir_abs).await {
             Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) || is_symlink_error(&e) =>
+            {
+                if let Some(pref) = rel_prefix {
+                    acc.present_on_disk.remove(pref);
+                    acc.content_upserts.remove(pref);
+                    acc.meta_only_upserts.remove(pref);
+                }
+                return Ok(());
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 if let Some(pref) = rel_prefix {
-                    acc.present_on_disk.insert(pref.clone());
-                    acc.protected_prefixes.push(pref.clone());
+                    acc.protect_entry(pref.clone(), FileType::Dir);
                     acc.unreadable_paths.push(pref.clone());
                     return Ok(());
                 }
@@ -316,173 +643,58 @@ fn walk_dir<'a, D: Disk, C: Clock>(
             }
             Err(e) => return Err(ScanError::Io(e)),
         };
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-        // First pass over directory entries: filter ignores, handle non-UTF-8,
-        // normalize NFD -> NFC on normalization-sensitive filesystems (Linux),
-        // and group by canonical fold_key to catch case/form collisions.
-        struct PreparedEntry {
-            disk_name: OsString,
-            rel_nfc: NfcPath,
-            file_type: FileType,
-        }
+        let ready =
+            prepare_dir_entries(disk, opts, dir_abs, rel_prefix, depth, entries, None, acc).await?;
 
-        let mut by_fold: BTreeMap<String, Vec<PreparedEntry>> = BTreeMap::new();
-        let mut nfc_collided: BTreeSet<NfcPath> = BTreeSet::new();
-
-        for entry in entries {
-            check_cancel(opts.cancel)?;
-
-            let Some(name_str) = entry.name.to_str() else {
-                let display = match rel_prefix {
-                    Some(p) => format!("{}/{}", p.as_str(), entry.name.to_string_lossy()),
-                    None => entry.name.to_string_lossy().into_owned(),
-                };
-                acc.name_errors.push(NameError {
-                    path: display,
-                    reason: NameErrorKind::NonUtf8,
-                });
-                continue;
-            };
-
-            if opts
-                .ignores
-                .is_ignored_component(name_str, depth, opts.fs_behavior)
-            {
-                continue;
-            }
-
-            let nfc_name: String = if is_str_nfc(name_str) {
-                name_str.to_owned()
-            } else {
-                name_str.nfc().collect()
-            };
-
-            let rel_nfc = match join_nfc(rel_prefix, &nfc_name) {
-                Ok(p) => p,
-                Err(_) => {
-                    let display = match rel_prefix {
-                        Some(p) => format!("{}/{}", p.as_str(), name_str),
-                        None => name_str.to_owned(),
-                    };
-                    acc.name_errors.push(NameError {
-                        path: display,
-                        reason: NameErrorKind::InvalidPath,
-                    });
-                    continue;
-                }
-            };
-
-            if opts
-                .ignores
-                .is_ignored_path(rel_nfc.as_str(), opts.fs_behavior)
-            {
-                continue;
-            }
-
-            let needs_nfc_rename = opts.fs_behavior.normalization_sensitive && name_str != nfc_name;
-            let mut disk_name = entry.name;
-
-            // On Linux (`normalization_sensitive: true`), rename NFD entries to NFC
-            // in place. On collision with an existing NFC sibling, report
-            // `NfcCollision` and protect any existing DB row without descending.
-            if needs_nfc_rename {
-                let from_abs = dir_abs.join(&disk_name);
-                let to_abs = dir_abs.join(&nfc_name);
-                match normalize_entry_on_disk(disk, dir_abs, &from_abs, &to_abs).await {
-                    Ok(()) => {
-                        disk_name = OsString::from(&nfc_name);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        acc.name_errors.push(NameError {
-                            path: rel_nfc.as_str().to_owned(),
-                            reason: NameErrorKind::NfcCollision,
-                        });
-                        acc.present_on_disk.insert(rel_nfc.clone());
-                        if entry.file_type == FileType::Dir {
-                            acc.protected_prefixes.push(rel_nfc.clone());
-                        }
-                        nfc_collided.insert(rel_nfc);
-                        continue;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        // Could not rename (e.g. unwritable parent we couldn't lift):
-                        // do NOT index under NFC since only NFD exists on disk.
-                        acc.present_on_disk.insert(rel_nfc.clone());
-                        if entry.file_type == FileType::Dir {
-                            acc.protected_prefixes.push(rel_nfc.clone());
-                        }
-                        acc.unreadable_paths.push(rel_nfc);
-                        continue;
-                    }
-                }
-            }
-
-            let fk = fold_key(&nfc_name);
-            by_fold.entry(fk).or_default().push(PreparedEntry {
-                disk_name,
-                rel_nfc,
-                file_type: entry.file_type,
-            });
-        }
-
-        // Second pass over grouped entries: flag any fold_key group with >= 2
-        // distinct entries as `CaseOrNormCollision` (and also skip any entry
-        // whose NFC path already collided with an NFD sibling).
-        for (_fk, group) in by_fold {
-            if group.len() > 1 {
-                for item in group {
-                    acc.name_errors.push(NameError {
-                        path: item.rel_nfc.as_str().to_owned(),
-                        reason: NameErrorKind::CaseOrNormCollision,
-                    });
-                    acc.present_on_disk.insert(item.rel_nfc.clone());
-                    if item.file_type == FileType::Dir {
-                        acc.protected_prefixes.push(item.rel_nfc);
-                    }
-                }
-                continue;
-            }
-            let item = group.into_iter().next().expect("non-empty group");
-            if nfc_collided.contains(&item.rel_nfc) {
-                acc.present_on_disk.insert(item.rel_nfc.clone());
-                if item.file_type == FileType::Dir {
-                    acc.protected_prefixes.push(item.rel_nfc);
-                }
-                continue;
-            }
-
+        for item in ready {
             let entry_abs = dir_abs.join(&item.disk_name);
-            let meta = match disk.lstat(&entry_abs).await {
-                Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    acc.present_on_disk.insert(item.rel_nfc.clone());
-                    if item.file_type == FileType::Dir {
-                        acc.protected_prefixes.push(item.rel_nfc.clone());
-                    }
-                    acc.unreadable_paths.push(item.rel_nfc);
-                    continue;
-                }
-                Err(e) => return Err(ScanError::Io(e)),
-            };
-
-            scan_single_entry(
-                disk,
-                clock,
-                opts,
-                &entry_abs,
-                &item.rel_nfc,
-                &meta,
-                depth,
-                acc,
-            )
-            .await?;
+            scan_prepared_entry(disk, clock, opts, &entry_abs, item, depth, acc).await?;
         }
 
         Ok(())
     })
+}
+
+async fn scan_prepared_entry<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    opts: &ScanOptions<'_>,
+    entry_abs: &Path,
+    item: PreparedEntry,
+    depth: usize,
+    acc: &mut ScanAcc,
+) -> Result<(), ScanError> {
+    let meta = match disk.lstat(entry_abs).await {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || is_symlink_error(&e)
+                || is_special_file_error(&e) =>
+        {
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            acc.protect_entry(item.rel_nfc.clone(), item.file_type);
+            acc.unreadable_paths.push(item.rel_nfc);
+            return Ok(());
+        }
+        Err(e) => return Err(ScanError::Io(e)),
+    };
+
+    scan_single_entry(
+        disk,
+        clock,
+        opts,
+        entry_abs,
+        &item.rel_nfc,
+        &meta,
+        depth,
+        acc,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,7 +743,12 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                     });
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 acc.present_on_disk.remove(rel_nfc);
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -583,7 +800,9 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                 }
                 HashOutcome::Unstable => {
                     // Keep in `present_on_disk` so Pass 2 never deletes a live
-                    // file being actively written; next scan will pick it up.
+                    // file being actively written, and report it so callers
+                    // know to rescan before claiming "in sync".
+                    acc.unstable_paths.push(rel_nfc.clone());
                 }
             }
         }
@@ -604,15 +823,26 @@ async fn hash_file_stable<D: Disk>(
     abs_path: &Path,
     cancel: &CancellationToken,
 ) -> Result<HashOutcome, ScanError> {
-    for _attempt in 0..2 {
+    for _attempt in 0..MAX_HASH_ATTEMPTS {
         check_cancel(cancel)?;
         let mut file = match disk.open(abs_path).await {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashOutcome::Vanished),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(HashOutcome::Vanished);
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Ok(HashOutcome::Unreadable);
             }
-            Err(e) if is_symlink_error(&e) || e.kind() == io::ErrorKind::IsADirectory => {
+            Err(e)
+                if is_symlink_error(&e)
+                    || is_special_file_error(&e)
+                    || e.kind() == io::ErrorKind::IsADirectory =>
+            {
                 return Ok(HashOutcome::Unstable);
             }
             Err(e) => return Err(ScanError::Io(e)),
@@ -649,7 +879,20 @@ async fn hash_file_stable<D: Disk>(
         };
         let path_meta = match disk.lstat(abs_path).await {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashOutcome::Vanished),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(HashOutcome::Vanished);
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(HashOutcome::Unreadable);
+            }
+            Err(e) if is_symlink_error(&e) || is_special_file_error(&e) => {
+                return Ok(HashOutcome::Unstable);
+            }
             Err(e) => return Err(ScanError::Io(e)),
         };
 
@@ -683,19 +926,37 @@ async fn normalize_entry_on_disk<D: Disk>(
     if lifted {
         disk.set_writable(parent_abs, true).await?;
     }
-    let res = match disk.rename_noreplace(from_abs, to_abs).await {
-        Ok(()) => disk.sync_dir(parent_abs).await,
-        Err(e) => Err(e),
+    let rename_res = disk.rename_noreplace(from_abs, to_abs).await;
+    // Restore read-only mode BEFORE `sync_dir(parent_abs)` so a power loss can
+    // never leave a read-only directory durably writable on disk.
+    let restore_res = if lifted {
+        disk.set_writable(parent_abs, false).await
+    } else {
+        Ok(())
     };
-    if lifted {
-        let _ = disk.set_writable(parent_abs, false).await;
-        let _ = disk.sync_dir(parent_abs).await;
-    }
-    res
+    let sync_res = if rename_res.is_ok() || lifted {
+        disk.sync_dir(parent_abs).await
+    } else {
+        Ok(())
+    };
+    rename_res?;
+    restore_res?;
+    sync_res
 }
 
 fn record_dir_row(rel_nfc: &NfcPath, meta: &Meta, acc: &mut ScanAcc) {
     let (is_conflict, original) = conflict_fields(rel_nfc);
+    // Folders do not use `mtime`/`ctime` for hash-skipping, so when a folder
+    // row already exists with identical `(Folder, is_conflict, original)`, do
+    // not emit a metadata-only SQLite write just because an ignored file (e.g.
+    // `.DS_Store`) touched the directory's timestamps.
+    if let Some(ex) = acc.existing.get(rel_nfc)
+        && ex.kind == EntryKind::Folder
+        && ex.is_conflict == is_conflict
+        && ex.original == original
+    {
+        return;
+    }
     let row = PathRow {
         path: rel_nfc.clone(),
         kind: EntryKind::Folder,
@@ -708,22 +969,25 @@ fn record_dir_row(rel_nfc: &NfcPath, meta: &Meta, acc: &mut ScanAcc) {
         is_conflict,
         original,
     };
-    classify_upsert(row, acc);
+    acc.content_upserts.insert(row.path.clone(), row);
 }
 
 fn classify_upsert(row: PathRow, acc: &mut ScanAcc) {
     match acc.existing.get(&row.path) {
-        None => acc.content_upserts.push(row),
+        None => {
+            acc.content_upserts.insert(row.path.clone(), row);
+        }
         Some(ex) => {
             if ex.kind != row.kind
                 || ex.is_conflict != row.is_conflict
                 || ex.original != row.original
             {
-                acc.content_upserts.push(row);
+                acc.meta_only_upserts.remove(&row.path);
+                acc.content_upserts.insert(row.path.clone(), row);
             } else if ex != &row {
                 // Only stat metadata or `racy` flag changed; update row without
                 // bumping `meta.counter`.
-                acc.meta_only_upserts.push(row);
+                acc.meta_only_upserts.insert(row.path.clone(), row);
             }
         }
     }
@@ -752,44 +1016,83 @@ async fn commit_scan<D: Disk>(
         deletes.push(path.clone());
     }
 
+    let has_content_changes = !acc.content_upserts.is_empty() || !deletes.is_empty();
     let total_upserts = acc.content_upserts.len() + acc.meta_only_upserts.len();
     let total_deletes = deletes.len();
 
     if total_upserts == 0 && total_deletes == 0 {
-        let counter = store.apply_scan_batch(vec![], vec![], false).await?;
         return Ok(ScanReport {
-            counter,
+            counter: acc.initial_counter,
             upserts: 0,
             deletes: 0,
             hashed_files: acc.hashed_files,
             name_errors: acc.name_errors,
             unreadable_paths: acc.unreadable_paths,
+            unstable_paths: acc.unstable_paths,
         });
     }
 
-    let mut counter = 0u64;
+    let mut counter = acc.initial_counter;
 
-    // 1. Metadata-only updates (e.g. `racy: true -> false` after settling)
-    //    never bump `meta.counter`.
-    for chunk in acc.meta_only_upserts.chunks(SCAN_BATCH_ROWS) {
-        check_cancel(opts.cancel)?;
-        check_folder_health(disk, opts.root, opts.marker_abs).await?;
-        counter = store
-            .apply_scan_batch(chunk.to_vec(), vec![], false)
-            .await?;
-    }
+    if !has_content_changes {
+        // Metadata-only updates (e.g. clearing `racy: true -> false` on
+        // unchanged files): commit without bumping `meta.counter`.
+        let mut meta_rows: Vec<PathRow> = acc.meta_only_upserts.into_values().collect();
+        while !meta_rows.is_empty() {
+            let take = meta_rows.len().min(SCAN_BATCH_ROWS);
+            let batch: Vec<PathRow> = meta_rows.drain(..take).collect();
+            check_cancel(opts.cancel)?;
+            check_folder_health(disk, opts.root, opts.marker_abs).await?;
+            counter = store.apply_scan_batch(batch, vec![], false).await?;
+        }
+    } else {
+        // Fold any meta-only upserts into the content-changing stream so a
+        // single scan commits atomically with minimal SQLite fsyncs.
+        let mut upserts: Vec<PathRow> = acc
+            .content_upserts
+            .into_values()
+            .chain(acc.meta_only_upserts.into_values())
+            .collect();
 
-    // 2. Content upserts and deletes bump `meta.counter` atomically per batch,
-    //    re-checking folder root & marker before every commit batch.
-    for chunk in acc.content_upserts.chunks(SCAN_BATCH_ROWS) {
-        check_cancel(opts.cancel)?;
-        check_folder_health(disk, opts.root, opts.marker_abs).await?;
-        counter = store.apply_scan_batch(chunk.to_vec(), vec![], true).await?;
-    }
-    for chunk in deletes.chunks(SCAN_BATCH_ROWS) {
-        check_cancel(opts.cancel)?;
-        check_folder_health(disk, opts.root, opts.marker_abs).await?;
-        counter = store.apply_scan_batch(vec![], chunk.to_vec(), true).await?;
+        // Preserve `attnsync_kernel::Tree` prefix-closure and avoid phantom
+        // case-collisions at every transaction boundary:
+        // - Deletes run bottom-up (children before parent folder).
+        // - Upserts run top-down (parent folder before children).
+        // - When everything fits in one batch, commit atomically together;
+        //   otherwise commit bottom-up delete batches BEFORE top-down upsert
+        //   batches so a dir->file replacement or case-rename never leaves a
+        //   child under a non-folder or both case spellings across batches.
+        deletes.sort_by(|a, b| {
+            path_depth(b)
+                .cmp(&path_depth(a))
+                .then_with(|| b.as_str().cmp(a.as_str()))
+        });
+        upserts.sort_by(|a, b| {
+            path_depth(&a.path)
+                .cmp(&path_depth(&b.path))
+                .then_with(|| a.path.as_str().cmp(b.path.as_str()))
+        });
+
+        if upserts.len() + deletes.len() <= SCAN_BATCH_ROWS {
+            check_cancel(opts.cancel)?;
+            check_folder_health(disk, opts.root, opts.marker_abs).await?;
+            counter = store.apply_scan_batch(upserts, deletes, true).await?;
+        } else {
+            while !deletes.is_empty() {
+                let take = deletes.len().min(SCAN_BATCH_ROWS);
+                let batch: Vec<NfcPath> = deletes.drain(..take).collect();
+                check_cancel(opts.cancel)?;
+                check_folder_health(disk, opts.root, opts.marker_abs).await?;
+                counter = store.apply_scan_batch(vec![], batch, true).await?;
+            }
+            while !upserts.is_empty() {
+                let take = upserts.len().min(SCAN_BATCH_ROWS);
+                let batch: Vec<PathRow> = upserts.drain(..take).collect();
+                check_cancel(opts.cancel)?;
+                check_folder_health(disk, opts.root, opts.marker_abs).await?;
+                counter = store.apply_scan_batch(batch, vec![], true).await?;
+            }
+        }
     }
 
     Ok(ScanReport {
@@ -799,7 +1102,12 @@ async fn commit_scan<D: Disk>(
         hashed_files: acc.hashed_files,
         name_errors: acc.name_errors,
         unreadable_paths: acc.unreadable_paths,
+        unstable_paths: acc.unstable_paths,
     })
+}
+
+fn path_depth(p: &NfcPath) -> usize {
+    p.as_str().bytes().filter(|&b| b == b'/').count()
 }
 
 fn is_racy_times(
@@ -808,11 +1116,17 @@ fn is_racy_times(
     scan_start: SystemTime,
     now: SystemTime,
 ) -> bool {
-    let cutoff = scan_start.checked_sub(RACY_WINDOW).unwrap_or(UNIX_EPOCH);
+    let cutoff = scan_start
+        .min(now)
+        .checked_sub(RACY_WINDOW)
+        .unwrap_or(UNIX_EPOCH);
     mtime >= cutoff || ctime >= cutoff || mtime > now || ctime > now
 }
 
 fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {
+    if !path.file_name().contains(CONFLICT_MARKER) {
+        return (false, None);
+    }
     let Ok(rel) = RelPath::parse(path.as_str()) else {
         return (false, None);
     };
@@ -849,6 +1163,25 @@ fn join_rel_to_root(root: &Path, rel: &NfcPath) -> PathBuf {
     out
 }
 
+/// Returns the first component of `path` directly beneath `parent` (or `path`'s
+/// top-level component when `parent` is `None`).
+fn direct_child_segment<'a>(path: &'a NfcPath, parent: Option<&NfcPath>) -> Option<&'a str> {
+    let rest = match parent {
+        Some(p) => path.as_str().strip_prefix(p.as_str())?.strip_prefix('/')?,
+        None => path.as_str(),
+    };
+    Some(match rest.find('/') {
+        Some(i) => &rest[..i],
+        None => rest,
+    })
+}
+
+enum ChainMatch {
+    Matches,
+    Mismatch,
+    PermissionDenied,
+}
+
 /// Verifies that every relative component from `root` down to `rel` matches
 /// `rel`'s exact case (and NFC-normalized form when `!normalization_sensitive`).
 async fn exact_chain_matches<D: Disk>(
@@ -856,17 +1189,27 @@ async fn exact_chain_matches<D: Disk>(
     root: &Path,
     rel: &NfcPath,
     beh: FsBehavior,
-) -> Result<bool, ScanError> {
+) -> Result<ChainMatch, ScanError> {
     let mut cur = root.to_path_buf();
     for seg in rel.as_str().split('/') {
         cur.push(seg);
         let exact = match disk.exact_name(&cur).await {
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) || is_symlink_error(&e) =>
+            {
+                return Ok(ChainMatch::Mismatch);
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(ChainMatch::PermissionDenied);
+            }
             Err(e) => return Err(ScanError::Io(e)),
         };
         let Some(exact_str) = exact.to_str() else {
-            return Ok(false);
+            return Ok(ChainMatch::Mismatch);
         };
         let matches = if beh.normalization_sensitive || is_str_nfc(exact_str) {
             exact_str == seg
@@ -875,17 +1218,18 @@ async fn exact_chain_matches<D: Disk>(
             nfc == seg
         };
         if !matches {
-            return Ok(false);
+            return Ok(ChainMatch::Mismatch);
         }
     }
-    Ok(true)
+    Ok(ChainMatch::Matches)
 }
 
 /// Deduplicates and removes redundant descendant scopes so each subtree is
-/// scanned at most once.
+/// scanned at most once. Sorts by path segments so `"notes/page.md"` always
+/// follows `"notes"` directly (never separated by `"notes.md"` where `'.' < '/'`).
 fn collapse_scopes(scopes: &[NfcPath]) -> Vec<NfcPath> {
     let mut sorted: Vec<NfcPath> = scopes.to_vec();
-    sorted.sort();
+    sorted.sort_by(|a, b| a.as_str().split('/').cmp(b.as_str().split('/')));
     sorted.dedup();
     let mut out: Vec<NfcPath> = Vec::with_capacity(sorted.len());
     for p in sorted {

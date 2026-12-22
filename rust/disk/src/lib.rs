@@ -71,6 +71,29 @@ pub fn is_swap_unsupported(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|e| e.is::<SwapUnsupported>())
 }
 
+#[derive(Debug)]
+struct SpecialFile;
+
+impl fmt::Display for SpecialFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unsupported special file type (FIFO, socket, or device)")
+    }
+}
+
+impl std::error::Error for SpecialFile {}
+
+/// Returns the distinct error used when a [`Disk`] call encounters a special
+/// file (FIFO, socket, device) that attnsync does not sync.
+pub fn special_file_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, SpecialFile)
+}
+
+/// Returns `true` when `err` indicates a [`Disk`] call encountered an
+/// unsupported special file (FIFO, socket, device).
+pub fn is_special_file_error(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<SpecialFile>())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileType {
     File,

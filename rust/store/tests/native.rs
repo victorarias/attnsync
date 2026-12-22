@@ -156,6 +156,7 @@ async fn populate_fixture(db_path: &Path) {
             op: IntentOp::Create,
             path: NfcPath::parse("notes/added.txt").unwrap(),
             to_path: None,
+            agreed_from: None,
             stage_path: "stage-done".into(),
             stage_inode: 555,
             parent_was_ro: false,
@@ -197,6 +198,7 @@ async fn populate_fixture(db_path: &Path) {
             op: IntentOp::Replace,
             path: NfcPath::parse("notes/café.md").unwrap(),
             to_path: None,
+            agreed_from: None,
             stage_path: "stage-pending".into(),
             stage_inode: 0x9000_0000_0000_0001,
             parent_was_ro: true,
@@ -213,6 +215,27 @@ async fn populate_fixture(db_path: &Path) {
                 counter: 2,
             }),
             accepted: Some(("outpost-a".into(), 8)),
+            bump_counter: true,
+        })
+        .await
+        .unwrap();
+
+    store
+        .insert_intent(NewIntent {
+            op: IntentOp::Rename,
+            path: NfcPath::parse("notes/Case").unwrap(),
+            to_path: Some(NfcPath::parse("notes/CASE").unwrap()),
+            agreed_from: Some(NfcPath::parse("notes/case").unwrap()),
+            stage_path: String::new(),
+            stage_inode: 104,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: None,
+            agreed_stamp: Some(AgreedStamp {
+                term: "term-alpha".into(),
+                counter: 3,
+            }),
+            accepted: Some(("outpost-a".into(), 9)),
             bump_counter: true,
         })
         .await
@@ -302,9 +325,10 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     assert_eq!(agreed[0].path.as_str(), "notes/café.md");
 
     let intents = store.list_intents().await.unwrap();
-    assert_eq!(intents.len(), 1);
+    assert_eq!(intents.len(), 2);
     assert_eq!(intents[0].op, IntentOp::Replace);
     assert_eq!(intents[0].to_path, None);
+    assert_eq!(intents[0].agreed_from, None);
     assert_eq!(intents[0].stage_path, "stage-pending");
     assert_eq!(intents[0].stage_inode, 0x9000_0000_0000_0001);
     assert!(intents[0].parent_was_ro);
@@ -317,6 +341,21 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     );
     assert_eq!(intents[0].accepted, Some(("outpost-a".into(), 8)));
     assert!(intents[0].bump_counter);
+
+    assert_eq!(intents[1].op, IntentOp::Rename);
+    assert_eq!(intents[1].path.as_str(), "notes/Case");
+    assert_eq!(
+        intents[1].to_path.as_ref().map(NfcPath::as_str),
+        Some("notes/CASE")
+    );
+    assert_eq!(
+        intents[1].agreed_from.as_ref().map(NfcPath::as_str),
+        Some("notes/case")
+    );
+    assert_eq!(intents[1].stage_path, "");
+    assert_eq!(intents[1].stage_inode, 104);
+    assert_eq!(intents[1].accepted, Some(("outpost-a".into(), 9)));
+    assert!(intents[1].bump_counter);
 
     let accepted = store.list_accepted("outpost-a", &[7, 99]).await.unwrap();
     assert_eq!(accepted.len(), 1);
@@ -772,6 +811,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             op: IntentOp::Replace,
             path: NfcPath::parse("café/sub/note.md").unwrap(),
             to_path: None,
+            agreed_from: None,
             stage_path: "st-block".into(),
             stage_inode: 7,
             parent_was_ro: false,
@@ -790,7 +830,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     store.clear_intent(blocking_id).await.unwrap();
     assert!(!store.is_poisoned());
 
-    // Local rename (`agreed_stamp: None`) renames `paths` but leaves `agreed` intact.
+    // Local rename (`agreed_rename: None`) renames `paths` but leaves `agreed` intact.
     assert_eq!(
         store
             .rename_path_prefix(&from, &to, None, true)
@@ -804,12 +844,14 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         "local rename must not rewrite agreed"
     );
 
-    // Remote case rename via `complete_rename_intent` renames both `paths` and `agreed`.
+    // Three-way remote case rename (`paths`: `Café -> CAFÉ`, `agreed`: `café -> CAFÉ`)
+    // via `complete_rename_intent` renames both `paths` and `agreed` atomically.
     let rename_id = store
         .insert_intent(NewIntent {
             op: IntentOp::Rename,
             path: to.clone(),
             to_path: Some(NfcPath::parse("CAFÉ").unwrap()),
+            agreed_from: Some(from.clone()),
             stage_path: String::new(),
             stage_inode: 1,
             parent_was_ro: false,
@@ -836,10 +878,13 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             rename_id,
             &to,
             &NfcPath::parse("CAFÉ").unwrap(),
-            Some(AgreedStamp {
-                term: "term-r".into(),
-                counter: 2,
-            }),
+            Some((
+                from.clone(),
+                AgreedStamp {
+                    term: "term-r".into(),
+                    counter: 2,
+                },
+            )),
             Some((
                 AcceptedOp {
                     outpost: "o-ren".into(),
@@ -856,6 +901,11 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     assert_eq!(c2, 2);
     assert!(store.list_intents().await.unwrap().is_empty());
     assert_eq!(store.meta().await.unwrap().agreed_counter, 2);
+    assert_eq!(
+        store.list_agreed().await.unwrap()[0].path.as_str(),
+        "CAFÉ/sub/note.md",
+        "three-way agreed_from rename must update agreed rows"
+    );
     let all = store.list_paths(None).await.unwrap();
     let names: Vec<&str> = all.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(
@@ -875,6 +925,79 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             NfcPath::parse("CAFÉ/sub/note.sync-conflict-m-01010101.md").unwrap(),
             Some(NfcPath::parse("CAFÉ/sub/note.md").unwrap()),
         )]
+    );
+
+    // Three-way rename where `from` and `agreed_from` have DIFFERENT char lengths
+    // (e.g. German `ß` (1 char) vs `SS` (2 chars), which share fold_key).
+    store
+        .apply_scan_batch(
+            vec![
+                PathRow {
+                    path: NfcPath::parse("straße").unwrap(),
+                    kind: EntryKind::Folder,
+                    size: 0,
+                    mtime: t,
+                    ctime: t,
+                    racy: false,
+                    inode: 50,
+                    device: 1,
+                    is_conflict: false,
+                    original: None,
+                },
+                sample_file("straße/map.txt", 8, false, 10, t),
+            ],
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("STRASSE/map.txt").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(8),
+                    exec: false,
+                },
+            }],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "term-r".into(),
+                counter: 3,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .rename_path_prefix(
+            &NfcPath::parse("straße").unwrap(),
+            &NfcPath::parse("Strasse").unwrap(),
+            Some((
+                NfcPath::parse("STRASSE").unwrap(),
+                AgreedStamp {
+                    term: "term-r".into(),
+                    counter: 4,
+                },
+            )),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_path(&NfcPath::parse("Strasse/map.txt").unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .list_agreed()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.path.as_str() == "Strasse/map.txt"),
+        "agreed_from with different char length (`STRASSE` vs `straße`) must rewrite cleanly"
     );
 
     store.close().await.unwrap();
@@ -937,6 +1060,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             op: IntentOp::Create,
             path: NfcPath::parse("aborted.txt").unwrap(),
             to_path: None,
+            agreed_from: None,
             stage_path: "st-abort".into(),
             stage_inode: 11,
             parent_was_ro: false,
@@ -962,6 +1086,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
                 op: IntentOp::Replace,
                 path: NfcPath::parse("doc.md").unwrap(),
                 to_path: None,
+                agreed_from: None,
                 stage_path: format!("st-{op_id}"),
                 stage_inode: op_id,
                 parent_was_ro: false,
@@ -1206,7 +1331,10 @@ async fn native_double_open_locked_nofollow_cancel_and_corrupt_rows() {
         "{link_err:?}"
     );
 
-    // NfcPath validation rejects invalid paths and NFD.
+    // NfcPath validation rejects invalid paths, NFD, and >255-byte segments.
+    let too_long_ascii = "a".repeat(256);
+    let max_ascii = "a".repeat(255);
+    let too_long_utf8 = "é".repeat(128); // 256 bytes in UTF-8 NFC
     for bad in [
         "",
         "/abs",
@@ -1218,9 +1346,13 @@ async fn native_double_open_locked_nofollow_cancel_and_corrupt_rows() {
         "a/../b",
         "a\0b",
         "cafe\u{0301}",
+        too_long_ascii.as_str(),
+        too_long_utf8.as_str(),
     ] {
         assert!(NfcPath::parse(bad).is_err(), "expected error for {bad:?}");
     }
+    assert!(NfcPath::parse(max_ascii).is_ok());
+    assert!(NfcPath::normalize(&too_long_utf8).is_err());
     assert_eq!(NfcPath::normalize("cafe\u{0301}").unwrap().as_str(), "café");
 }
 
@@ -1402,10 +1534,45 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
     assert_eq!(m2.agreed_counter, 0);
     assert_eq!(reopened.list_agreed().await.unwrap().len(), 2);
 
-    // Refuses empty term or decreasing counter on same term.
+    // Refuses empty term or decreasing counter on same term when `KeepRows`.
     assert!(matches!(
         reopened
             .switch_agreed_term(String::new(), 0, AgreedTermMode::KeepRows)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reopened
+            .record_agreed_batch(AgreedBatch {
+                upserts: vec![],
+                deletes: vec![],
+                stamp: AgreedStamp {
+                    term: String::new(),
+                    counter: 0,
+                },
+            })
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reopened
+            .insert_intent(NewIntent {
+                op: IntentOp::Delete,
+                path: NfcPath::parse("kept.md").unwrap(),
+                to_path: None,
+                agreed_from: None,
+                stage_path: String::new(),
+                stage_inode: 0,
+                parent_was_ro: false,
+                expected: None,
+                new_entry: None,
+                agreed_stamp: Some(AgreedStamp {
+                    term: String::new(),
+                    counter: 0,
+                }),
+                accepted: None,
+                bump_counter: false,
+            })
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
@@ -1419,6 +1586,14 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
+    // `DiscardRows` resets even on the SAME term (Home snapshot rollback -> content comparison).
+    let m3 = reopened
+        .switch_agreed_term("T-move".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    assert_eq!(m3.agreed_term, "T-move");
+    assert_eq!(m3.agreed_counter, 0);
+    assert!(reopened.list_agreed().await.unwrap().is_empty());
     assert!(!reopened.is_poisoned());
     reopened.close().await.unwrap();
 }

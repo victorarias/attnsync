@@ -721,30 +721,50 @@ impl Store {
     /// `original` pointers under `from`) in one transaction.
     ///
     /// Only renames `agreed` rows (and advances `meta.agreed_counter` via
-    /// `MAX`) when `agreed_stamp` is `Some(stamp)` (enforcing
-    /// `stamp.term == current.agreed_term`). Local renames pass `None` so
-    /// `agreed` keeps Home's truth.
+    /// `MAX`) when `agreed_rename` is `Some((agreed_from, stamp))` (enforcing
+    /// `stamp.term == current.agreed_term`). `agreed_from` may differ from
+    /// `from` (for three-way `Action::RenameCase` where `agreed`, `outpost`,
+    /// and `home` hold three distinct case spellings). Local renames pass
+    /// `None` so `agreed` keeps Home's truth.
     ///
     /// Uses Unicode character counts for SQLite's `substr()` so multi-byte
     /// UTF-8 prefixes rename accurately. Performs zero writes if `from == to`
-    /// or no rows match (when `agreed_stamp` is `None`). Rejects overlapping
-    /// ancestor/descendant renames, overlapping pending intents (on either
-    /// `path` or `to_path`), wrong `agreed_term`, and destination collisions
-    /// without poisoning the store.
+    /// or no rows match (when `agreed_rename` is `None`). Rejects overlapping
+    /// ancestor/descendant renames, overlapping pending intents (on `path`,
+    /// `to_path`, or `agreed_from`), empty/mismatched `agreed_term`, and
+    /// destination collisions without poisoning the store.
     pub async fn rename_path_prefix(
         &self,
         from: &NfcPath,
         to: &NfcPath,
-        agreed_stamp: Option<AgreedStamp>,
+        agreed_rename: Option<(NfcPath, AgreedStamp)>,
         bump_counter: bool,
     ) -> Result<u64, StoreError> {
+        self.check_ready()?;
+        if let Some((ref af, ref stamp)) = agreed_rename {
+            if stamp.term.is_empty() {
+                return Err(StoreError::InvalidArgument(
+                    "agreed_term must not be empty".into(),
+                ));
+            }
+            if af != to && (to.starts_with_dir(af) || af.starts_with_dir(to)) {
+                return Err(StoreError::InvalidArgument(format!(
+                    "cannot rename overlapping agreed prefix {af} -> {to}"
+                )));
+            }
+        }
         if from == to {
-            if let Some(stamp) = agreed_stamp {
+            if let Some((af, stamp)) = agreed_rename {
                 let stamp_counter_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
+                let to_owned = to.clone();
                 return self
                     .exec(true, move |conn, stop, rb| {
                         with_write_tx(conn, stop, rb, |tx| {
                             apply_agreed_stamp(tx, &stamp, stamp_counter_i64)?;
+                            if af != to_owned {
+                                check_no_overlapping_intents(tx, None, &af, &to_owned, None)?;
+                                rename_agreed_in_tx(tx, &af, &to_owned)?;
+                            }
                             read_counter(tx)
                         })
                     })
@@ -759,25 +779,23 @@ impl Store {
                 "cannot rename overlapping prefix {from} -> {to}"
             )));
         }
-        let stamp_counter_i64 = agreed_stamp
+        let stamp_counter_i64 = agreed_rename
             .as_ref()
-            .map(|s| u64_to_ordered_i64(s.counter, "agreed_counter"))
+            .map(|(_, s)| u64_to_ordered_i64(s.counter, "agreed_counter"))
             .transpose()?;
         let from_owned = from.clone();
         let to_owned = to.clone();
-        let substr_start = i64::try_from(from.as_str().chars().count() + 1)
-            .map_err(|_| StoreError::InvalidArgument("prefix length overflow".into()))?;
 
         self.exec(true, move |conn, stop, rb| {
+            stop.check()?;
             let from_s = from_owned.as_str();
             let lo = format!("{from_s}/");
             let hi = format!("{from_s}0");
 
-            // Check outside a write transaction when there is no agreed stamp
-            // and no pending intents overlap, so a zero-match call performs zero
-            // SQLite writes.
-            check_no_overlapping_intents(conn, None, &from_owned, &to_owned)?;
-            if agreed_stamp.is_none() {
+            // Check outside a write transaction when there is no agreed rename
+            // so a zero-match call performs zero SQLite writes.
+            if agreed_rename.is_none() {
+                check_no_overlapping_intents(conn, None, &from_owned, &to_owned, None)?;
                 let matched: i64 = conn
                     .query_row(
                         "SELECT EXISTS(
@@ -795,15 +813,18 @@ impl Store {
             }
 
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_overlapping_intents(tx, None, &from_owned, &to_owned)?;
-                rename_paths_in_tx(tx, &from_owned, &to_owned, substr_start)?;
-                if let Some(stamp) = &agreed_stamp {
+                let af_ref = agreed_rename.as_ref().map(|(af, _)| af);
+                check_no_overlapping_intents(tx, None, &from_owned, &to_owned, af_ref)?;
+                let changed = rename_paths_in_tx(tx, &from_owned, &to_owned)?;
+                if let Some((af, stamp)) = &agreed_rename {
                     let c_i64 = stamp_counter_i64.expect("validated above");
                     apply_agreed_stamp(tx, stamp, c_i64)?;
-                    rename_agreed_in_tx(tx, &from_owned, &to_owned, substr_start)?;
+                    if af != &to_owned {
+                        rename_agreed_in_tx(tx, af, &to_owned)?;
+                    }
                 }
                 stop.check()?;
-                if bump_counter {
+                if bump_counter && changed > 0 {
                     bump_meta_counter(tx)
                 } else {
                     read_counter(tx)
@@ -818,6 +839,7 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub async fn insert_intent(&self, intent: NewIntent) -> Result<i64, StoreError> {
+        self.check_ready()?;
         let is_rename = intent.op == IntentOp::Rename;
         if is_rename != intent.to_path.is_some() {
             return Err(StoreError::InvalidArgument(
@@ -825,10 +847,42 @@ impl Store {
                     .into(),
             ));
         }
-        if is_rename != intent.stage_path.is_empty() {
+        if is_rename && !intent.stage_path.is_empty() {
             return Err(StoreError::InvalidArgument(
-                "Rename intent requires empty stage_path; non-Rename intents require non-empty stage_path".into(),
+                "Rename intent requires empty stage_path".into(),
             ));
+        }
+        if let Some(ref to) = intent.to_path
+            && (&intent.path == to
+                || to.starts_with_dir(&intent.path)
+                || intent.path.starts_with_dir(to))
+        {
+            return Err(StoreError::InvalidArgument(format!(
+                "invalid rename intent prefix {} -> {to}",
+                intent.path
+            )));
+        }
+        if let Some(ref stamp) = intent.agreed_stamp
+            && stamp.term.is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "agreed_term must not be empty".into(),
+            ));
+        }
+        if let Some(ref af) = intent.agreed_from {
+            if !is_rename || intent.agreed_stamp.is_none() {
+                return Err(StoreError::InvalidArgument(
+                    "agreed_from is only valid on a Rename intent with agreed_stamp".into(),
+                ));
+            }
+            if let Some(ref to) = intent.to_path
+                && af != to
+                && (to.starts_with_dir(af) || af.starts_with_dir(to))
+            {
+                return Err(StoreError::InvalidArgument(format!(
+                    "overlapping agreed_from prefix {af} -> {to}"
+                )));
+            }
         }
         let acc_op_id = intent
             .accepted
@@ -856,6 +910,7 @@ impl Store {
                 }
                 None => (None, None, None, None),
             };
+            let agreed_from = intent.agreed_from.as_ref().map(NfcPath::as_str);
             let agreed_term = intent.agreed_stamp.as_ref().map(|s| s.term.as_str());
             let acc_outpost = intent.accepted.as_ref().map(|(o, _)| o.as_str());
             let to_path = intent.to_path.as_ref().map(NfcPath::as_str);
@@ -866,14 +921,14 @@ impl Store {
                         op, path, to_path, stage_path, stage_inode, parent_was_ro,
                         expected_kind, expected_hash, expected_target, expected_exec,
                         new_kind, new_hash, new_target, new_exec,
-                        agreed_term, agreed_counter,
+                        agreed_from, agreed_term, agreed_counter,
                         accepted_outpost, accepted_op_id, bump_counter
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6,
                         ?7, ?8, ?9, ?10,
                         ?11, ?12, ?13, ?14,
-                        ?15, ?16,
-                        ?17, ?18, ?19
+                        ?15, ?16, ?17,
+                        ?18, ?19, ?20
                      )",
                     params![
                         intent.op.as_str(),
@@ -890,6 +945,7 @@ impl Store {
                         new_hash,
                         new_target,
                         new_exec,
+                        agreed_from,
                         agreed_term,
                         agreed_counter_i64,
                         acc_outpost,
@@ -911,7 +967,7 @@ impl Store {
                     "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro,
                             expected_kind, expected_hash, expected_target, expected_exec,
                             new_kind, new_hash, new_target, new_exec,
-                            agreed_term, agreed_counter,
+                            agreed_from, agreed_term, agreed_counter,
                             accepted_outpost, accepted_op_id, bump_counter
                      FROM intents ORDER BY id ASC",
                 )
@@ -932,6 +988,7 @@ impl Store {
         id: i64,
         completion: IntentCompletion,
     ) -> Result<u64, StoreError> {
+        self.check_ready()?;
         let agreed_stamp_i64 = completion
             .agreed
             .as_ref()
@@ -997,30 +1054,42 @@ impl Store {
 
     /// Atomically verifies and deletes a `Rename` intent `id`, renames
     /// `from -> to` across `paths` (and conflict `original` pointers),
-    /// optionally renames `agreed` + stamps `agreed_counter` (`MAX`), records
-    /// optional `accepted`, and optionally bumps `counter`.
+    /// optionally renames `agreed_from -> to` in `agreed` + stamps
+    /// `agreed_counter` (`MAX`), records optional `accepted`, and optionally
+    /// bumps `counter`.
     pub async fn complete_rename_intent(
         &self,
         id: i64,
         from: &NfcPath,
         to: &NfcPath,
-        agreed_stamp: Option<AgreedStamp>,
+        agreed_rename: Option<(NfcPath, AgreedStamp)>,
         accepted: Option<(AcceptedOp, usize)>,
         bump_counter: bool,
     ) -> Result<u64, StoreError> {
+        self.check_ready()?;
         if from == to || to.starts_with_dir(from) || from.starts_with_dir(to) {
             return Err(StoreError::InvalidArgument(format!(
                 "invalid rename intent prefix {from} -> {to}"
             )));
         }
-        let stamp_counter_i64 = agreed_stamp
+        if let Some((ref af, ref stamp)) = agreed_rename {
+            if stamp.term.is_empty() {
+                return Err(StoreError::InvalidArgument(
+                    "agreed_term must not be empty".into(),
+                ));
+            }
+            if af != to && (to.starts_with_dir(af) || af.starts_with_dir(to)) {
+                return Err(StoreError::InvalidArgument(format!(
+                    "invalid agreed rename prefix {af} -> {to}"
+                )));
+            }
+        }
+        let stamp_counter_i64 = agreed_rename
             .as_ref()
-            .map(|s| u64_to_ordered_i64(s.counter, "agreed_counter"))
+            .map(|(_, s)| u64_to_ordered_i64(s.counter, "agreed_counter"))
             .transpose()?;
         let from_owned = from.clone();
         let to_owned = to.clone();
-        let substr_start = i64::try_from(from.as_str().chars().count() + 1)
-            .map_err(|_| StoreError::InvalidArgument("prefix length overflow".into()))?;
 
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
@@ -1050,15 +1119,18 @@ impl Store {
                     Some(_) => {}
                 }
 
-                check_no_overlapping_intents(tx, Some(id), &from_owned, &to_owned)?;
+                let af_ref = agreed_rename.as_ref().map(|(af, _)| af);
+                check_no_overlapping_intents(tx, Some(id), &from_owned, &to_owned, af_ref)?;
                 tx.execute("DELETE FROM intents WHERE id = ?1", [id])
                     .map_err(map_sqlite_err)?;
 
-                rename_paths_in_tx(tx, &from_owned, &to_owned, substr_start)?;
-                if let Some(stamp) = &agreed_stamp {
+                rename_paths_in_tx(tx, &from_owned, &to_owned)?;
+                if let Some((af, stamp)) = &agreed_rename {
                     let c_i64 = stamp_counter_i64.expect("validated above");
                     apply_agreed_stamp(tx, stamp, c_i64)?;
-                    rename_agreed_in_tx(tx, &from_owned, &to_owned, substr_start)?;
+                    if af != &to_owned {
+                        rename_agreed_in_tx(tx, af, &to_owned)?;
+                    }
                 }
                 if let Some((op, keep_last)) = &accepted {
                     upsert_accepted(tx, op, *keep_last)?;
@@ -1100,14 +1172,18 @@ impl Store {
     /// the same transaction ([`AgreedTermMode::DiscardRows`]).
     ///
     /// Refuses (`StoreError::InvalidArgument`, without poisoning) if `new_term`
-    /// is empty, or if `new_term == current.agreed_term` and
-    /// `initial_counter < current.agreed_counter`.
+    /// is empty, or if `mode == AgreedTermMode::KeepRows` with
+    /// `new_term == current.agreed_term` and `initial_counter < current.agreed_counter`.
+    /// When `mode == AgreedTermMode::DiscardRows`, all `agreed` rows are deleted
+    /// in the same transaction, so resetting `agreed_counter` (e.g. after a Home
+    /// snapshot rollback on the same term) is always conservative and allowed.
     pub async fn switch_agreed_term(
         &self,
         new_term: String,
         initial_counter: u64,
         mode: AgreedTermMode,
     ) -> Result<FolderMeta, StoreError> {
+        self.check_ready()?;
         if new_term.is_empty() {
             return Err(StoreError::InvalidArgument(
                 "agreed_term must not be empty".into(),
@@ -1123,7 +1199,10 @@ impl Store {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .map_err(map_sqlite_err)?;
-                if new_term == cur_term && initial_i64 < cur_counter {
+                if mode == AgreedTermMode::KeepRows
+                    && new_term == cur_term
+                    && initial_i64 < cur_counter
+                {
                     return Err(StoreError::InvalidArgument(format!(
                         "agreed_counter {initial_counter} is lower than current {cur_counter} for term {cur_term:?}"
                     )));
@@ -1201,6 +1280,7 @@ impl Store {
         follows: FollowsUpdate,
         freeze_agreed: bool,
     ) -> Result<FolderMeta, StoreError> {
+        self.check_ready()?;
         let encoded_adopt = match follows {
             FollowsUpdate::Keep => None,
             FollowsUpdate::CloseOwnTerm => Some(None),
@@ -2112,8 +2192,8 @@ fn row_to_path_row(r: &Row<'_>) -> rusqlite::Result<Result<PathRow, StoreError>>
             path: parse_db_path(path_s)?,
             kind: parse_entry(kind_i, hash, target, exec)?,
             size: ordered_i64_to_u64(size_i, "size")?,
-            mtime: parts_to_system_time(mtime_sec, mtime_nsec)?,
-            ctime: parts_to_system_time(ctime_sec, ctime_nsec)?,
+            mtime: parts_to_system_time(mtime_sec, mtime_nsec, "mtime")?,
+            ctime: parts_to_system_time(ctime_sec, ctime_nsec, "ctime")?,
             racy: racy_i != 0,
             inode: inode_i as u64,
             device: device_i as u64,
@@ -2153,11 +2233,12 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     let new_hash: Option<Vec<u8>> = r.get(12)?;
     let new_target: Option<String> = r.get(13)?;
     let new_exec: Option<i64> = r.get(14)?;
-    let agreed_term: Option<String> = r.get(15)?;
-    let agreed_counter_i: Option<i64> = r.get(16)?;
-    let acc_outpost: Option<String> = r.get(17)?;
-    let acc_op_id: Option<i64> = r.get(18)?;
-    let bump_counter_i: i64 = r.get(19)?;
+    let agreed_from_s: Option<String> = r.get(15)?;
+    let agreed_term: Option<String> = r.get(16)?;
+    let agreed_counter_i: Option<i64> = r.get(17)?;
+    let acc_outpost: Option<String> = r.get(18)?;
+    let acc_op_id: Option<i64> = r.get(19)?;
+    let bump_counter_i: i64 = r.get(20)?;
 
     Ok((|| {
         let expected = match exp_kind {
@@ -2168,15 +2249,16 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             Some(k) => Some(parse_entry(k, new_hash, new_target, new_exec.unwrap_or(0))?),
             None => None,
         };
+        let agreed_from = agreed_from_s.map(parse_db_path).transpose()?;
         let agreed_stamp = match (agreed_term, agreed_counter_i) {
-            (Some(term), Some(c_i)) => Some(AgreedStamp {
+            (Some(term), Some(c_i)) if !term.is_empty() => Some(AgreedStamp {
                 term,
                 counter: ordered_i64_to_u64(c_i, "agreed_counter")?,
             }),
             (None, None) => None,
             _ => {
                 return Err(StoreError::Sqlite(
-                    "intent has partial agreed_term/agreed_counter".into(),
+                    "intent has invalid or partial agreed_term/agreed_counter".into(),
                 ));
             }
         };
@@ -2206,6 +2288,7 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             parent_was_ro: parent_was_ro_i != 0,
             expected,
             new_entry,
+            agreed_from,
             agreed_stamp,
             accepted,
             bump_counter: bump_counter_i != 0,
@@ -2276,9 +2359,10 @@ fn check_no_overlapping_intents(
     exclude_id: Option<i64>,
     from: &NfcPath,
     to: &NfcPath,
+    agreed_from: Option<&NfcPath>,
 ) -> Result<(), StoreError> {
     let mut stmt = conn
-        .prepare("SELECT id, path, to_path FROM intents")
+        .prepare("SELECT id, path, to_path, agreed_from FROM intents")
         .map_err(map_sqlite_err)?;
     let rows = stmt
         .query_map([], |r| {
@@ -2286,21 +2370,26 @@ fn check_no_overlapping_intents(
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })
         .map_err(map_sqlite_err)?;
+    let check_against = |candidate: &NfcPath| {
+        paths_overlap(candidate, from)
+            || paths_overlap(candidate, to)
+            || agreed_from.is_some_and(|af| paths_overlap(candidate, af))
+    };
     for item in rows {
-        let (intent_id, p_s, to_opt) = item.map_err(map_sqlite_err)?;
+        let (intent_id, p_s, to_opt, af_opt) = item.map_err(map_sqlite_err)?;
         if exclude_id == Some(intent_id) {
             continue;
         }
         let p = parse_db_path(p_s)?;
         let tp = to_opt.map(parse_db_path).transpose()?;
-        if paths_overlap(&p, from)
-            || paths_overlap(&p, to)
-            || tp
-                .as_ref()
-                .is_some_and(|t| paths_overlap(t, from) || paths_overlap(t, to))
+        let afp = af_opt.map(parse_db_path).transpose()?;
+        if check_against(&p)
+            || tp.as_ref().is_some_and(check_against)
+            || afp.as_ref().is_some_and(check_against)
         {
             return Err(StoreError::InvalidArgument(format!(
                 "pending intent {intent_id} overlaps rename {from} -> {to}"
@@ -2315,6 +2404,11 @@ fn apply_agreed_stamp(
     stamp: &AgreedStamp,
     counter_i64: i64,
 ) -> Result<(), StoreError> {
+    if stamp.term.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "agreed_term must not be empty (call switch_agreed_term first)".into(),
+        ));
+    }
     let cur_term: String = conn
         .query_row("SELECT agreed_term FROM meta WHERE id = 1", [], |r| {
             r.get(0)
@@ -2338,47 +2432,56 @@ fn rename_paths_in_tx(
     tx: &Transaction<'_>,
     from: &NfcPath,
     to: &NfcPath,
-    substr_start: i64,
-) -> Result<(), StoreError> {
+) -> Result<usize, StoreError> {
     let from_s = from.as_str();
     let to_s = to.as_str();
+    let substr_start = i64::try_from(from_s.chars().count() + 1)
+        .map_err(|_| StoreError::InvalidArgument("prefix length overflow".into()))?;
     let lo = format!("{from_s}/");
     let hi = format!("{from_s}0");
-    tx.execute(
-        "UPDATE paths SET path = ?1 WHERE path = ?2",
-        params![to_s, from_s],
-    )
-    .map_err(map_rename_err)?;
-    tx.execute(
-        "UPDATE paths
-         SET path = ?1 || substr(path, ?2)
-         WHERE path >= ?3 AND path < ?4",
-        params![to_s, substr_start, lo, hi],
-    )
-    .map_err(map_rename_err)?;
-    tx.execute(
-        "UPDATE paths SET original = ?1 WHERE original = ?2",
-        params![to_s, from_s],
-    )
-    .map_err(map_sqlite_err)?;
-    tx.execute(
-        "UPDATE paths
-         SET original = ?1 || substr(original, ?2)
-         WHERE original >= ?3 AND original < ?4",
-        params![to_s, substr_start, lo, hi],
-    )
-    .map_err(map_sqlite_err)?;
-    Ok(())
+    let mut changed = 0usize;
+    changed += tx
+        .execute(
+            "UPDATE paths SET path = ?1 WHERE path = ?2",
+            params![to_s, from_s],
+        )
+        .map_err(map_rename_err)?;
+    changed += tx
+        .execute(
+            "UPDATE paths
+             SET path = ?1 || substr(path, ?2)
+             WHERE path >= ?3 AND path < ?4",
+            params![to_s, substr_start, lo, hi],
+        )
+        .map_err(map_rename_err)?;
+    changed += tx
+        .execute(
+            "UPDATE paths SET original = ?1 WHERE original = ?2",
+            params![to_s, from_s],
+        )
+        .map_err(map_sqlite_err)?;
+    changed += tx
+        .execute(
+            "UPDATE paths
+             SET original = ?1 || substr(original, ?2)
+             WHERE original >= ?3 AND original < ?4",
+            params![to_s, substr_start, lo, hi],
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(changed)
 }
 
 fn rename_agreed_in_tx(
     tx: &Transaction<'_>,
-    from: &NfcPath,
+    agreed_from: &NfcPath,
     to: &NfcPath,
-    substr_start: i64,
 ) -> Result<(), StoreError> {
-    let from_s = from.as_str();
+    let from_s = agreed_from.as_str();
     let to_s = to.as_str();
+    // Compute character offset from `agreed_from` itself (Unicode case-folded
+    // equivalents such as `ß` [1 char] vs `SS` [2 chars] can differ in length).
+    let substr_start = i64::try_from(from_s.chars().count() + 1)
+        .map_err(|_| StoreError::InvalidArgument("agreed prefix length overflow".into()))?;
     let lo = format!("{from_s}/");
     let hi = format!("{from_s}0");
     tx.execute(
@@ -2399,8 +2502,8 @@ fn rename_agreed_in_tx(
 fn upsert_path(conn: &Connection, row: &PathRow) -> Result<(), StoreError> {
     let (kind, hash, target, exec) = split_entry(&row.kind);
     let size = u64_to_ordered_i64(row.size, "size")?;
-    let (mtime_sec, mtime_nsec) = system_time_to_parts(row.mtime)?;
-    let (ctime_sec, ctime_nsec) = system_time_to_parts(row.ctime)?;
+    let (mtime_sec, mtime_nsec) = system_time_to_parts(row.mtime, "mtime")?;
+    let (ctime_sec, ctime_nsec) = system_time_to_parts(row.ctime, "ctime")?;
     let racy = i64::from(row.racy);
     let inode = row.inode as i64;
     let device = row.device as i64;

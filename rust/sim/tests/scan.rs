@@ -611,7 +611,9 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
     // and `false`) during a scan that includes Linux NFD normalization + SQLite DB
     // commits, plus `FaultKind::Fail` on DB writes.
     for &lose_unsynced in &[false, true] {
-        for after in 0..35u64 {
+        let mut writes_hit = 0u64;
+        for after in 0u64.. {
+            let mut hit_crash = false;
             block_on(100 + after, async {
                 let st = Storage::new(&StorageConfig::default(), 100 + after);
                 setup_folder(&st);
@@ -659,6 +661,7 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                     store.close().await.unwrap();
                     return;
                 }
+                hit_crash = true;
                 drop(store);
 
                 // Restart, reopen, and rescan: DB MUST open cleanly and match disk!
@@ -698,7 +701,15 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                 );
                 store2.close().await.unwrap();
             });
+            if !hit_crash {
+                writes_hit = after;
+                break;
+            }
         }
+        assert!(
+            writes_hit >= 5,
+            "expected multiple disk writes during scan (lose_unsynced={lose_unsynced}), got {writes_hit}"
+        );
     }
 
     // DB write failure (`FaultKind::Fail` under `/data`) returns `ScanError::Store`
@@ -815,6 +826,473 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
             .unwrap();
         assert_eq!(row.mtime, pre1970);
         assert!(!row.racy);
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn scan_scoped_ignores_do_not_delete_live_ancestors_and_handles_collisions_and_case_rename() {
+    // Regression test for P0 #1 (ignored scoped path deleting ancestor),
+    // collapse_scopes segment ordering (`notes`, `notes.md`, `notes/page.md`),
+    // scoped Linux NFD/collisions, APFS case-rename stale cleanup, `NotADirectory`
+    // parent, and `0o000` unsearchable parent.
+    block_on(300, async {
+        let st = Storage::new(&StorageConfig::default(), 300);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let cancel = CancellationToken::new();
+
+        st.user_mkdir(Path::new("/folder/notes")).unwrap();
+        st.user_write(Path::new("/folder/notes/page.md"), b"page", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/notes.md"), b"top", false)
+            .unwrap();
+        st.user_mkdir(Path::new("/folder/locked")).unwrap();
+        st.user_write(Path::new("/folder/locked/keep.txt"), b"keep", false)
+            .unwrap();
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+
+        // `collapse_scopes` with `notes`, `notes.md`, `notes/page.md` must collapse
+        // `notes/page.md` under `notes` and still index `notes.md`.
+        let r0 = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[
+                NfcPath::parse("notes.md").unwrap(),
+                NfcPath::parse("notes/page.md").unwrap(),
+                NfcPath::parse("notes").unwrap(),
+                NfcPath::parse("locked").unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(r0.hashed_files, 3);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes.md").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes/page.md").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // P0 #1: Scoped scan for an ignored child `notes/.DS_Store` MUST NOT
+        // delete `notes` or `notes/page.md`!
+        st.user_write(Path::new("/folder/notes/.DS_Store"), b"junk", false)
+            .unwrap();
+        let r_ign = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[NfcPath::parse("notes/.DS_Store").unwrap()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ign.deletes, 0);
+        assert_eq!(r_ign.upserts, 0);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes/page.md").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Scoped scan on Linux normalizes NFD, reports collisions, and rejects `.ATTN`.
+        st.user_write(Path::new("/folder/notes/cafe\u{0301}.md"), b"nfd", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/notes/Page.md"), b"case-dup", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/.ATTN"), b"reserved", false)
+            .unwrap();
+        let r_linux = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[
+                NfcPath::parse("notes/café.md").unwrap(),
+                NfcPath::parse("notes/Page.md").unwrap(),
+                NfcPath::parse(".ATTN").unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .get_path(&NfcPath::parse("notes/café.md").unwrap())
+                .await
+                .unwrap()
+                .is_some(),
+            "scoped scan must normalize NFD on Linux"
+        );
+        assert!(
+            r_linux.name_errors.iter().any(
+                |e| e.path == "notes/Page.md" && e.reason == NameErrorKind::CaseOrNormCollision
+            ),
+            "{:?}",
+            r_linux.name_errors
+        );
+        assert!(
+            r_linux
+                .name_errors
+                .iter()
+                .any(|e| e.path == ".ATTN" && e.reason == NameErrorKind::CaseOrNormCollision),
+            "{:?}",
+            r_linux.name_errors
+        );
+
+        // `0o000` unsearchable parent dir: scoped scan of `locked/keep.txt`
+        // reports unreadable and MUST NOT delete `locked/keep.txt`.
+        st.user_set_mode(Path::new("/folder/locked"), 0o000)
+            .unwrap();
+        let r_locked = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[NfcPath::parse("locked/keep.txt").unwrap()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !r_locked.unreadable_paths.is_empty(),
+            "expected unreadable_paths for 0o000 parent"
+        );
+        assert_eq!(r_locked.deletes, 0);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("locked/keep.txt").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Parent replaced by regular file (`NotADirectory`): scoped scan of a
+        // child under it removes the stale child row without failing.
+        st.user_set_mode(Path::new("/folder/locked"), 0o755)
+            .unwrap();
+        st.user_remove(Path::new("/folder/locked/keep.txt"))
+            .unwrap();
+        disk.remove_empty_dir(Path::new("/folder/locked"))
+            .await
+            .unwrap();
+        st.user_write(Path::new("/folder/locked"), b"file-now", false)
+            .unwrap();
+        let r_notdir = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[NfcPath::parse("locked/keep.txt").unwrap()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_notdir.deletes, 1);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("locked/keep.txt").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.close().await.unwrap();
+    });
+
+    // APFS case-rename stale cleanup via `scan_scoped`: renaming `Old.txt` -> `old.txt`
+    // and passing `old.txt` to `scan_scoped` must remove stale `Old.txt` and insert `old.txt`.
+    block_on(301, async {
+        let cfg = StorageConfig {
+            case_insensitive: true,
+            normalization_insensitive: true,
+            ..StorageConfig::default()
+        };
+        let st = Storage::new(&cfg, 301);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_write(Path::new("/folder/Old.txt"), b"body", false)
+            .unwrap();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert!(
+            store
+                .get_path(&NfcPath::parse("Old.txt").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        disk.rename_case(Path::new("/folder/Old.txt"), Path::new("/folder/old.txt"))
+            .await
+            .unwrap();
+        let r = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts,
+            &[NfcPath::parse("old.txt").unwrap()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.deletes, 1);
+        assert_eq!(r.upserts, 1);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("Old.txt").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("old.txt").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn scan_full_deletions_exec_bit_symlink_dir_invalid_name_cancel_and_multibatch_prefix_closure() {
+    block_on(302, async {
+        let st = Storage::new(&StorageConfig::default(), 302);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        // Symlink to a directory MUST NOT be descended into.
+        st.user_mkdir(Path::new("/folder/real_dir")).unwrap();
+        st.user_write(Path::new("/folder/real_dir/inside.txt"), b"in", false)
+            .unwrap();
+        disk.make_symlink(Path::new("real_dir"), Path::new("/folder/dir_link"))
+            .await
+            .unwrap();
+        // Executable bit test file.
+        st.user_write(Path::new("/folder/run.sh"), b"#!/bin/sh\n", false)
+            .unwrap();
+        // >255-byte name -> `NameErrorKind::InvalidPath`.
+        let too_long = "x".repeat(256);
+        st.user_write(&Path::new("/folder").join(&too_long), b"long", false)
+            .unwrap();
+        // `.ATTN` on Linux -> `NameErrorKind::CaseOrNormCollision`.
+        st.user_write(Path::new("/folder/.ATTN"), b"res", false)
+            .unwrap();
+
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+
+        let r1 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert!(
+            r1.name_errors
+                .iter()
+                .any(|e| e.reason == NameErrorKind::InvalidPath),
+            "{:?}",
+            r1.name_errors
+        );
+        assert!(
+            r1.name_errors
+                .iter()
+                .any(|e| e.path == ".ATTN" && e.reason == NameErrorKind::CaseOrNormCollision),
+            "{:?}",
+            r1.name_errors
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("dir_link/inside.txt").unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "scanner must never descend through symlink to directory"
+        );
+        assert!(matches!(
+            store
+                .get_path(&NfcPath::parse("dir_link").unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .kind,
+            EntryKind::Symlink { ref target } if target == "real_dir"
+        ));
+
+        // Flip exec bit (`0o644` -> `0o755`): scanner must detect and update `exec = true`.
+        advance_clock(&clock, Duration::from_secs(2)).await;
+        st.user_set_mode(Path::new("/folder/run.sh"), 0o755)
+            .unwrap();
+        let r2 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(r2.hashed_files, 1);
+        assert!(matches!(
+            store
+                .get_path(&NfcPath::parse("run.sh").unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .kind,
+            EntryKind::File { exec: true, .. }
+        ));
+
+        // Normal file + directory deletions in `scan_full`.
+        st.user_remove(Path::new("/folder/real_dir/inside.txt"))
+            .unwrap();
+        disk.remove_empty_dir(Path::new("/folder/real_dir"))
+            .await
+            .unwrap();
+        let r3 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(r3.deletes, 2);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("real_dir").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("real_dir/inside.txt").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Multi-batch (> 512 rows) creates and deletes preserve `Tree` prefix-closure
+        // across every batch boundary. Advance clock past RACY_WINDOW first so
+        // `run.sh` settles during the setup scan and `r4` measures only the batch.
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+        st.user_mkdir(Path::new("/folder/batch_del")).unwrap();
+        for i in 0..300usize {
+            st.user_write(
+                &PathBuf::from(format!("/folder/batch_del/f{i:03}.txt")),
+                b"old",
+                false,
+            )
+            .unwrap();
+        }
+        scan_full(&disk, &clock, &store, &opts).await.unwrap();
+
+        // Remove all 300 old files + dir, and create 300 new files + dir (> 512 total ops).
+        for i in 0..300usize {
+            st.user_remove(&PathBuf::from(format!("/folder/batch_del/f{i:03}.txt")))
+                .unwrap();
+        }
+        disk.remove_empty_dir(Path::new("/folder/batch_del"))
+            .await
+            .unwrap();
+        st.user_mkdir(Path::new("/folder/batch_new")).unwrap();
+        for i in 0..300usize {
+            st.user_write(
+                &PathBuf::from(format!("/folder/batch_new/n{i:03}.txt")),
+                b"new",
+                false,
+            )
+            .unwrap();
+        }
+        let r4 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(r4.deletes, 301);
+        assert_eq!(r4.upserts, 301);
+        let rows = store.list_paths(None).await.unwrap();
+        let tree_entries: Vec<(attnsync_kernel::RelPath, attnsync_kernel::Kind)> = rows
+            .iter()
+            .map(|r| {
+                let p = attnsync_kernel::RelPath::parse(r.path.as_str()).unwrap();
+                let e = match &r.kind {
+                    EntryKind::File { hash, exec } => attnsync_kernel::Kind::File {
+                        hash: attnsync_kernel::Hash(hash.0),
+                        exec: *exec,
+                    },
+                    EntryKind::Folder => attnsync_kernel::Kind::Folder,
+                    EntryKind::Symlink { target } => attnsync_kernel::Kind::Symlink {
+                        target: target.clone(),
+                    },
+                };
+                (p, e)
+            })
+            .collect();
+        attnsync_kernel::Tree::from_entries(tree_entries)
+            .expect("store paths must form a valid prefix-closed kernel Tree");
+
+        // Pre-cancelled token returns `ScanError::Cancelled` cleanly.
+        cancel.cancel();
+        let cerr = scan_full(&disk, &clock, &store, &opts).await.unwrap_err();
+        assert!(matches!(cerr, ScanError::Cancelled), "{cerr:?}");
+
         store.close().await.unwrap();
     });
 }

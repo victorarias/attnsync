@@ -65,14 +65,16 @@ CREATE TABLE intents (
     new_hash         BLOB,
     new_target       TEXT,
     new_exec         INTEGER CHECK (new_exec IS NULL OR new_exec IN (0, 1)),
+    agreed_from      TEXT,
     agreed_term      TEXT,
     agreed_counter   INTEGER CHECK (agreed_counter IS NULL OR agreed_counter >= 0),
     accepted_outpost TEXT,
     accepted_op_id   INTEGER CHECK (accepted_op_id IS NULL OR accepted_op_id >= 0),
     bump_counter     INTEGER NOT NULL DEFAULT 0 CHECK (bump_counter IN (0, 1)),
     CHECK ((op = 'rename') = (to_path IS NOT NULL)),
-    CHECK ((op = 'rename') = (stage_path = '')),
-    CHECK ((agreed_term IS NULL) = (agreed_counter IS NULL)),
+    CHECK (op != 'rename' OR stage_path = ''),
+    CHECK (agreed_from IS NULL OR (op = 'rename' AND agreed_term IS NOT NULL)),
+    CHECK ((agreed_term IS NULL AND agreed_counter IS NULL) OR (agreed_term != '' AND agreed_counter IS NOT NULL)),
     CHECK ((accepted_outpost IS NULL) = (accepted_op_id IS NULL))
 ) STRICT;
 

@@ -21,7 +21,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::{
     DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Space, Watch, WatchEvent,
-    swap_unsupported_error, symlink_error,
+    special_file_error, swap_unsupported_error, symlink_error,
 };
 
 /// Maximum bytes read per disk-pool job.
@@ -30,7 +30,7 @@ use crate::{
 /// 128 KiB (also the Go engine's minimum block size,
 /// `syncthing-invariants.md:965`), each read job stays sub-millisecond so
 /// large-file hashing yields promptly to cancellation and sibling folders.
-const READ_CHUNK: usize = 128 * 1024;
+pub(crate) const READ_CHUNK: usize = 128 * 1024;
 
 /// Fixed worker threads in the bounded disk-I/O pool.
 /// Receipt (2026-12-21, ai-sandbox btrfs): 64 KiB `fsync` p50 = 7.7 ms
@@ -288,12 +288,7 @@ fn stat_to_meta(st: &Stat) -> io::Result<Meta> {
         NixFileType::RegularFile => FileType::File,
         NixFileType::Directory => FileType::Dir,
         NixFileType::Symlink => FileType::Symlink,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported special file type",
-            ));
-        }
+        _ => return Err(special_file_error()),
     };
     #[allow(
         clippy::unnecessary_cast,
@@ -556,10 +551,7 @@ fn open_regular_sync(path: &Path, writable: bool, create_new: bool) -> io::Resul
         NixFileType::RegularFile => Ok(fd),
         NixFileType::Directory => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a folder")),
         NixFileType::Symlink => Err(symlink_error()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        )),
+        _ => Err(special_file_error()),
     }
 }
 

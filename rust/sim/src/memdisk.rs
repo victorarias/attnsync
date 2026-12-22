@@ -21,9 +21,10 @@
 //! - `read_dir` returns entries in an order drawn from the seed.
 //! - Every call first waits a latency drawn from the seed, so the workload's
 //!   writes can land between two calls of the engine.
-//! - Permission modelling is intentionally simplified to the owner write bit
-//!   (`owner_writable`): full POSIX r/w/x masks (such as `0o000` files or
-//!   `-wx` parent directories on macOS) differ on real filesystems.
+//! - Permission modelling covers owner read/write/search bits (`0o400`/`0o200`/
+//!   `0o100`) and file executable bit (`0o100`), exercised via `set_writable`,
+//!   `set_exec`, and `Storage::user_set_mode`; group/other/ACL/root semantics
+//!   remain simplified.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -220,6 +221,10 @@ impl Attr {
         (self.mode & 0o100) != 0
     }
 
+    fn owner_searchable(self) -> bool {
+        (self.mode & 0o100) != 0
+    }
+
     fn owner_readable(self) -> bool {
         (self.mode & 0o400) != 0
     }
@@ -372,8 +377,30 @@ impl Fs {
         Ok(self.lookup_entry(dir, name)?.map(|(_, ino)| ino))
     }
 
-    /// The inode at `comps`, following no symlink.
+    /// The inode at `comps`, following no symlink and checking directory search
+    /// permission (`0o100`) on traversed directories (matching POSIX `EACCES`).
     fn walk(&self, comps: &[String]) -> io::Result<Option<u64>> {
+        let mut ino = self.root;
+        for name in comps {
+            self.entries(ino)?;
+            if !self.inode(ino).attr.owner_searchable() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory is not searchable",
+                ));
+            }
+            match self.lookup(ino, name)? {
+                Some(next) => ino = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ino))
+    }
+
+    /// Resolves `comps` without checking directory search bits, for `Storage`
+    /// test-harness `user_*` mutations (such as restoring permissions on a
+    /// `0o000` directory's child).
+    fn walk_unchecked(&self, comps: &[String]) -> io::Result<Option<u64>> {
         let mut ino = self.root;
         for name in comps {
             match self.lookup(ino, name)? {
@@ -647,6 +674,14 @@ impl State {
         Ok((fs, ino))
     }
 
+    fn resolve_unchecked(&self, path: &Path) -> io::Result<(usize, u64)> {
+        let (fs, comps) = self.route(path)?;
+        let ino = self.fss[fs]
+            .walk_unchecked(&comps)?
+            .ok_or_else(|| not_found(path))?;
+        Ok((fs, ino))
+    }
+
     fn lstat(&self, path: &Path) -> io::Result<Meta> {
         let (fs, ino) = self.resolve(path)?;
         Ok(self.meta(fs, ino))
@@ -655,14 +690,14 @@ impl State {
     fn read_dir(&mut self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let (fs, ino) = self.resolve(path)?;
         let f = &self.fss[fs];
+        let entries = f.entries(ino)?;
         if !f.inode(ino).attr.owner_readable() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "directory is not readable",
             ));
         }
-        let mut out: Vec<DirEntry> = f
-            .entries(ino)?
+        let mut out: Vec<DirEntry> = entries
             .values()
             .map(|(name, child)| DirEntry {
                 name: OsString::from(name),
@@ -931,6 +966,7 @@ impl State {
         let key = f.key(name);
         // The inode stays: a durable entry elsewhere may still name it.
         f.entries_mut(dir)?.remove(&key);
+        f.touch_ctime(ino, now);
         f.touch(dir, now);
         self.emit(path);
         Ok(())
@@ -1190,16 +1226,20 @@ impl Storage {
     pub fn user_set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         let mut st = self.lock();
         let now = st.now();
-        let (fs, ino) = st.resolve(path)?;
+        let (fs, ino) = st.resolve_unchecked(path)?;
         let inode = st.fss[fs].inode_mut(ino);
         if matches!(inode.body, Body::Symlink(_)) {
             return Err(symlink_error());
         }
-        inode.attr.mode = mode & 0o777;
+        let masked = mode & 0o777;
+        inode.attr.mode = masked;
         inode.attr.ctime = now;
-        inode.durable_attr = inode.attr;
+        // Persist only the mutated mode/ctime fields so prior unsynced engine
+        // mtime writes on the same inode are not accidentally made durable.
+        inode.durable_attr.mode = masked;
+        inode.durable_attr.ctime = now;
         st.trace
-            .add(format!("user chmod {} {:o}", path.display(), mode & 0o777).as_bytes());
+            .add(format!("user chmod {} {:o}", path.display(), masked).as_bytes());
         st.emit(path);
         Ok(())
     }
@@ -1209,14 +1249,15 @@ impl Storage {
     pub fn user_set_mtime(&self, path: &Path, mtime: SystemTime) -> io::Result<()> {
         let mut st = self.lock();
         let now = st.now();
-        let (fs, ino) = st.resolve(path)?;
+        let (fs, ino) = st.resolve_unchecked(path)?;
         let inode = st.fss[fs].inode_mut(ino);
         if matches!(inode.body, Body::Symlink(_)) {
             return Err(symlink_error());
         }
         inode.attr.mtime = mtime;
         inode.attr.ctime = now;
-        inode.durable_attr = inode.attr;
+        inode.durable_attr.mtime = mtime;
+        inode.durable_attr.ctime = now;
         st.trace
             .add(format!("user utimes {}", path.display()).as_bytes());
         st.emit(path);
@@ -1993,6 +2034,12 @@ impl VfsDisk for MemDisk {
                     }
                     Body::Symlink(_) => return Err(symlink_error()),
                 }
+                if !inode.attr.owner_readable() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{} is not readable", path.display()),
+                    ));
+                }
                 if !read_only && !inode.attr.owner_writable() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -2052,9 +2099,13 @@ impl VfsDisk for MemDisk {
                 let inode = st.fss[fs].inode(ino);
                 Ok(match mode {
                     VfsAccess::Exists => true,
-                    VfsAccess::Read => matches!(inode.body, Body::File { .. }),
+                    VfsAccess::Read => {
+                        matches!(inode.body, Body::File { .. }) && inode.attr.owner_readable()
+                    }
                     VfsAccess::ReadWrite => {
-                        matches!(inode.body, Body::File { .. }) && inode.attr.owner_writable()
+                        matches!(inode.body, Body::File { .. })
+                            && inode.attr.owner_readable()
+                            && inode.attr.owner_writable()
                     }
                 })
             }
@@ -2098,6 +2149,12 @@ impl VfsDisk for MemDisk {
         let st = self.lock()?;
         let (fs, ino) = st.resolve(dir)?;
         let entries = st.fss[fs].entries(ino)?;
+        if !st.fss[fs].inode(ino).attr.owner_readable() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "directory is not readable",
+            ));
+        }
         Ok(entries.values().map(|(name, _)| name.clone()).collect())
     }
 

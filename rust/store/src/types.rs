@@ -2,7 +2,11 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+
+/// Maximum UTF-8 byte length of a single path segment (POSIX `NAME_MAX`,
+/// matching `attnsync_kernel::MAX_SEGMENT_BYTES`).
+pub const MAX_SEGMENT_BYTES: usize = 255;
 
 /// 32-byte BLAKE3 content hash.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,7 +61,7 @@ impl NfcPath {
     pub fn parse(raw: impl Into<String>) -> Result<Self, StoreError> {
         let s = raw.into();
         validate_relative_segments(&s)?;
-        if !s.nfc().eq(s.chars()) {
+        if !is_str_nfc(&s) {
             return Err(StoreError::InvalidArgument(format!(
                 "path is not NFC-normalized: {s:?}"
             )));
@@ -67,7 +71,11 @@ impl NfcPath {
 
     /// Normalizes a relative path to NFC and validates its segments.
     pub fn normalize(raw: &str) -> Result<Self, StoreError> {
-        let normalized: String = raw.nfc().collect();
+        let normalized: String = if is_str_nfc(raw) {
+            raw.to_owned()
+        } else {
+            raw.nfc().collect()
+        };
         validate_relative_segments(&normalized)?;
         Ok(Self(normalized))
     }
@@ -141,8 +149,25 @@ fn validate_relative_segments(s: &str) -> Result<(), StoreError> {
                 "invalid path segment {seg:?} in {s:?}"
             )));
         }
+        if seg.len() > MAX_SEGMENT_BYTES {
+            return Err(StoreError::InvalidArgument(format!(
+                "path segment exceeds {MAX_SEGMENT_BYTES} bytes ({} bytes): {seg:?}",
+                seg.len()
+            )));
+        }
     }
     Ok(())
+}
+
+fn is_str_nfc(s: &str) -> bool {
+    if s.is_ascii() {
+        return true;
+    }
+    match is_nfc_quick(s.chars()) {
+        IsNormalized::Yes => true,
+        IsNormalized::No => false,
+        IsNormalized::Maybe => s.chars().eq(s.nfc()),
+    }
 }
 
 /// Persisted entry payload (file, folder, or symlink).
@@ -312,13 +337,17 @@ pub struct NewIntent {
     pub path: NfcPath,
     /// Target path when `op == IntentOp::Rename`; must be `None` otherwise.
     pub to_path: Option<NfcPath>,
-    /// Stage filename relative to `.attn/stage/`; must be empty when `op == IntentOp::Rename`.
+    /// Stage filename relative to `.attn/stage/`; empty when `op == IntentOp::Rename`
+    /// or for unstaged ops (such as `Create` of a folder/symlink).
     pub stage_path: String,
     /// Stage file inode (or source `from` inode for `IntentOp::Rename`).
     pub stage_inode: u64,
     pub parent_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    /// Source prefix in `agreed` when `op == IntentOp::Rename` and `agreed`
+    /// held a third spelling (`Action::RenameCase { agreed_from }`).
+    pub agreed_from: Option<NfcPath>,
     pub agreed_stamp: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
     pub bump_counter: bool,
@@ -336,6 +365,7 @@ pub struct Intent {
     pub parent_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    pub agreed_from: Option<NfcPath>,
     pub agreed_stamp: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
     pub bump_counter: bool,
@@ -413,23 +443,25 @@ pub(crate) fn ordered_i64_to_u64(value: i64, field: &str) -> Result<u64, StoreEr
         .map_err(|_| StoreError::Sqlite(format!("negative {field} in database: {value}")))
 }
 
-pub(crate) fn system_time_to_parts(t: SystemTime) -> Result<(i64, i64), StoreError> {
+pub(crate) fn system_time_to_parts(t: SystemTime, field: &str) -> Result<(i64, i64), StoreError> {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => {
-            let sec = i64::try_from(d.as_secs())
-                .map_err(|_| StoreError::InvalidArgument("mtime seconds overflow i64".into()))?;
+            let sec = i64::try_from(d.as_secs()).map_err(|_| {
+                StoreError::InvalidArgument(format!("{field} seconds overflow i64"))
+            })?;
             Ok((sec, i64::from(d.subsec_nanos())))
         }
         Err(err) => {
             let d = err.duration();
-            let secs = i64::try_from(d.as_secs())
-                .map_err(|_| StoreError::InvalidArgument("pre-1970 mtime overflow i64".into()))?;
+            let secs = i64::try_from(d.as_secs()).map_err(|_| {
+                StoreError::InvalidArgument(format!("pre-1970 {field} overflow i64"))
+            })?;
             let nsec = d.subsec_nanos();
             if nsec == 0 {
                 Ok((-secs, 0))
             } else {
                 let sec = (-secs).checked_sub(1).ok_or_else(|| {
-                    StoreError::InvalidArgument("pre-1970 mtime underflow".into())
+                    StoreError::InvalidArgument(format!("pre-1970 {field} underflow"))
                 })?;
                 Ok((sec, i64::from(1_000_000_000 - nsec)))
             }
@@ -437,27 +469,31 @@ pub(crate) fn system_time_to_parts(t: SystemTime) -> Result<(i64, i64), StoreErr
     }
 }
 
-pub(crate) fn parts_to_system_time(sec: i64, nsec: i64) -> Result<SystemTime, StoreError> {
+pub(crate) fn parts_to_system_time(
+    sec: i64,
+    nsec: i64,
+    field: &str,
+) -> Result<SystemTime, StoreError> {
     if !(0..1_000_000_000).contains(&nsec) {
         return Err(StoreError::Sqlite(format!(
-            "invalid mtime_nsec in database: {nsec}"
+            "invalid {field}_nsec in database: {nsec}"
         )));
     }
     let nsec_u32 = nsec as u32;
     if sec >= 0 {
         UNIX_EPOCH
             .checked_add(Duration::new(sec as u64, nsec_u32))
-            .ok_or_else(|| StoreError::Sqlite(format!("mtime overflow: {sec}.{nsec}")))
+            .ok_or_else(|| StoreError::Sqlite(format!("{field} overflow: {sec}.{nsec}")))
     } else if nsec_u32 == 0 {
         UNIX_EPOCH
             .checked_sub(Duration::new(sec.unsigned_abs(), 0))
-            .ok_or_else(|| StoreError::Sqlite(format!("pre-1970 mtime underflow: {sec}.{nsec}")))
+            .ok_or_else(|| StoreError::Sqlite(format!("pre-1970 {field} underflow: {sec}.{nsec}")))
     } else {
         UNIX_EPOCH
             .checked_sub(Duration::new(
                 sec.unsigned_abs() - 1,
                 1_000_000_000 - nsec_u32,
             ))
-            .ok_or_else(|| StoreError::Sqlite(format!("pre-1970 mtime underflow: {sec}.{nsec}")))
+            .ok_or_else(|| StoreError::Sqlite(format!("pre-1970 {field} underflow: {sec}.{nsec}")))
     }
 }

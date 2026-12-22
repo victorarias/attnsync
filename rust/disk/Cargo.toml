@@ -12,8 +12,8 @@ attnsync-store.workspace = true
 blake3.workspace = true
 notify.workspace = true
 rustix.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
 unicode-normalization.workspace = true
 
 [dev-dependencies]

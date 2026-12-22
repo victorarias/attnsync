@@ -1122,10 +1122,12 @@ async fn commit_scan<D: Disk>(
     // committed.
     //
     // Receipt (2026-12-22, ai-sandbox btrfs, `synchronous = FULL`, WAL, release
-    // build, including post-commit `wal_checkpoint(TRUNCATE)` + `-wal` fsync):
-    // - 35,000-row initial insert: 3.06 s
-    // - 35,000-row full update:    3.48 s
-    // - 35,000 delete + 35,000 insert (full rename): 6.71 s
+    // build, load average 29, slowest of 5, checkpoint included):
+    // - 35,000-row initial insert: 0.32 s
+    // - 35,000-row full update:    0.59 s
+    // - 35,000 delete + 35,000 insert (full rename): 0.40 s
+    // A cancel ends it within 45 ms (12 cancels at different moments), either
+    // rolled back or committed.
     let upserts: Vec<PathRow> = acc
         .content_upserts
         .into_values()

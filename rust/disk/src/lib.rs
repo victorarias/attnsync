@@ -18,6 +18,7 @@
 //! recovery.
 
 mod entry;
+mod folder;
 mod ignore;
 mod real;
 mod recover;
@@ -34,6 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use folder::{FolderConfig, FolderError, FolderStatus, LocalFolder, ScanCurrent};
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
 pub use recover::{RecoveryReport, recover_intents, settle_pending};

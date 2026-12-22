@@ -4,6 +4,7 @@
     reason = "real-disk swap integration tests use tokio::test, RealClock, and real OS syscalls"
 )]
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::{Clock, RealClock};
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Deletes, Disk, IgnoreList, IgnoreRule, RealDisk,
+    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RealDisk,
     ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext, SwapHook, SwapOutcome,
     apply_create, apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case,
     apply_replace, fallback_trash_dir, prune_folder_trash, prune_trash, recover_intents, scan_full,
@@ -397,7 +398,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     assert_eq!(pruned, 1);
 
     let scan_opts = ScanOptions {
-        deletes: Deletes::AtOnce,
+        deletes: &BTreeSet::new(),
         root_id: None,
         follow: None,
         root: &root,

@@ -127,21 +127,10 @@ pub struct ScanReport {
     /// existing DB row, if any, was preserved; callers should rescan before
     /// reporting "in sync").
     pub unstable_paths: Vec<NfcPath>,
-    /// Rows whose entry is gone and that [`Deletes::Only`] kept.
+    /// Rows whose entry is gone and that are not in [`ScanOptions::deletes`].
     pub missing: Vec<NfcPath>,
     /// Rows the table did not have before.
     pub added: Vec<NfcPath>,
-}
-
-/// Which rows a scan may delete when their entries are gone.
-#[derive(Clone, Copy)]
-pub enum Deletes<'a> {
-    AtOnce,
-    /// Only these. The others stay, and are in [`ScanReport::missing`]. A row
-    /// goes all the same if the table would not make sense with it: its entry has
-    /// only changed the case or form of its name, or the folder above it is no
-    /// longer one.
-    Only(&'a BTreeSet<NfcPath>),
 }
 
 pub struct ScanOptions<'a> {
@@ -149,7 +138,11 @@ pub struct ScanOptions<'a> {
     pub marker_abs: &'a Path,
     pub fs_behavior: FsBehavior,
     pub ignores: &'a IgnoreList,
-    pub deletes: Deletes<'a>,
+    /// The rows to delete if their entries are gone. The others stay, and are in
+    /// [`ScanReport::missing`]. A row goes all the same if the table would not make
+    /// sense with it: its entry has only changed the case or form of its name, or
+    /// the folder above it is no longer one.
+    pub deletes: &'a BTreeSet<NfcPath>,
     /// The device and inode of the root. The scan fails with
     /// [`ScanError::RootReplaced`], and records nothing, if another folder has
     /// its name.
@@ -1158,9 +1151,10 @@ async fn commit_scan<D: Disk>(
         }
     }
 
-    let missing = match opts.deletes {
-        Deletes::Only(only) if !deletes.is_empty() => keep_missing(&mut deletes, only, &acc),
-        _ => Vec::new(),
+    let missing = if deletes.is_empty() {
+        Vec::new()
+    } else {
+        keep_missing(&mut deletes, opts.deletes, &acc)
     };
     let added: Vec<NfcPath> = acc
         .content_upserts
@@ -1224,8 +1218,8 @@ async fn commit_scan<D: Disk>(
     })
 }
 
-/// Takes out of `deletes` what [`Deletes::Only`] keeps. `deletes` is sorted, so a
-/// folder comes before what was in it.
+/// Takes out of `deletes` what is not in `only`, see [`ScanOptions::deletes`].
+/// `deletes` is sorted, so a folder comes before what was in it.
 fn keep_missing(
     deletes: &mut Vec<NfcPath>,
     only: &BTreeSet<NfcPath>,

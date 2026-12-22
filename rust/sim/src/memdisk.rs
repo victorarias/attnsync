@@ -738,6 +738,10 @@ impl State {
             let mut q = w.queue.lock().expect("watch lock");
             let heard = if w.fs != fs || q.root_replaced {
                 false
+            } else if keys.len() < w.root_keys.len() && w.root_keys.starts_with(&keys) {
+                // The system does not report that a folder above the root moved.
+                q.root_replaced = ino_at(&w.root_keys) != Some(w.root_ino);
+                false
             } else if keys == w.root_keys {
                 // For good: a new folder may get the same number.
                 q.root_replaced = ino != Some(w.root_ino);

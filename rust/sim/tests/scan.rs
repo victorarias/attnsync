@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    Deletes, Disk, FsBehavior, IgnoreList, IgnoreRule, NameErrorKind, RACY_WINDOW, ScanError,
-    ScanOptions, scan_full, scan_scoped,
+    Disk, FsBehavior, IgnoreList, IgnoreRule, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions,
+    ScanReport,
 };
 use attnsync_sim::{Fault, FaultKind, Item, Storage, StorageConfig, block_on};
 use attnsync_store::{EntryKind, NfcPath, Role, Store, StoreError};
@@ -33,6 +34,41 @@ fn attn_ignores() -> IgnoreList {
 async fn advance_clock(clock: &attnsync_sim::SimClock, d: Duration) {
     let target = clock.instant() + d;
     clock.sleep_until(target).await;
+}
+
+/// Any row may go here, whatever `ScanOptions::deletes` says. Which ones may go, and
+/// when, is for the folder to say, not for the scan.
+async fn every_row(store: &Store) -> BTreeSet<NfcPath> {
+    // A store that cannot answer fails the scan too.
+    let rows = store.list_paths(None).await.unwrap_or_default();
+    rows.into_iter().map(|row| row.path).collect()
+}
+
+async fn scan_full<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    opts: &ScanOptions<'_>,
+) -> Result<ScanReport, ScanError> {
+    let opts = ScanOptions {
+        deletes: &every_row(store).await,
+        ..*opts
+    };
+    attnsync_disk::scan_full(disk, clock, store, &opts).await
+}
+
+async fn scan_scoped<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    opts: &ScanOptions<'_>,
+    scopes: &[NfcPath],
+) -> Result<ScanReport, ScanError> {
+    let opts = ScanOptions {
+        deletes: &every_row(store).await,
+        ..*opts
+    };
+    attnsync_disk::scan_scoped(disk, clock, store, &opts, scopes).await
 }
 
 #[test]
@@ -92,7 +128,7 @@ fn scan_indexes_tree_skips_unchanged_and_detects_ctime_mtime_restoration() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -185,7 +221,7 @@ fn scan_stored_racy_flag_survives_partial_scan_and_restart_and_clears_without_bu
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -325,7 +361,7 @@ fn scan_handles_linux_nfc_normalization_collisions_and_unreadable_entries_withou
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -459,7 +495,7 @@ fn scan_health_checks_block_mass_deletion_when_marker_or_root_missing() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -487,7 +523,7 @@ fn scan_health_checks_block_mass_deletion_when_marker_or_root_missing() {
 
         // Missing folder root -> `FolderMissing`.
         let missing_opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new("/no-such-folder"),
@@ -535,7 +571,7 @@ fn scan_scoped_ensures_ancestors_prunes_replaced_dirs_and_respects_apfs_spelling
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -664,7 +700,7 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                     under: None,
                 });
                 let opts = ScanOptions {
-                    deletes: Deletes::AtOnce,
+                    deletes: &BTreeSet::new(),
                     root_id: None,
                     follow: None,
                     root: Path::new(FOLDER),
@@ -702,7 +738,7 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                 });
                 let cancel2 = CancellationToken::new();
                 let opts2 = ScanOptions {
-                    deletes: Deletes::AtOnce,
+                    deletes: &BTreeSet::new(),
                     root_id: None,
                     follow: None,
                     root: Path::new(FOLDER),
@@ -757,7 +793,7 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -839,7 +875,7 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -893,7 +929,7 @@ fn scan_scoped_ignores_do_not_delete_live_ancestors_and_handles_collisions_and_c
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1100,7 +1136,7 @@ fn scan_scoped_ignores_do_not_delete_live_ancestors_and_handles_collisions_and_c
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1189,7 +1225,7 @@ fn scan_full_deletions_exec_bit_symlink_dir_invalid_name_cancel_and_multibatch_p
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1363,7 +1399,7 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
         .unwrap();
         let empty = IgnoreList::empty();
         let opts_empty = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1403,7 +1439,7 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
             .await
             .unwrap();
             let opts_e = ScanOptions {
-                deletes: Deletes::AtOnce,
+                deletes: &BTreeSet::new(),
                 root_id: None,
                 follow: None,
                 root: Path::new(FOLDER),
@@ -1420,7 +1456,7 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
             st_p.user_remove(Path::new("/folder/logs/run.log")).unwrap();
             let ign_p = IgnoreList::new(vec![IgnoreRule::new(pattern, false)]);
             let opts_i = ScanOptions {
-                deletes: Deletes::AtOnce,
+                deletes: &BTreeSet::new(),
                 root_id: None,
                 follow: None,
                 root: Path::new(FOLDER),
@@ -1466,7 +1502,7 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
 
         let ign = IgnoreList::new(vec![IgnoreRule::new("*.log", false)]);
         let opts_ign = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1537,7 +1573,7 @@ fn finding_2_scan_commits_large_rename_in_one_atomic_transaction() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1616,7 +1652,7 @@ fn finding_9_collision_protects_all_existing_rows_matching_fold_key() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1685,7 +1721,7 @@ fn finding_10_future_mtime_is_not_rehashed_on_subsequent_scans() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1895,7 +1931,7 @@ fn finding_11_single_file_io_error_during_hash_reports_unreadable_and_keeps_row(
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -1982,7 +2018,7 @@ fn finding_12_reappeared_file_before_commit_drops_delete() {
         .await
         .unwrap();
         let opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),

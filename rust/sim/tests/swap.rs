@@ -7,11 +7,11 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Deletes, Disk, IgnoreList, IgnoreRule,
-    RACY_WINDOW, ScanError, ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext,
+    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RACY_WINDOW,
+    ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
     SwapError, SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete,
     apply_delete_dir, apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash,
-    prune_folder_trash, prune_trash, recover_intents, scan_full, settle_pending,
+    prune_folder_trash, prune_trash, recover_intents, settle_pending,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
@@ -41,6 +41,27 @@ fn setup_env(st: &Storage) {
     st.user_write(Path::new(MARKER), b"marker", false).unwrap();
     st.user_mkdir(Path::new(TRASH)).unwrap();
     st.user_mkdir(Path::new(DB_DIR)).unwrap();
+}
+
+/// Any row may go here, whatever `ScanOptions::deletes` says. Which ones may go, and
+/// when, is for the folder to say, not for the scan.
+async fn every_row(store: &Store) -> BTreeSet<NfcPath> {
+    // A store that cannot answer fails the scan too.
+    let rows = store.list_paths(None).await.unwrap_or_default();
+    rows.into_iter().map(|row| row.path).collect()
+}
+
+async fn scan_full<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    opts: &ScanOptions<'_>,
+) -> Result<ScanReport, ScanError> {
+    let opts = ScanOptions {
+        deletes: &every_row(store).await,
+        ..*opts
+    };
+    attnsync_disk::scan_full(disk, clock, store, &opts).await
 }
 
 async fn adv(clock: &attnsync_sim::SimClock, d: Duration) {
@@ -867,7 +888,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     .await
                     .unwrap();
                     let scan_opts = ScanOptions {
-                        deletes: Deletes::AtOnce,
+                        deletes: &BTreeSet::new(),
                         root_id: None,
                         follow: None,
                         root: Path::new(FOLDER),
@@ -1393,7 +1414,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
 
                     // Initial scan after recovery must match disk 100%.
                     let scan_opts2 = ScanOptions {
-                        deletes: Deletes::AtOnce,
+                        deletes: &BTreeSet::new(),
                         root_id: None,
                         follow: None,
                         root: Path::new(FOLDER),
@@ -1478,7 +1499,7 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                 .await
                 .unwrap();
                 let scan_opts = ScanOptions {
-                    deletes: Deletes::AtOnce,
+                    deletes: &BTreeSet::new(),
                     root_id: None,
                     follow: None,
                     root: Path::new(FOLDER),
@@ -1773,7 +1794,7 @@ fn c421_crash_inside_recover_intents() {
                     .await
                     .unwrap();
                     let scan_opts = ScanOptions {
-                        deletes: Deletes::AtOnce,
+                        deletes: &BTreeSet::new(),
                         root_id: None,
                         follow: None,
                         root: Path::new(FOLDER),
@@ -2115,7 +2136,7 @@ fn c421_crash_inside_recover_intents() {
                     }
 
                     let scan_opts3 = ScanOptions {
-                        deletes: Deletes::AtOnce,
+                        deletes: &BTreeSet::new(),
                         root_id: None,
                         follow: None,
                         root: Path::new(FOLDER),
@@ -2928,7 +2949,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
 
         // 6. 0-diff `scan_full` refuses while an intent is pending!
         let scan_opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -3940,7 +3961,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             .await
             .unwrap();
         let scan_opts = ScanOptions {
-            deletes: Deletes::AtOnce,
+            deletes: &BTreeSet::new(),
             root_id: None,
             follow: None,
             root: Path::new(FOLDER),
@@ -4559,7 +4580,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 .await
                 .unwrap();
             let scan_opts = ScanOptions {
-                deletes: Deletes::AtOnce,
+                deletes: &BTreeSet::new(),
                 root_id: None,
                 follow: None,
                 root: Path::new(FOLDER),
@@ -5032,7 +5053,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
 
             // Scan after recovery + power loss matches disk 100% (except 0o000 unreadable files).
             let scan_opts4 = ScanOptions {
-                deletes: Deletes::AtOnce,
+                deletes: &BTreeSet::new(),
                 root_id: None,
                 follow: None,
                 root: Path::new(FOLDER),

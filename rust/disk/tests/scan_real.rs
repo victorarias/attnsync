@@ -3,14 +3,15 @@
     reason = "real-disk scan integration tests use tokio::test, SystemClock, and real OS syscalls"
 )]
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use attnsync_clock::RealClock;
+use attnsync_clock::{Clock, RealClock};
 #[cfg(target_os = "linux")]
 use attnsync_disk::NameErrorKind;
-use attnsync_disk::{Deletes, Disk, IgnoreList, RealDisk, ScanOptions, scan_full, scan_scoped};
+use attnsync_disk::{Disk, IgnoreList, RealDisk, ScanError, ScanOptions, ScanReport};
 use attnsync_store::{DbBackend, EntryKind, NfcPath, Role, Store};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +20,41 @@ fn temp_root() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let canon = std::fs::canonicalize(tmp.path()).unwrap();
     (tmp, canon)
+}
+
+/// Any row may go here, whatever `ScanOptions::deletes` says. Which ones may go, and
+/// when, is for the folder to say, not for the scan.
+async fn every_row(store: &Store) -> BTreeSet<NfcPath> {
+    // A store that cannot answer fails the scan too.
+    let rows = store.list_paths(None).await.unwrap_or_default();
+    rows.into_iter().map(|row| row.path).collect()
+}
+
+async fn scan_full<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    opts: &ScanOptions<'_>,
+) -> Result<ScanReport, ScanError> {
+    let opts = ScanOptions {
+        deletes: &every_row(store).await,
+        ..*opts
+    };
+    attnsync_disk::scan_full(disk, clock, store, &opts).await
+}
+
+async fn scan_scoped<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    opts: &ScanOptions<'_>,
+    scopes: &[NfcPath],
+) -> Result<ScanReport, ScanError> {
+    let opts = ScanOptions {
+        deletes: &every_row(store).await,
+        ..*opts
+    };
+    attnsync_disk::scan_scoped(disk, clock, store, &opts, scopes).await
 }
 
 #[tokio::test]
@@ -72,7 +108,7 @@ async fn real_disk_scan_detects_ctime_restored_mtime_skips_fifo_and_handles_syml
         .await
         .unwrap();
     let opts = ScanOptions {
-        deletes: Deletes::AtOnce,
+        deletes: &BTreeSet::new(),
         root_id: None,
         follow: None,
         root: &root,

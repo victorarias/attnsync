@@ -35,12 +35,12 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use crate::{
-    ApplyMeta, Deletes, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError,
-    ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
-    SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_create,
-    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
-    check_folder_health, fallback_trash_dir, prune_folder_trash, recover_intents, scan_full,
-    scan_scoped, settle_pending,
+    ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, ScanError,
+    ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
+    SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_create, apply_create_dir,
+    apply_delete, apply_delete_dir, apply_rename_case, apply_replace, check_folder_health,
+    fallback_trash_dir, prune_folder_trash, recover_intents, scan_full, scan_scoped,
+    settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
@@ -965,6 +965,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                     }));
                 }
                 self.root = root;
+                // The watch may follow the folder that was here before. A full
+                // scan gets a new one.
+                self.mark_all();
             }
         }
         if self.unsettled {
@@ -976,19 +979,17 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     }
 
     /// Scans what changed, or everything when the hour is up. Then records the
-    /// deletes that are due.
+    /// deletes that are due: no scan deletes a row whose entry it misses for the
+    /// first time, also not the first scan. `rm -rf` may be under way.
     async fn scan(&mut self) -> Step {
         // Missing entries that the watcher already knows of can put them off.
         self.drain().await?;
         self.ready().await?;
         self.scan_at = None;
-        let none = BTreeSet::new();
-        let mut deletes = Deletes::Only(&none);
         let now = self.clock.instant();
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
             self.changed.all = true;
-            deletes = Deletes::AtOnce;
             self.prune_trash().await;
             if self.degraded().is_some() {
                 self.watched_root = None;
@@ -999,7 +1000,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             if scanned.all {
                 self.watch_root().await;
             }
-            self.look(scanned, deletes).await?;
+            self.look(scanned, &BTreeSet::new()).await?;
         }
         let due = self.missing.due(self.clock.instant());
         if !due.is_empty() {
@@ -1007,13 +1008,13 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 all: false,
                 paths: due.clone(),
             };
-            self.look(gone, Deletes::Only(&due)).await?;
+            self.look(gone, &due).await?;
         }
         Ok(())
     }
 
     /// One scan, and what it means for everyone who follows the folder.
-    async fn look(&mut self, scanned: Changed, deletes: Deletes<'_>) -> Step {
+    async fn look(&mut self, scanned: Changed, deletes: &BTreeSet<NfcPath>) -> Step {
         let paths: Vec<NfcPath> = scanned.paths.iter().cloned().collect();
         let opts = ScanOptions {
             root: &self.place.root,

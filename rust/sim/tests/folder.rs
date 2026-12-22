@@ -82,24 +82,22 @@ impl Machine {
         disk: MemDisk,
         hook: Option<Arc<dyn SwapHook>>,
     ) -> Result<Folder, FolderError> {
-        LocalFolder::open_with_hook(
-            disk,
-            self.clock.clone(),
-            FolderConfig {
-                root: FOLDER.into(),
-                marker: ".attn/marker".into(),
-                database: "/data/folder.sqlite".into(),
-                trash: TrashConfig::new(TRASH),
-                ignores: IgnoreList::empty(),
-                machine: MachineTag::parse("mac").unwrap(),
-                initial_role: Role::Home,
-                random: self.random.clone(),
-            },
-            hook,
-            &self.tracker,
-            self.cancel.clone(),
-        )
-        .await
+        let (clock, cancel) = (self.clock.clone(), self.cancel.clone());
+        let cfg = self.config(FOLDER);
+        LocalFolder::open_with_hook(disk, clock, cfg, hook, &self.tracker, cancel).await
+    }
+
+    fn config(&self, root: &str) -> FolderConfig {
+        FolderConfig {
+            root: root.into(),
+            marker: ".attn/marker".into(),
+            database: "/data/folder.sqlite".into(),
+            trash: TrashConfig::new(TRASH),
+            ignores: IgnoreList::empty(),
+            machine: MachineTag::parse("mac").unwrap(),
+            initial_role: Role::Home,
+            random: self.random.clone(),
+        }
     }
 
     async fn open(&self) -> Folder {
@@ -942,6 +940,142 @@ fn deleting_the_whole_folder_deletes_no_rows() {
     }
 }
 
+/// The same when the folder opens while `rm -rf` is under way, or when the hourly
+/// scan of everything comes in the middle of it.
+#[test]
+fn a_full_scan_during_the_delete_of_the_whole_folder_deletes_no_rows() {
+    for every_us in [300, 3_000] {
+        for hourly in [false, true] {
+            block_on(31, async {
+                let m = Machine::new(&StorageConfig::default(), 31);
+                let names: Vec<String> = (0..300).map(|i| format!("d{}/{i}.md", i % 7)).collect();
+                for name in &names {
+                    m.write(name, b"one");
+                }
+                // A scan reads a file again that changed just before the last one.
+                m.sleep(Duration::from_secs(2)).await;
+                let mut folder = m.open().await;
+                let rescan_at = m.clock.instant() + Duration::from_secs(3_600);
+                folder.wait_scan_current().await.unwrap();
+                let delete = async |names: &[String]| {
+                    for name in names {
+                        m.remove(name);
+                        m.sleep(Duration::from_micros(every_us)).await;
+                    }
+                };
+                let mut rest = names.as_slice();
+                if hourly {
+                    let begins = rescan_at - Duration::from_millis(50);
+                    m.clock.sleep_until(begins).await;
+                } else {
+                    folder.close().await.unwrap();
+                    delete(rest.split_off(..100).unwrap()).await;
+                    folder = m.open().await;
+                }
+                let delete = async {
+                    delete(rest).await;
+                    m.remove(".attn/marker");
+                };
+                let mut scans = 0;
+                let watched = after_every_scan(&folder, |now| {
+                    scans += 1;
+                    let kept = names.iter().filter(|n| now.contains_key(*n)).count();
+                    assert_eq!(
+                        kept,
+                        names.len(),
+                        "one every {every_us} us, hourly: {hourly}"
+                    );
+                });
+                tokio::join!(delete, watched);
+                assert!(scans > 1, "one every {every_us} us, hourly: {hourly}");
+                m.all_tasks_end().await;
+            });
+        }
+    }
+}
+
+/// The scan at the start finds what was deleted while the engine was not running.
+/// Such a delete waits like any other, and so does whoever asks for the table.
+#[test]
+fn a_file_deleted_while_the_engine_was_down_is_recorded() {
+    for asks in [false, true] {
+        block_on(32, async {
+            let m = Machine::new(&StorageConfig::default(), 32);
+            m.write("a.md", b"one");
+            m.write("d/b.md", b"one");
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            folder.close().await.unwrap();
+
+            m.remove("a.md");
+            m.remove("d/b.md");
+            let folder = m.open().await;
+            if asks {
+                folder.wait_scan_current().await.unwrap();
+            } else {
+                m.sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            assert!(generation(&folder).2);
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A delete is due while a new file is being saved with a gap. The new file cannot
+/// put the delete off, and does not go with it.
+#[test]
+fn a_delete_that_is_due_takes_no_other_with_it() {
+    block_on(33, async {
+        let m = Machine::new(&StorageConfig::default(), 33);
+        m.write("a.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        // Asks for a scan now, and does not wait for the deletes.
+        let scan_now = async || {
+            let mut status = folder.status();
+            status.mark_unchanged();
+            tokio::select! {
+                biased;
+                _ = folder.wait_scan_current() => {}
+                scanned = status.wait_for(|s| {
+                    matches!(s, FolderStatus::Running { current: false, .. })
+                }) => drop(scanned.unwrap()),
+            }
+            m.sleep(Duration::from_millis(5)).await;
+        };
+        let person = async {
+            m.remove("a.md");
+            scan_now().await;
+            m.sleep(Duration::from_millis(20)).await;
+            m.write("new.md", b"one");
+            scan_now().await;
+            m.sleep(Duration::from_millis(20)).await;
+            m.remove("new.md");
+            scan_now().await;
+            // The delete of a.md is due in the meantime.
+            m.sleep(Duration::from_millis(70)).await;
+            assert!(!table(&folder).await.unwrap().contains_key("a.md"));
+            m.write("new.md", b"two");
+            m.sleep(Duration::from_secs(1)).await;
+        };
+        let mut seen = false;
+        let watched = after_every_scan(&folder, |rows| {
+            seen |= rows.contains_key("new.md");
+            assert_eq!(seen, rows.contains_key("new.md"));
+        });
+        tokio::select! {
+            () = person => {}
+            () = watched => panic!("the folder stopped"),
+        }
+        assert!(seen);
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// One program appends to a log and another keeps making and removing files. They
 /// hold up nothing that a person does to other files,
 /// for the other machines or for a caller that waits.
@@ -1102,6 +1236,50 @@ fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
             });
         }
     }
+}
+
+/// The same with the folder above it. Nobody reports that one, so the folder finds
+/// out at its next use, and from then on watches the new one.
+#[test]
+fn a_folder_whose_parent_is_replaced_by_a_copy_is_still_watched() {
+    block_on(34, async {
+        let m = Machine::new(&StorageConfig::default(), 34);
+        let copy = |id: Option<&[u8]>| {
+            let write = |rel: &str, content: &[u8]| {
+                let path = Path::new("/p/folder").join(rel);
+                m.st.user_write(&path, content, false).unwrap();
+            };
+            m.st.user_mkdir(Path::new("/p/folder/.attn/stage")).unwrap();
+            write(".attn/marker", b"m");
+            write("a.md", b"one");
+            if let Some(id) = id {
+                write(".attn/folder-id", id);
+            }
+        };
+        copy(None);
+        let (clock, cancel) = (m.clock.clone(), m.cancel.clone());
+        let cfg = m.config("/p/folder");
+        let folder = LocalFolder::open(m.st.disk(), clock, cfg, &m.tracker, cancel)
+            .await
+            .unwrap();
+        folder.wait_scan_current().await.unwrap();
+
+        let id = m.under("/p/folder")[".attn/folder-id"].clone();
+        let (parent, old) = (Path::new("/p"), Path::new("/p.old"));
+        m.st.disk().rename_noreplace(parent, old).await.unwrap();
+        copy(Some(&id));
+        m.sleep(Duration::from_secs(1)).await;
+        table(&folder).await.unwrap();
+        m.sleep(Duration::from_secs(1)).await;
+
+        let new = Path::new("/p/folder/new.md");
+        m.st.user_write(new, b"in the new folder", false).unwrap();
+        m.sleep(Duration::from_secs(1)).await;
+        let rows = table(&folder).await.unwrap();
+        assert_eq!(rows.get("new.md"), Some(&file_kind(b"in the new folder")));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
 }
 
 /// `rm -rf folder` and a copy from a backup at once. The new folder has the inode

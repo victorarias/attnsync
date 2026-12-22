@@ -43,7 +43,7 @@ pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
 pub use recover::{RecoveryReport, recover_intents, settle_pending};
 pub use scan::{
-    Deletes, FollowDir, NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport,
+    FollowDir, NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport,
     check_folder_health, scan_full, scan_scoped,
 };
 pub use stage::{StageAllocator, StageWriter, StagedContent, StagedFile, check_free_space};

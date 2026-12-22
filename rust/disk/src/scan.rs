@@ -1126,7 +1126,7 @@ async fn commit_scan<D: Disk>(
     // - 35,000-row initial insert: 0.32 s
     // - 35,000-row full update:    0.59 s
     // - 35,000 delete + 35,000 insert (full rename): 0.40 s
-    // A cancel ends it within 45 ms (12 cancels at different moments), either
+    // A cancel ends it within 45 ms (7 cancels at different moments), either
     // rolled back or committed.
     let upserts: Vec<PathRow> = acc
         .content_upserts

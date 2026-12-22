@@ -645,6 +645,8 @@ impl Run {
     }
 
     fn check_nothing_lost(&self) {
+        let twice = self.m.st.files_with_two_names();
+        assert!(twice.is_empty(), "one file under two names: {twice:?}");
         let holds = |root: &str| -> BTreeSet<Vec<u8>> {
             self.m
                 .st

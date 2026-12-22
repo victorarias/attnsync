@@ -1,0 +1,459 @@
+//! C420 through [`LocalFolder`] on the host's own filesystem: a person's change
+//! that lands between the engine's check and its call, and `kill -9` at each
+//! crash point.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the person and the killed engine act on the real disk"
+)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use attnsync_clock::{Clock, RealClock};
+use attnsync_disk::{
+    ApplyMeta, CrashPoint, FolderConfig, FolderError, IgnoreList, LocalFolder, RealDisk,
+    StagedContent, SwapHook, SwapOutcome, TrashConfig,
+};
+use attnsync_kernel::MachineTag;
+use attnsync_store::{EntryKind, Hash, NfcPath, Role};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+type Folder = LocalFolder<RealDisk, RealClock>;
+
+fn hash(b: &[u8]) -> Hash {
+    Hash(*blake3::hash(b).as_bytes())
+}
+
+fn file_kind(b: &[u8]) -> EntryKind {
+    EntryKind::File {
+        hash: hash(b),
+        exec: false,
+    }
+}
+
+fn path(s: &str) -> NfcPath {
+    NfcPath::parse(s).unwrap()
+}
+
+fn bytes(content: &[u8]) -> StagedContent {
+    StagedContent::Bytes {
+        bytes: content.to_vec(),
+        hash: hash(content),
+        exec: false,
+        mtime: RealClock.now(),
+    }
+}
+
+/// A machine's folder, trash and table under one temporary directory.
+struct Machine {
+    base: PathBuf,
+    root: PathBuf,
+}
+
+impl Machine {
+    fn at(base: &Path) -> Self {
+        let base = std::fs::canonicalize(base).unwrap();
+        Self {
+            root: base.join("folder"),
+            base,
+        }
+    }
+
+    fn create(base: &Path) -> Self {
+        let m = Self::at(base);
+        std::fs::create_dir_all(m.root.join(".attn")).unwrap();
+        std::fs::write(m.root.join(".attn/marker"), b"m").unwrap();
+        std::fs::write(m.root.join("a.md"), b"OLD").unwrap();
+        m
+    }
+
+    async fn open(&self, hook: Option<Arc<dyn SwapHook>>) -> Result<Folder, FolderError> {
+        LocalFolder::open_with_hook(
+            RealDisk::new(),
+            RealClock,
+            FolderConfig {
+                root: self.root.clone(),
+                marker: ".attn/marker".into(),
+                database: self.base.join("folder.sqlite"),
+                trash: TrashConfig::new(self.base.join("trash")),
+                ignores: IgnoreList::empty(),
+                machine: MachineTag::parse("mac").unwrap(),
+                initial_role: Role::Home,
+                watch_delay: Duration::from_millis(100),
+                accepted_keep_last: 16,
+            },
+            hook,
+            &TaskTracker::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// What a person sees in the folder.
+    fn tree(&self) -> BTreeMap<String, EntryKind> {
+        let mut out = BTreeMap::new();
+        walk(&self.root, "", &mut out);
+        out.retain(|p, _| p != ".attn" && !p.starts_with(".attn/"));
+        out
+    }
+
+    fn holds(&self, dir: &str, content: &[u8]) -> bool {
+        let mut out = BTreeMap::new();
+        walk(&self.base.join(dir), "", &mut out);
+        out.values().any(|k| *k == file_kind(content))
+    }
+}
+
+fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, EntryKind>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let rel = format!("{prefix}{}", entry.file_name().to_str().unwrap());
+        let kind = entry.file_type().unwrap();
+        let kind = if kind.is_dir() {
+            walk(&entry.path(), &format!("{rel}/"), out);
+            EntryKind::Folder
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(entry.path()).unwrap();
+            EntryKind::Symlink {
+                target: target.to_str().unwrap().into(),
+            }
+        } else {
+            file_kind(&std::fs::read(entry.path()).unwrap())
+        };
+        out.insert(rel, kind);
+    }
+}
+
+async fn table(folder: &Folder) -> BTreeMap<String, EntryKind> {
+    folder.wait_scan_current().await.unwrap();
+    let rows = folder.snapshot().await.unwrap().1;
+    rows.into_iter()
+        .map(|r| (r.path.as_str().to_owned(), r.kind))
+        .collect()
+}
+
+/// A person who acts at one crash point.
+struct Person<F> {
+    at: CrashPoint,
+    act: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> SwapHook for Person<F> {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == self.at {
+            (self.act)();
+        }
+        Box::pin(async {})
+    }
+}
+
+/// Opens a folder in which `act` runs at `at`, the instant before the engine's
+/// one change to the disk.
+async fn raced(m: &Machine, at: CrashPoint, act: impl Fn(&Path) + Send + Sync + 'static) -> Folder {
+    let root = m.root.clone();
+    let hook = Person {
+        at,
+        act: move || act(&root),
+    };
+    let folder = m.open(Some(Arc::new(hook))).await.unwrap();
+    folder.wait_scan_current().await.unwrap();
+    folder
+}
+
+fn save_by_rename(root: &Path) {
+    let tmp = root.join(".a.md.saving");
+    std::fs::write(&tmp, b"SAVED").unwrap();
+    std::fs::rename(&tmp, root.join("a.md")).unwrap();
+}
+
+#[tokio::test]
+async fn a_save_before_the_swap_is_a_conflict_copy() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = raced(&m, CrashPoint::BeforeSwap, save_by_rename).await;
+    let done = folder
+        .apply_replace(
+            path("a.md"),
+            Some(file_kind(b"OLD")),
+            bytes(b"NEW"),
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+    let SwapOutcome::ReplacedWithConflict {
+        conflict_row: Some(copy),
+        ..
+    } = done
+    else {
+        panic!("{done:?}")
+    };
+    assert_eq!(
+        m.tree(),
+        BTreeMap::from([
+            ("a.md".into(), file_kind(b"NEW")),
+            (copy.path.as_str().into(), file_kind(b"SAVED")),
+        ])
+    );
+    assert_eq!(table(&folder).await, m.tree());
+    folder.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_save_before_a_delete_is_put_back() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = raced(&m, CrashPoint::BeforeDeleteRename, save_by_rename).await;
+    let done = folder
+        .apply_delete(path("a.md"), file_kind(b"OLD"), ApplyMeta::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(done, SwapOutcome::TargetChanged { .. }),
+        "{done:?}"
+    );
+    assert_eq!(
+        m.tree(),
+        BTreeMap::from([("a.md".into(), file_kind(b"SAVED"))])
+    );
+    assert_eq!(table(&folder).await, m.tree());
+    folder.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_that_appears_before_the_swap_is_swapped_back() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = raced(&m, CrashPoint::BeforeSwap, folder_takes_the_name).await;
+    let done = folder
+        .apply_replace(
+            path("a.md"),
+            Some(file_kind(b"OLD")),
+            bytes(b"NEW"),
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done, SwapOutcome::UnexpectedDir);
+    assert_eq!(
+        m.tree(),
+        BTreeMap::from([
+            ("a.md".into(), EntryKind::Folder),
+            ("a.md/child.md".into(), file_kind(b"CHILD")),
+        ])
+    );
+    assert_eq!(table(&folder).await, m.tree());
+    folder.close().await.unwrap();
+}
+
+fn folder_takes_the_name(root: &Path) {
+    std::fs::remove_file(root.join("a.md")).unwrap();
+    std::fs::create_dir(root.join("a.md")).unwrap();
+    std::fs::write(root.join("a.md/child.md"), b"CHILD").unwrap();
+}
+
+#[tokio::test]
+async fn a_file_that_appears_at_a_free_name_is_not_overwritten() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = raced(&m, CrashPoint::BeforeCreateRename, |root| {
+        std::fs::write(root.join("b.md"), b"THEIRS").unwrap();
+    })
+    .await;
+    let done = folder
+        .apply_create(path("b.md"), bytes(b"NEW"), ApplyMeta::default())
+        .await
+        .unwrap();
+    assert_eq!(done, SwapOutcome::AlreadyExists);
+    assert_eq!(
+        m.tree(),
+        BTreeMap::from([
+            ("a.md".into(), file_kind(b"OLD")),
+            ("b.md".into(), file_kind(b"THEIRS")),
+        ])
+    );
+    assert_eq!(table(&folder).await, m.tree());
+    folder.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_symlink_that_takes_the_name_is_not_followed() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let outside = m.base.join("outside.md");
+    std::fs::write(&outside, b"OUTSIDE").unwrap();
+    let target = outside.clone();
+    let folder = raced(&m, CrashPoint::BeforeSwap, move |root| {
+        std::fs::remove_file(root.join("a.md")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("a.md")).unwrap();
+    })
+    .await;
+    folder
+        .apply_replace(
+            path("a.md"),
+            Some(file_kind(b"OLD")),
+            bytes(b"NEW"),
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"OUTSIDE");
+    let tree = m.tree();
+    assert_eq!(tree["a.md"], file_kind(b"NEW"));
+    let link = EntryKind::Symlink {
+        target: outside.to_str().unwrap().into(),
+    };
+    assert!(
+        tree.values().any(|k| *k == link),
+        "the link is gone: {tree:?}"
+    );
+    assert_eq!(table(&folder).await, tree);
+    folder.close().await.unwrap();
+}
+
+const KILLED: &str = "ATTNSYNC_KILLED_ENGINE";
+const REACHED: &str = "reached the crash point";
+
+/// The change an engine is killed in, and the point it is killed at.
+const KILLS: &[(&str, CrashPoint)] = &[
+    ("replace", CrashPoint::BeforeSwap),
+    ("replace", CrashPoint::AfterSwapBeforeDispose),
+    ("replace a folder", CrashPoint::AfterSwapBeforeSwapBack),
+    ("replace a folder", CrashPoint::BeforeSwapBack),
+    ("create", CrashPoint::BeforeCreateRename),
+    ("create", CrashPoint::AfterCreateRenameBeforeComplete),
+    ("delete", CrashPoint::BeforeDeleteRename),
+    ("delete", CrashPoint::AfterDeleteRenameBeforeDispose),
+    ("rename", CrashPoint::BeforeRenameCase),
+    ("rename", CrashPoint::AfterRenameCaseBeforeComplete),
+];
+
+/// Stops at its crash point until the process is killed.
+struct StopAt {
+    point: CrashPoint,
+    folder_appears: bool,
+    root: PathBuf,
+}
+
+impl SwapHook for StopAt {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == CrashPoint::BeforeSwap && self.folder_appears {
+            folder_takes_the_name(&self.root);
+        }
+        if point != self.point {
+            return Box::pin(async {});
+        }
+        let mut out = std::io::stdout();
+        writeln!(out, "\n{REACHED}").unwrap();
+        out.flush().unwrap();
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The engine that gets killed: this test binary, run again by the test below.
+/// It does nothing in an ordinary run.
+#[tokio::test]
+async fn killed_engine() {
+    let Ok(arg) = std::env::var(KILLED) else {
+        return;
+    };
+    let (index, base) = arg.split_once(' ').unwrap();
+    let (change, point) = KILLS[index.parse::<usize>().unwrap()];
+    let m = Machine::at(Path::new(base));
+    let hook = StopAt {
+        point,
+        folder_appears: change == "replace a folder",
+        root: m.root.clone(),
+    };
+    let folder = m.open(Some(Arc::new(hook))).await.unwrap();
+    let old = file_kind(b"OLD");
+    let meta = ApplyMeta::default();
+    let done = match change {
+        "create" => folder.apply_create(path("b.md"), bytes(b"NEW"), meta).await,
+        "delete" => folder.apply_delete(path("a.md"), old, meta).await,
+        "rename" => {
+            folder
+                .apply_rename_case(path("a.md"), path("A.md"), None, meta)
+                .await
+        }
+        _ => {
+            folder
+                .apply_replace(path("a.md"), Some(old), bytes(b"NEW"), meta)
+                .await
+        }
+    };
+    panic!("{change} never reached {point:?}: {done:?}");
+}
+
+/// `kill -9` leaves the old or the new file at the name, and opening the folder
+/// again finishes the change or undoes it.
+#[tokio::test]
+async fn kill_9_at_every_crash_point_leaves_the_old_or_the_new() {
+    for (index, (change, point)) in KILLS.iter().enumerate() {
+        let tmp = TempDir::new().unwrap();
+        let m = Machine::create(tmp.path());
+        let mut engine = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "killed_engine", "--nocapture"])
+            .env(KILLED, format!("{index} {}", m.base.display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reached = BufReader::new(engine.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == REACHED);
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        assert!(reached, "{change} did not reach {point:?}");
+
+        // Before recovery, a name never holds anything but one or the other.
+        let case = format!("{change} killed at {point:?}");
+        let at_death = m.tree();
+        let (old, new) = (file_kind(b"OLD"), file_kind(b"NEW"));
+        let ok = match *change {
+            "create" => at_death.get("b.md").is_none_or(|k| *k == new),
+            "delete" => at_death.get("a.md").is_none_or(|k| *k == old),
+            "rename" => at_death.get("a.md").or(at_death.get("A.md")) == Some(&old),
+            "replace a folder" => at_death["a.md"] == new || at_death["a.md"] == EntryKind::Folder,
+            _ => at_death["a.md"] == old || at_death["a.md"] == new,
+        };
+        assert!(ok, "{case}: {at_death:?}");
+
+        let folder = m.open(None).await.unwrap();
+        assert_eq!(table(&folder).await, m.tree(), "{case}");
+        let stage = std::fs::read_dir(m.root.join(".attn/stage")).unwrap();
+        assert_eq!(stage.count(), 0, "{case}: the stage is not empty");
+        folder.close().await.unwrap();
+
+        let tree = m.tree();
+        match *change {
+            "create" => assert!(tree.get("b.md").is_none_or(|k| *k == new), "{case}"),
+            "rename" => assert_eq!(tree.len(), 1, "{case}: {tree:?}"),
+            "replace a folder" => {
+                assert_eq!(
+                    tree["a.md/child.md"],
+                    file_kind(b"CHILD"),
+                    "{case}: {tree:?}"
+                );
+            }
+            _ => assert!(
+                m.holds("folder", b"OLD") || m.holds("trash", b"OLD"),
+                "{case}: the old content is gone"
+            ),
+        }
+        println!(
+            "{case}: at death {:?}, recovered {:?}",
+            at_death.keys(),
+            tree.keys()
+        );
+    }
+}

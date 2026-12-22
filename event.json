@@ -1,0 +1,8 @@
+{
+  "kind": "repair",
+  "state": "pass",
+  "title": "fix: RenameFlags::NOREPLACE on macOS in rust/store",
+  "at": "2026-12-22T00:34:31.538Z",
+  "url": "https://github.com/victorarias/attnsync/actions/runs/50935346523",
+  "repairs": "44df3457e"
+}

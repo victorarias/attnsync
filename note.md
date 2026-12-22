@@ -1,0 +1,1 @@
+Fixes `rust (macos-latest)` CI compilation failure on `44df3457e` (run `50935346523`): `rustix::fs::RenameFlags::NOREPLACE` already maps to `RENAME_EXCL` on macOS (there is no `RenameFlags::EXCL` constant in `rustix`, matching `rust/disk/src/real.rs`).

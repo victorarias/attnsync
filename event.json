@@ -1,0 +1,14 @@
+{
+  "kind": "bug",
+  "state": "fail",
+  "title": "rust/store failed to compile on macOS (RenameFlags::EXCL)",
+  "at": "2026-12-22T00:34:33.402Z",
+  "url": "https://github.com/victorarias/attnsync/actions/runs/50935346523",
+  "severity": "p1",
+  "source": "ci",
+  "location": {
+    "path": "rust/store/src/store.rs",
+    "line": 1558
+  },
+  "culprit": "44df3457e46ace0aa2d96f8330d6b1f74056456c"
+}

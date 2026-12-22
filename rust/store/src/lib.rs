@@ -16,7 +16,8 @@ mod vfs;
 pub use schema::CURRENT_SCHEMA_VERSION;
 pub use store::Store;
 pub use types::{
-    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, EntryKind, FolderMeta, FollowsUpdate, Hash,
-    Intent, IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, StoreError,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
+    FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role,
+    StoreError,
 };
 pub use vfs::{DbBackend, VfsAccess, VfsDisk, VfsFile};

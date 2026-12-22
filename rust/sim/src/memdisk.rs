@@ -212,11 +212,16 @@ struct Inode {
 struct Attr {
     mode: u32,
     mtime: SystemTime,
+    ctime: SystemTime,
 }
 
 impl Attr {
     fn exec(self) -> bool {
         (self.mode & 0o100) != 0
+    }
+
+    fn owner_readable(self) -> bool {
+        (self.mode & 0o400) != 0
     }
 
     fn owner_writable(self) -> bool {
@@ -282,6 +287,7 @@ impl Fs {
         let attr = Attr {
             mode: 0o755,
             mtime: now,
+            ctime: now,
         };
         let root = Inode {
             body: Body::Dir {
@@ -400,7 +406,11 @@ impl Fs {
         };
         let ino = self.next;
         self.next += 1;
-        let attr = Attr { mode, mtime: now };
+        let attr = Attr {
+            mode,
+            mtime: now,
+            ctime: now,
+        };
         self.inodes.insert(
             ino,
             Inode {
@@ -415,7 +425,13 @@ impl Fs {
     }
 
     fn touch(&mut self, ino: u64, now: SystemTime) {
-        self.inode_mut(ino).attr.mtime = now;
+        let attr = &mut self.inode_mut(ino).attr;
+        attr.mtime = now;
+        attr.ctime = now;
+    }
+
+    fn touch_ctime(&mut self, ino: u64, now: SystemTime) {
+        self.inode_mut(ino).attr.ctime = now;
     }
 
     /// Bytes held by files reachable from the root.
@@ -619,6 +635,7 @@ impl State {
             exec: file_type == FileType::File && inode.attr.exec(),
             owner_writable: inode.attr.owner_writable(),
             mtime: inode.attr.mtime,
+            ctime: inode.attr.ctime,
             inode: ino,
             device: f.dev,
         }
@@ -638,6 +655,12 @@ impl State {
     fn read_dir(&mut self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let (fs, ino) = self.resolve(path)?;
         let f = &self.fss[fs];
+        if !f.inode(ino).attr.owner_readable() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "directory is not readable",
+            ));
+        }
         let mut out: Vec<DirEntry> = f
             .entries(ino)?
             .values()
@@ -667,6 +690,12 @@ impl State {
         let inode = self.fss[fs].inode(ino);
         match &inode.body {
             Body::File { .. } => {
+                if !inode.attr.owner_readable() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "file is not readable",
+                    ));
+                }
                 if writable && !inode.attr.owner_writable() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -756,6 +785,8 @@ impl State {
         let (ka, kb) = (f.key(na), f.key(nb));
         f.entries_mut(da)?.get_mut(&ka).expect("looked up").1 = ib;
         f.entries_mut(db)?.get_mut(&kb).expect("looked up").1 = ia;
+        f.touch_ctime(ia, now);
+        f.touch_ctime(ib, now);
         f.touch(da, now);
         f.touch(db, now);
         // A directory swapped into `a` or `b` may not be watched yet by
@@ -803,6 +834,7 @@ impl State {
         let kt = f.key(nt);
         f.entries_mut(df)?.remove(&kf);
         f.entries_mut(dt)?.insert(kt, (nt.to_owned(), ino));
+        f.touch_ctime(ino, now);
         f.touch(df, now);
         f.touch(dt, now);
         self.emit(from);
@@ -861,6 +893,7 @@ impl State {
             f.entries_mut(dir)?.remove(&kf);
             f.entries_mut(dir)?.insert(kt, (nt.clone(), ino));
         }
+        f.touch_ctime(ino, now);
         f.touch(dir, now);
         self.emit(from);
         self.emit(to);
@@ -908,6 +941,7 @@ impl State {
         path: &Path,
         set: impl FnOnce(&mut Attr, FileType) -> io::Result<()>,
     ) -> io::Result<()> {
+        let now = self.now();
         let (fs, ino) = self.resolve(path)?;
         let inode = self.fss[fs].inode_mut(ino);
         let ft = match inode.body {
@@ -916,6 +950,7 @@ impl State {
             Body::Symlink(_) => FileType::Symlink,
         };
         set(&mut inode.attr, ft)?;
+        inode.attr.ctime = now;
         self.emit(path);
         Ok(())
     }
@@ -1154,15 +1189,36 @@ impl Storage {
     /// durable at once, for tests exercising modes such as `0o200` or `0o644`.
     pub fn user_set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         let mut st = self.lock();
+        let now = st.now();
         let (fs, ino) = st.resolve(path)?;
         let inode = st.fss[fs].inode_mut(ino);
         if matches!(inode.body, Body::Symlink(_)) {
             return Err(symlink_error());
         }
         inode.attr.mode = mode & 0o777;
-        inode.durable_attr.mode = mode & 0o777;
+        inode.attr.ctime = now;
+        inode.durable_attr = inode.attr;
         st.trace
             .add(format!("user chmod {} {:o}", path.display(), mode & 0o777).as_bytes());
+        st.emit(path);
+        Ok(())
+    }
+
+    /// Sets a file or directory's `mtime` while advancing `ctime` to `now`
+    /// (modeling POSIX `utimensat`), durable at once.
+    pub fn user_set_mtime(&self, path: &Path, mtime: SystemTime) -> io::Result<()> {
+        let mut st = self.lock();
+        let now = st.now();
+        let (fs, ino) = st.resolve(path)?;
+        let inode = st.fss[fs].inode_mut(ino);
+        if matches!(inode.body, Body::Symlink(_)) {
+            return Err(symlink_error());
+        }
+        inode.attr.mtime = mtime;
+        inode.attr.ctime = now;
+        inode.durable_attr = inode.attr;
+        st.trace
+            .add(format!("user utimes {}", path.display()).as_bytes());
         st.emit(path);
         Ok(())
     }
@@ -1248,6 +1304,7 @@ impl Storage {
             durable: content.to_vec(),
         };
         inode.attr.mtime = now;
+        inode.attr.ctime = now;
         inode.durable_attr = inode.attr;
         st.persist_entry(path)?;
         st.emit(path);

@@ -160,17 +160,14 @@ pub struct PathRow {
     pub kind: EntryKind,
     pub size: u64,
     pub mtime: SystemTime,
+    pub ctime: SystemTime,
+    /// `true` when `mtime` or `ctime` was within the racy window at hash time,
+    /// forcing the next scan to re-hash until the timestamp settles.
+    pub racy: bool,
     pub inode: u64,
     pub device: u64,
     pub is_conflict: bool,
     pub original: Option<NfcPath>,
-}
-
-/// Target change applied inside [`crate::Store::complete_intent`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PathChange {
-    Upsert(PathRow),
-    Delete(NfcPath),
 }
 
 /// Row in the `agreed` table (last state agreed with Home, for three-way
@@ -181,21 +178,48 @@ pub struct AgreedRow {
     pub kind: EntryKind,
 }
 
-/// Agreed-table change applied atomically inside [`crate::Store::complete_intent`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgreedChange {
-    Upsert(AgreedRow),
-    Delete(NfcPath),
-}
-
-/// Home `(term, counter)` pair stamping a consistent `agreed` state.
+/// Home `(term, counter)` pair stamping an `agreed` update.
 ///
-/// Required on every operation that mutates `agreed` rows so rows can never
-/// carry a stale or mismatched `(agreed_term, agreed_counter)` stamp.
+/// Every mutation of `agreed` rows requires `stamp.term == current.agreed_term`
+/// (changing term uses [`crate::Store::switch_agreed_term`] first) and updates
+/// `meta.agreed_counter = MAX(agreed_counter, stamp.counter)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgreedStamp {
     pub term: String,
     pub counter: u64,
+}
+
+/// How [`crate::Store::switch_agreed_term`] handles existing `agreed` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgreedTermMode {
+    /// Keep existing `agreed` rows (when the new Home term follows the old
+    /// term in `follows`, e.g. normal Home Move).
+    KeepRows,
+    /// Discard all existing `agreed` rows in the same SQLite transaction (when
+    /// Home does not trust the Outpost's old agreed list and falls back to
+    /// content comparison). Prevents an interrupted content comparison from
+    /// leaving stale unreached rows trusted under the new term.
+    DiscardRows,
+}
+
+/// Batch of `agreed` row mutations paired with its required [`AgreedStamp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgreedBatch {
+    pub upserts: Vec<AgreedRow>,
+    pub deletes: Vec<NfcPath>,
+    pub stamp: AgreedStamp,
+}
+
+/// Atomic completion payload applied by [`crate::Store::complete_intent`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentCompletion {
+    pub path_upserts: Vec<PathRow>,
+    pub path_deletes: Vec<NfcPath>,
+    /// Present iff this completion updates `agreed` (Outpost pull). Conflict
+    /// copies belong only in `path_upserts`, never in `agreed`.
+    pub agreed: Option<AgreedBatch>,
+    pub accepted: Option<(AcceptedOp, usize)>,
+    pub bump_counter: bool,
 }
 
 /// How [`crate::Store::transition_meta`] updates the `follows` chain.
@@ -257,6 +281,7 @@ pub enum IntentOp {
     Replace,
     Create,
     Delete,
+    Rename,
 }
 
 impl IntentOp {
@@ -265,6 +290,7 @@ impl IntentOp {
             IntentOp::Replace => "replace",
             IntentOp::Create => "create",
             IntentOp::Delete => "delete",
+            IntentOp::Rename => "rename",
         }
     }
 
@@ -273,22 +299,29 @@ impl IntentOp {
             "replace" => Ok(IntentOp::Replace),
             "create" => Ok(IntentOp::Create),
             "delete" => Ok(IntentOp::Delete),
+            "rename" => Ok(IntentOp::Rename),
             other => Err(StoreError::Sqlite(format!("invalid intent op {other:?}"))),
         }
     }
 }
 
-/// Intent payload written before a disk swap starts.
+/// Intent payload written before a disk swap or rename starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewIntent {
     pub op: IntentOp,
     pub path: NfcPath,
+    /// Target path when `op == IntentOp::Rename`; must be `None` otherwise.
+    pub to_path: Option<NfcPath>,
+    /// Stage filename relative to `.attn/stage/`; must be empty when `op == IntentOp::Rename`.
     pub stage_path: String,
+    /// Stage file inode (or source `from` inode for `IntentOp::Rename`).
     pub stage_inode: u64,
     pub parent_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    pub agreed_stamp: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
+    pub bump_counter: bool,
 }
 
 /// Persisted intent row returned by [`crate::Store::list_intents`].
@@ -297,12 +330,15 @@ pub struct Intent {
     pub id: i64,
     pub op: IntentOp,
     pub path: NfcPath,
+    pub to_path: Option<NfcPath>,
     pub stage_path: String,
     pub stage_inode: u64,
     pub parent_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    pub agreed_stamp: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
+    pub bump_counter: bool,
 }
 
 /// Idempotency record of an accepted outpost operation (`accepted` table).

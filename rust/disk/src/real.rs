@@ -309,6 +309,11 @@ fn stat_to_meta(st: &Stat) -> io::Result<Meta> {
     let mtime = timespec_to_system_time(st.st_mtime, st.st_mtime_nsec as i64);
     #[allow(
         clippy::unnecessary_cast,
+        reason = "st_ctime_nsec is u64 on linux_raw and i64 on macOS"
+    )]
+    let ctime = timespec_to_system_time(st.st_ctime, st.st_ctime_nsec as i64);
+    #[allow(
+        clippy::unnecessary_cast,
         reason = "st_dev is i32 on macOS and u64 on Linux"
     )]
     let device = st.st_dev as u64;
@@ -318,6 +323,7 @@ fn stat_to_meta(st: &Stat) -> io::Result<Meta> {
         exec,
         owner_writable,
         mtime,
+        ctime,
         inode: st.st_ino,
         device,
     })

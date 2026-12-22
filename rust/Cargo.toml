@@ -13,6 +13,7 @@ attnsync-disk = { path = "disk" }
 attnsync-kernel = { path = "kernel" }
 attnsync-link = { path = "link" }
 attnsync-store = { path = "store" }
+blake3 = "1.8"
 caseless = "0.2"
 notify = "8.2"
 proptest = "1"

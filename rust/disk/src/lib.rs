@@ -17,7 +17,9 @@
 //! Callers must cancel cooperatively and reconcile state from disk/intents on
 //! recovery.
 
+mod ignore;
 mod real;
+mod scan;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -26,7 +28,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
+pub use scan::{
+    NameError, NameErrorKind, RACY_WINDOW, SCAN_BATCH_ROWS, ScanError, ScanOptions, ScanReport,
+    check_folder_health, scan_full, scan_scoped,
+};
 
 /// Returns the standardized `ELOOP` error used by [`Disk`] implementations
 /// when a path traverses or lands on a symlink.
@@ -80,6 +87,10 @@ pub struct Meta {
     /// read-only parent directories and read-only temp files.
     pub owner_writable: bool,
     pub mtime: SystemTime,
+    /// Inode metadata change time (`st_ctime`). Restoring `mtime` via
+    /// `utimensat` still advances `ctime`, letting the scanner detect
+    /// mtime-preserving overwrites without a separate echo table.
+    pub ctime: SystemTime,
     pub inode: u64,
     pub device: u64,
 }

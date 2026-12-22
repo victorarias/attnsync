@@ -15,6 +15,9 @@ CREATE TABLE paths (
     size        INTEGER NOT NULL DEFAULT 0 CHECK (size >= 0),
     mtime_sec   INTEGER NOT NULL DEFAULT 0,
     mtime_nsec  INTEGER NOT NULL DEFAULT 0 CHECK (mtime_nsec >= 0 AND mtime_nsec < 1000000000),
+    ctime_sec   INTEGER NOT NULL DEFAULT 0,
+    ctime_nsec  INTEGER NOT NULL DEFAULT 0 CHECK (ctime_nsec >= 0 AND ctime_nsec < 1000000000),
+    racy        INTEGER NOT NULL DEFAULT 0 CHECK (racy IN (0, 1)),
     inode       INTEGER NOT NULL DEFAULT 0,
     device      INTEGER NOT NULL DEFAULT 0,
     is_conflict INTEGER NOT NULL DEFAULT 0 CHECK (is_conflict IN (0, 1)),
@@ -48,10 +51,11 @@ CREATE TABLE follows (
 
 CREATE TABLE intents (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    op               TEXT NOT NULL CHECK (op IN ('replace', 'create', 'delete')),
+    op               TEXT NOT NULL CHECK (op IN ('replace', 'create', 'delete', 'rename')),
     path             TEXT NOT NULL,
+    to_path          TEXT,
     stage_path       TEXT NOT NULL,
-    stage_inode      INTEGER NOT NULL,
+    stage_inode      INTEGER NOT NULL DEFAULT 0,
     parent_was_ro    INTEGER NOT NULL DEFAULT 0 CHECK (parent_was_ro IN (0, 1)),
     expected_kind    INTEGER CHECK (expected_kind IS NULL OR expected_kind IN (0, 1, 2)),
     expected_hash    BLOB,
@@ -61,8 +65,15 @@ CREATE TABLE intents (
     new_hash         BLOB,
     new_target       TEXT,
     new_exec         INTEGER CHECK (new_exec IS NULL OR new_exec IN (0, 1)),
+    agreed_term      TEXT,
+    agreed_counter   INTEGER CHECK (agreed_counter IS NULL OR agreed_counter >= 0),
     accepted_outpost TEXT,
-    accepted_op_id   INTEGER
+    accepted_op_id   INTEGER CHECK (accepted_op_id IS NULL OR accepted_op_id >= 0),
+    bump_counter     INTEGER NOT NULL DEFAULT 0 CHECK (bump_counter IN (0, 1)),
+    CHECK ((op = 'rename') = (to_path IS NOT NULL)),
+    CHECK ((op = 'rename') = (stage_path = '')),
+    CHECK ((agreed_term IS NULL) = (agreed_counter IS NULL)),
+    CHECK ((accepted_outpost IS NULL) = (accepted_op_id IS NULL))
 ) STRICT;
 
 CREATE TABLE accepted (

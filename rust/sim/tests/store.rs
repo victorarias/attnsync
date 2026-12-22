@@ -7,8 +7,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_disk::Disk;
 use attnsync_sim::{Fault, FaultKind, Item, Storage, StorageConfig, block_on};
 use attnsync_store::{
-    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, DbBackend, EntryKind, FollowsUpdate, Hash,
-    IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, Store, StoreError,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind,
+    FollowsUpdate, Hash, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store,
+    StoreError,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +18,7 @@ fn hash_byte(b: u8) -> Hash {
 }
 
 fn file_row(path: &str, h: u8, size: u64) -> PathRow {
+    let mtime = UNIX_EPOCH + Duration::new(1_700_000_000 + u64::from(h), 500);
     PathRow {
         path: NfcPath::parse(path).unwrap(),
         kind: EntryKind::File {
@@ -24,7 +26,9 @@ fn file_row(path: &str, h: u8, size: u64) -> PathRow {
             exec: h.is_multiple_of(2),
         },
         size,
-        mtime: UNIX_EPOCH + Duration::new(1_700_000_000 + u64::from(h), 500),
+        mtime,
+        ctime: mtime,
+        racy: false,
         inode: u64::from(h) + 10,
         device: 1,
         is_conflict: false,
@@ -83,10 +87,15 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 )
                 .await
                 .unwrap();
+            store
+                .switch_agreed_term("term-0".into(), 0, AgreedTermMode::DiscardRows)
+                .await
+                .unwrap();
             let id = store
                 .insert_intent(NewIntent {
                     op: IntentOp::Replace,
                     path: NfcPath::parse("café/a.txt").unwrap(),
+                    to_path: None,
                     stage_path: "s1".into(),
                     stage_inode: 42,
                     parent_was_ro: false,
@@ -95,45 +104,56 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                         hash: hash_byte(3),
                         exec: false,
                     }),
+                    agreed_stamp: Some(AgreedStamp {
+                        term: "term-0".into(),
+                        counter: 2,
+                    }),
                     accepted: Some(("o1".into(), 1)),
+                    bump_counter: true,
                 })
                 .await
                 .unwrap();
             store
                 .complete_intent(
                     id,
-                    Some(PathChange::Upsert(file_row("café/a.txt", 3, 300))),
-                    Some(PathRow {
-                        is_conflict: true,
-                        original: Some(NfcPath::parse("café/a.txt").unwrap()),
-                        ..file_row("café/a.sync-conflict-m-01010101.txt", 9, 99)
-                    }),
-                    Some((
-                        AgreedChange::Upsert(AgreedRow {
-                            path: NfcPath::parse("café/a.txt").unwrap(),
-                            kind: EntryKind::File {
-                                hash: hash_byte(3),
-                                exec: false,
+                    IntentCompletion {
+                        path_upserts: vec![
+                            file_row("café/a.txt", 3, 300),
+                            PathRow {
+                                is_conflict: true,
+                                original: Some(NfcPath::parse("café/a.txt").unwrap()),
+                                ..file_row("café/a.sync-conflict-m-01010101.txt", 9, 99)
+                            },
+                        ],
+                        path_deletes: vec![],
+                        agreed: Some(AgreedBatch {
+                            upserts: vec![AgreedRow {
+                                path: NfcPath::parse("café/a.txt").unwrap(),
+                                kind: EntryKind::File {
+                                    hash: hash_byte(3),
+                                    exec: false,
+                                },
+                            }],
+                            deletes: vec![],
+                            stamp: AgreedStamp {
+                                term: "term-0".into(),
+                                counter: 2,
                             },
                         }),
-                        AgreedStamp {
-                            term: "term-0".into(),
-                            counter: 2,
-                        },
-                    )),
-                    Some((
-                        AcceptedOp {
-                            outpost: "o1".into(),
-                            op_id: 1,
-                            path: NfcPath::parse("café/a.txt").unwrap(),
-                            kind: Some(EntryKind::File {
-                                hash: hash_byte(3),
-                                exec: false,
-                            }),
-                        },
-                        5,
-                    )),
-                    true,
+                        accepted: Some((
+                            AcceptedOp {
+                                outpost: "o1".into(),
+                                op_id: 1,
+                                path: NfcPath::parse("café/a.txt").unwrap(),
+                                kind: Some(EntryKind::File {
+                                    hash: hash_byte(3),
+                                    exec: false,
+                                }),
+                            },
+                            5,
+                        )),
+                        bump_counter: true,
+                    },
                 )
                 .await
                 .unwrap();
@@ -141,6 +161,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .rename_path_prefix(
                     &NfcPath::parse("café").unwrap(),
                     &NfcPath::parse("Café").unwrap(),
+                    None,
                     true,
                 )
                 .await
@@ -149,12 +170,15 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .insert_intent(NewIntent {
                     op: IntentOp::Delete,
                     path: NfcPath::parse("Café/b.txt").unwrap(),
+                    to_path: None,
                     stage_path: "s2".into(),
                     stage_inode: 0,
                     parent_was_ro: false,
                     expected: None,
                     new_entry: None,
+                    agreed_stamp: None,
                     accepted: None,
+                    bump_counter: false,
                 })
                 .await
                 .unwrap();
@@ -319,11 +343,15 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
                 .apply_scan_batch(vec![file_row("a.txt", 1, 10)], vec![], true)
                 .await?;
             acked.store(c1, Ordering::Release);
+            store
+                .switch_agreed_term("t1".into(), 0, AgreedTermMode::DiscardRows)
+                .await?;
             // Tx 2: insert intent
             let id = store
                 .insert_intent(NewIntent {
                     op: IntentOp::Replace,
                     path: NfcPath::parse("a.txt").unwrap(),
+                    to_path: None,
                     stage_path: "st1".into(),
                     stage_inode: 99,
                     parent_was_ro: false,
@@ -335,41 +363,49 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
                         hash: hash_byte(2),
                         exec: true,
                     }),
+                    agreed_stamp: Some(AgreedStamp {
+                        term: "t1".into(),
+                        counter: 2,
+                    }),
                     accepted: Some(("o1".into(), 1)),
+                    bump_counter: true,
                 })
                 .await?;
             // Tx 3: atomic complete_intent (deletes intent + updates paths, agreed, accepted, counter=2)
             let c2 = store
                 .complete_intent(
                     id,
-                    Some(PathChange::Upsert(file_row("a.txt", 2, 20))),
-                    None,
-                    Some((
-                        AgreedChange::Upsert(AgreedRow {
-                            path: NfcPath::parse("a.txt").unwrap(),
-                            kind: EntryKind::File {
-                                hash: hash_byte(2),
-                                exec: true,
+                    IntentCompletion {
+                        path_upserts: vec![file_row("a.txt", 2, 20)],
+                        path_deletes: vec![],
+                        agreed: Some(AgreedBatch {
+                            upserts: vec![AgreedRow {
+                                path: NfcPath::parse("a.txt").unwrap(),
+                                kind: EntryKind::File {
+                                    hash: hash_byte(2),
+                                    exec: true,
+                                },
+                            }],
+                            deletes: vec![],
+                            stamp: AgreedStamp {
+                                term: "t1".into(),
+                                counter: 2,
                             },
                         }),
-                        AgreedStamp {
-                            term: "t1".into(),
-                            counter: 2,
-                        },
-                    )),
-                    Some((
-                        AcceptedOp {
-                            outpost: "o1".into(),
-                            op_id: 1,
-                            path: NfcPath::parse("a.txt").unwrap(),
-                            kind: Some(EntryKind::File {
-                                hash: hash_byte(2),
-                                exec: true,
-                            }),
-                        },
-                        10,
-                    )),
-                    true,
+                        accepted: Some((
+                            AcceptedOp {
+                                outpost: "o1".into(),
+                                op_id: 1,
+                                path: NfcPath::parse("a.txt").unwrap(),
+                                kind: Some(EntryKind::File {
+                                    hash: hash_byte(2),
+                                    exec: true,
+                                }),
+                            },
+                            10,
+                        )),
+                        bump_counter: true,
+                    },
                 )
                 .await?;
             acked.store(c2, Ordering::Release);
@@ -657,12 +693,15 @@ fn vfs_dropped_mutating_future_exercises_both_committed_and_uncommitted_from_see
             let done = poll_once_drop(s.insert_intent(NewIntent {
                 op: IntentOp::Create,
                 path: NfcPath::parse("x").unwrap(),
+                to_path: None,
                 stage_path: "s".into(),
                 stage_inode: 1,
                 parent_was_ro: false,
                 expected: None,
                 new_entry: None,
+                agreed_stamp: None,
                 accepted: None,
+                bump_counter: false,
             }))
             .await;
             if !done {
@@ -727,14 +766,14 @@ fn vfs_failed_db_write_poisons_releases_lock_and_survives_subsequent_power_loss(
             assert!(matches!(store.meta().await, Err(StoreError::Poisoned)));
             assert!(matches!(
                 store
-                    .record_agreed_batch(
-                        vec![],
-                        vec![],
-                        AgreedStamp {
+                    .record_agreed_batch(AgreedBatch {
+                        upserts: vec![],
+                        deletes: vec![],
+                        stamp: AgreedStamp {
                             term: "t".into(),
                             counter: 0,
-                        }
-                    )
+                        },
+                    })
                     .await,
                 Err(StoreError::Poisoned)
             ));
@@ -938,6 +977,8 @@ fn vfs_storage_full_returns_io_storage_full_and_preserves_prior_commits() {
                     },
                     size: 0,
                     mtime: UNIX_EPOCH,
+                    ctime: UNIX_EPOCH,
+                    racy: false,
                     inode: (i * 10 + j) as u64,
                     device: 1,
                     is_conflict: false,
@@ -1200,6 +1241,8 @@ fn vfs_seeded_checkpoint_cancel_keeps_committed_ok_and_survives_power_loss() {
                         },
                         size: 0,
                         mtime: UNIX_EPOCH,
+                        ctime: UNIX_EPOCH,
+                        racy: false,
                         inode: (batch_idx * 120 + j) as u64,
                         device: 1,
                         is_conflict: false,

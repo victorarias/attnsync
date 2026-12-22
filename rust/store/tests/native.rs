@@ -8,8 +8,9 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_store::{
-    AcceptedOp, AgreedChange, AgreedRow, AgreedStamp, DbBackend, EntryKind, FollowsUpdate, Hash,
-    IntentOp, NewIntent, NfcPath, PathChange, PathRow, Role, Store, StoreError,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind,
+    FollowsUpdate, Hash, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store,
+    StoreError,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,8 @@ fn sample_file(path: &str, h: u8, exec: bool, size: u64, mtime: std::time::Syste
         },
         size,
         mtime,
+        ctime: mtime,
+        racy: false,
         inode: 0x8000_0000_0000_0000 | u64::from(h), // exercises high-bit inode bitcast
         device: 0xF000_0000_0000_0000 | u64::from(h),
         is_conflict: false,
@@ -69,12 +72,16 @@ async fn populate_fixture(db_path: &Path) {
     let pre_1970 = UNIX_EPOCH - Duration::new(0, 500_000_000);
     let post_2025 = UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_789);
 
-    let file_row = sample_file("notes/café.md", 0x11, true, 128, pre_1970);
+    let mut file_row = sample_file("notes/café.md", 0x11, true, 128, pre_1970);
+    file_row.ctime = post_2025;
+    file_row.racy = true;
     let dir_row = PathRow {
         path: NfcPath::parse("notes").unwrap(),
         kind: EntryKind::Folder,
         size: 0,
         mtime: post_2025,
+        ctime: post_2025,
+        racy: false,
         inode: 101,
         device: 7,
         is_conflict: false,
@@ -87,6 +94,8 @@ async fn populate_fixture(db_path: &Path) {
         },
         size: 0,
         mtime: post_2025,
+        ctime: post_2025,
+        racy: false,
         inode: 102,
         device: 7,
         is_conflict: false,
@@ -100,6 +109,8 @@ async fn populate_fixture(db_path: &Path) {
         },
         size: 64,
         mtime: post_2025,
+        ctime: post_2025,
+        racy: false,
         inode: 103,
         device: 7,
         is_conflict: true,
@@ -117,29 +128,34 @@ async fn populate_fixture(db_path: &Path) {
     assert_eq!(c, 1);
 
     store
-        .record_agreed_batch(
-            vec![AgreedRow {
+        .switch_agreed_term("term-alpha".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
                 path: NfcPath::parse("notes/café.md").unwrap(),
                 kind: EntryKind::File {
                     hash: hash_byte(0x11),
                     exec: true,
                 },
             }],
-            vec![],
-            AgreedStamp {
+            deletes: vec![],
+            stamp: AgreedStamp {
                 term: "term-alpha".into(),
                 counter: 1,
             },
-        )
+        })
         .await
         .unwrap();
 
-    // Complete one intent to seed the `accepted` table, then insert one live
-    // intent so all 6 tables in the fixture have representative rows.
+    // Complete one intent to seed the `accepted` table, then insert live
+    // Replace and Rename intents so all 6 tables in the fixture have representative rows.
     let done_id = store
         .insert_intent(NewIntent {
             op: IntentOp::Create,
             path: NfcPath::parse("notes/added.txt").unwrap(),
+            to_path: None,
             stage_path: "stage-done".into(),
             stage_inode: 555,
             parent_was_ro: false,
@@ -148,29 +164,30 @@ async fn populate_fixture(db_path: &Path) {
                 hash: hash_byte(0x33),
                 exec: false,
             }),
+            agreed_stamp: None,
             accepted: Some(("outpost-a".into(), 7)),
+            bump_counter: false,
         })
         .await
         .unwrap();
     store
         .complete_intent(
             done_id,
-            None,
-            None,
-            None,
-            Some((
-                AcceptedOp {
-                    outpost: "outpost-a".into(),
-                    op_id: 7,
-                    path: NfcPath::parse("notes/added.txt").unwrap(),
-                    kind: Some(EntryKind::File {
-                        hash: hash_byte(0x33),
-                        exec: false,
-                    }),
-                },
-                10,
-            )),
-            false,
+            IntentCompletion {
+                accepted: Some((
+                    AcceptedOp {
+                        outpost: "outpost-a".into(),
+                        op_id: 7,
+                        path: NfcPath::parse("notes/added.txt").unwrap(),
+                        kind: Some(EntryKind::File {
+                            hash: hash_byte(0x33),
+                            exec: false,
+                        }),
+                    },
+                    10,
+                )),
+                ..IntentCompletion::default()
+            },
         )
         .await
         .unwrap();
@@ -179,6 +196,7 @@ async fn populate_fixture(db_path: &Path) {
         .insert_intent(NewIntent {
             op: IntentOp::Replace,
             path: NfcPath::parse("notes/café.md").unwrap(),
+            to_path: None,
             stage_path: "stage-pending".into(),
             stage_inode: 0x9000_0000_0000_0001,
             parent_was_ro: true,
@@ -190,7 +208,12 @@ async fn populate_fixture(db_path: &Path) {
                 hash: hash_byte(0x44),
                 exec: false,
             }),
+            agreed_stamp: Some(AgreedStamp {
+                term: "term-alpha".into(),
+                counter: 2,
+            }),
             accepted: Some(("outpost-a".into(), 8)),
+            bump_counter: true,
         })
         .await
         .unwrap();
@@ -247,6 +270,11 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
         }
     );
     assert_eq!(paths[1].mtime, UNIX_EPOCH - Duration::new(0, 500_000_000));
+    assert_eq!(
+        paths[1].ctime,
+        UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_789)
+    );
+    assert!(paths[1].racy);
     assert_eq!(paths[1].inode, 0x8000_0000_0000_0011);
     assert_eq!(paths[1].device, 0xF000_0000_0000_0011);
 
@@ -267,17 +295,28 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
         }
     );
 
-    let agreed = store.list_agreed().await.unwrap();
+    let (full_meta, full_paths, agreed) = store.full_snapshot().await.unwrap();
+    assert_eq!(full_meta, meta);
+    assert_eq!(full_paths, paths);
     assert_eq!(agreed.len(), 1);
     assert_eq!(agreed[0].path.as_str(), "notes/café.md");
 
     let intents = store.list_intents().await.unwrap();
     assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].op, IntentOp::Replace);
+    assert_eq!(intents[0].to_path, None);
     assert_eq!(intents[0].stage_path, "stage-pending");
     assert_eq!(intents[0].stage_inode, 0x9000_0000_0000_0001);
     assert!(intents[0].parent_was_ro);
+    assert_eq!(
+        intents[0].agreed_stamp,
+        Some(AgreedStamp {
+            term: "term-alpha".into(),
+            counter: 2,
+        })
+    );
     assert_eq!(intents[0].accepted, Some(("outpost-a".into(), 8)));
+    assert!(intents[0].bump_counter);
 
     let accepted = store.list_accepted("outpost-a", &[7, 99]).await.unwrap();
     assert_eq!(accepted.len(), 1);
@@ -548,10 +587,29 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
         )]
     );
 
-    // Exercise record_agreed_batch: paired AgreedStamp always updates both term & counter.
+    // Exercise switch_agreed_term + record_agreed_batch: wrong term refused,
+    // out-of-order lower counter keeps MAX(agreed_counter, stamp).
+    let wrong_term = store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "term-1".into(),
+                counter: 5,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(wrong_term, StoreError::InvalidArgument(_)));
+    assert!(!store.is_poisoned());
+
     store
-        .record_agreed_batch(
-            vec![
+        .switch_agreed_term("term-1".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![
                 AgreedRow {
                     path: NfcPath::parse("a/b").unwrap(),
                     kind: EntryKind::File {
@@ -564,31 +622,32 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
                     kind: EntryKind::Folder,
                 },
             ],
-            vec![],
-            AgreedStamp {
+            deletes: vec![],
+            stamp: AgreedStamp {
                 term: "term-1".into(),
                 counter: 5,
             },
-        )
+        })
         .await
         .unwrap();
     assert_eq!(store.list_agreed().await.unwrap().len(), 2);
     assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
     assert_eq!(store.meta().await.unwrap().agreed_counter, 5);
+    // Out-of-order completion at lower counter 3 keeps agreed_counter = 5 (MAX).
     store
-        .record_agreed_batch(
-            vec![],
-            vec![NfcPath::parse("a/b/c").unwrap()],
-            AgreedStamp {
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![],
+            deletes: vec![NfcPath::parse("a/b/c").unwrap()],
+            stamp: AgreedStamp {
                 term: "term-1".into(),
-                counter: 6,
+                counter: 3,
             },
-        )
+        })
         .await
         .unwrap();
     assert_eq!(store.list_agreed().await.unwrap().len(), 1);
     assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
-    assert_eq!(store.meta().await.unwrap().agreed_counter, 6);
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 5);
 
     assert_eq!(
         store
@@ -628,6 +687,8 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             kind: EntryKind::Folder,
             size: 0,
             mtime: t,
+            ctime: t,
+            racy: false,
             inode: 1,
             device: 1,
             is_conflict: false,
@@ -643,11 +704,35 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         sample_file("taken/sub/note.md", 4, false, 10, t),
     ];
     store.apply_scan_batch(rows, vec![], false).await.unwrap();
+    store
+        .switch_agreed_term("term-r".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("café/sub/note.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(1),
+                    exec: false,
+                },
+            }],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "term-r".into(),
+                counter: 1,
+            },
+        })
+        .await
+        .unwrap();
 
     let from = NfcPath::parse("café").unwrap();
     let to = NfcPath::parse("Café").unwrap();
     assert_eq!(
-        store.rename_path_prefix(&from, &from, true).await.unwrap(),
+        store
+            .rename_path_prefix(&from, &from, None, true)
+            .await
+            .unwrap(),
         0
     );
     assert_eq!(
@@ -655,6 +740,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             .rename_path_prefix(
                 &NfcPath::parse("missing").unwrap(),
                 &NfcPath::parse("other").unwrap(),
+                None,
                 true
             )
             .await
@@ -663,33 +749,121 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     );
     assert!(matches!(
         store
-            .rename_path_prefix(&from, &NfcPath::parse("café/child").unwrap(), true)
+            .rename_path_prefix(&from, &NfcPath::parse("café/child").unwrap(), None, true)
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
     assert!(matches!(
         store
-            .rename_path_prefix(&NfcPath::parse("café/child").unwrap(), &from, true)
+            .rename_path_prefix(&NfcPath::parse("café/child").unwrap(), &from, None, true)
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
     assert!(matches!(
         store
-            .rename_path_prefix(&from, &NfcPath::parse("taken").unwrap(), true)
+            .rename_path_prefix(&from, &NfcPath::parse("taken").unwrap(), None, true)
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
+
+    // Pending intent under `café/sub/note.md` blocks renaming `café` -> `Café`.
+    let blocking_id = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Replace,
+            path: NfcPath::parse("café/sub/note.md").unwrap(),
+            to_path: None,
+            stage_path: "st-block".into(),
+            stage_inode: 7,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: None,
+            agreed_stamp: None,
+            accepted: None,
+            bump_counter: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.rename_path_prefix(&from, &to, None, true).await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    store.clear_intent(blocking_id).await.unwrap();
     assert!(!store.is_poisoned());
 
-    assert_eq!(store.rename_path_prefix(&from, &to, true).await.unwrap(), 1);
+    // Local rename (`agreed_stamp: None`) renames `paths` but leaves `agreed` intact.
+    assert_eq!(
+        store
+            .rename_path_prefix(&from, &to, None, true)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.list_agreed().await.unwrap()[0].path.as_str(),
+        "café/sub/note.md",
+        "local rename must not rewrite agreed"
+    );
+
+    // Remote case rename via `complete_rename_intent` renames both `paths` and `agreed`.
+    let rename_id = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Rename,
+            path: to.clone(),
+            to_path: Some(NfcPath::parse("CAFÉ").unwrap()),
+            stage_path: String::new(),
+            stage_inode: 1,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: None,
+            agreed_stamp: Some(AgreedStamp {
+                term: "term-r".into(),
+                counter: 2,
+            }),
+            accepted: Some(("o-ren".into(), 9)),
+            bump_counter: true,
+        })
+        .await
+        .unwrap();
+    // Complete rename back to `café` fails because intent is for `Café -> CAFÉ`.
+    assert!(matches!(
+        store
+            .complete_rename_intent(rename_id, &to, &from, None, None, true)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    let c2 = store
+        .complete_rename_intent(
+            rename_id,
+            &to,
+            &NfcPath::parse("CAFÉ").unwrap(),
+            Some(AgreedStamp {
+                term: "term-r".into(),
+                counter: 2,
+            }),
+            Some((
+                AcceptedOp {
+                    outpost: "o-ren".into(),
+                    op_id: 9,
+                    path: NfcPath::parse("CAFÉ").unwrap(),
+                    kind: Some(EntryKind::Folder),
+                },
+                10,
+            )),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c2, 2);
+    assert!(store.list_intents().await.unwrap().is_empty());
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 2);
     let all = store.list_paths(None).await.unwrap();
     let names: Vec<&str> = all.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(
         names,
         vec![
-            "Café",
-            "Café/sub/note.md",
-            "Café/sub/note.sync-conflict-m-01010101.md",
+            "CAFÉ",
+            "CAFÉ/sub/note.md",
+            "CAFÉ/sub/note.sync-conflict-m-01010101.md",
             "café-other/keep.md",
             "taken/sub/note.md",
         ]
@@ -698,8 +872,8 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     assert_eq!(
         conflicts,
         vec![(
-            NfcPath::parse("Café/sub/note.sync-conflict-m-01010101.md").unwrap(),
-            Some(NfcPath::parse("Café/sub/note.md").unwrap()),
+            NfcPath::parse("CAFÉ/sub/note.sync-conflict-m-01010101.md").unwrap(),
+            Some(NfcPath::parse("CAFÉ/sub/note.md").unwrap()),
         )]
     );
 
@@ -720,27 +894,35 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
     .unwrap();
 
     let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .switch_agreed_term("term-remote".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+
     // Missing intent id fails and rolls back all side effects.
     let err = store
         .complete_intent(
             999,
-            Some(PathChange::Upsert(sample_file("ghost.txt", 1, false, 5, t))),
-            None,
-            Some((
-                AgreedChange::Upsert(AgreedRow {
-                    path: NfcPath::parse("ghost.txt").unwrap(),
-                    kind: EntryKind::File {
-                        hash: hash_byte(1),
-                        exec: false,
+            IntentCompletion {
+                path_upserts: vec![sample_file("ghost.txt", 1, false, 5, t)],
+                path_deletes: vec![],
+                agreed: Some(AgreedBatch {
+                    upserts: vec![AgreedRow {
+                        path: NfcPath::parse("ghost.txt").unwrap(),
+                        kind: EntryKind::File {
+                            hash: hash_byte(1),
+                            exec: false,
+                        },
+                    }],
+                    deletes: vec![],
+                    stamp: AgreedStamp {
+                        term: "term-remote".into(),
+                        counter: 1,
                     },
                 }),
-                AgreedStamp {
-                    term: "t".into(),
-                    counter: 1,
-                },
-            )),
-            None,
-            true,
+                accepted: None,
+                bump_counter: true,
+            },
         )
         .await
         .unwrap_err();
@@ -754,12 +936,15 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
         .insert_intent(NewIntent {
             op: IntentOp::Create,
             path: NfcPath::parse("aborted.txt").unwrap(),
+            to_path: None,
             stage_path: "st-abort".into(),
             stage_inode: 11,
             parent_was_ro: false,
             expected: None,
             new_entry: None,
+            agreed_stamp: None,
             accepted: None,
+            bump_counter: false,
         })
         .await
         .unwrap();
@@ -776,6 +961,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             .insert_intent(NewIntent {
                 op: IntentOp::Replace,
                 path: NfcPath::parse("doc.md").unwrap(),
+                to_path: None,
                 stage_path: format!("st-{op_id}"),
                 stage_inode: op_id,
                 parent_was_ro: false,
@@ -784,56 +970,57 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
                     hash: hash_byte(op_id as u8),
                     exec: false,
                 }),
+                agreed_stamp: Some(AgreedStamp {
+                    term: "term-remote".into(),
+                    counter: (idx + 1) as u64,
+                }),
                 accepted: Some(("outpost-1".into(), op_id)),
+                bump_counter: true,
             })
             .await
             .unwrap();
-        let conflict_row = if idx == 3 {
-            Some(PathRow {
+        let mut upserts = vec![sample_file("doc.md", op_id as u8, false, op_id, t)];
+        if idx == 3 {
+            upserts.push(PathRow {
                 is_conflict: true,
                 original: Some(NfcPath::parse("doc.md").unwrap()),
                 ..sample_file("doc.sync-conflict-host-05050505.md", 0x55, false, 12, t)
-            })
-        } else {
-            None
-        };
+            });
+        }
         let c = store
             .complete_intent(
                 id,
-                Some(PathChange::Upsert(sample_file(
-                    "doc.md",
-                    op_id as u8,
-                    false,
-                    op_id,
-                    t,
-                ))),
-                conflict_row,
-                Some((
-                    AgreedChange::Upsert(AgreedRow {
-                        path: NfcPath::parse("doc.md").unwrap(),
-                        kind: EntryKind::File {
-                            hash: hash_byte(op_id as u8),
-                            exec: false,
+                IntentCompletion {
+                    path_upserts: upserts,
+                    path_deletes: vec![],
+                    agreed: Some(AgreedBatch {
+                        upserts: vec![AgreedRow {
+                            path: NfcPath::parse("doc.md").unwrap(),
+                            kind: EntryKind::File {
+                                hash: hash_byte(op_id as u8),
+                                exec: false,
+                            },
+                        }],
+                        deletes: vec![],
+                        stamp: AgreedStamp {
+                            term: "term-remote".into(),
+                            counter: (idx + 1) as u64,
                         },
                     }),
-                    AgreedStamp {
-                        term: "term-remote".into(),
-                        counter: (idx + 1) as u64,
-                    },
-                )),
-                Some((
-                    AcceptedOp {
-                        outpost: "outpost-1".into(),
-                        op_id,
-                        path: NfcPath::parse("doc.md").unwrap(),
-                        kind: Some(EntryKind::File {
-                            hash: hash_byte(op_id as u8),
-                            exec: false,
-                        }),
-                    },
-                    3,
-                )),
-                true,
+                    accepted: Some((
+                        AcceptedOp {
+                            outpost: "outpost-1".into(),
+                            op_id,
+                            path: NfcPath::parse("doc.md").unwrap(),
+                            kind: Some(EntryKind::File {
+                                hash: hash_byte(op_id as u8),
+                                exec: false,
+                            }),
+                        },
+                        3,
+                    )),
+                    bump_counter: true,
+                },
             )
             .await
             .unwrap();
@@ -940,14 +1127,14 @@ async fn native_double_open_locked_nofollow_cancel_and_corrupt_rows() {
     assert!(matches!(store1.meta().await, Err(StoreError::Cancelled)));
     assert!(matches!(
         store1
-            .record_agreed_batch(
-                vec![],
-                vec![],
-                AgreedStamp {
+            .record_agreed_batch(AgreedBatch {
+                upserts: vec![],
+                deletes: vec![],
+                stamp: AgreedStamp {
                     term: "t".into(),
                     counter: 0,
-                }
-            )
+                },
+            })
             .await,
         Err(StoreError::Cancelled)
     ));
@@ -1063,5 +1250,175 @@ async fn native_drop_aborts_large_in_flight_batch_without_committing() {
         0,
         "dropped batch must roll back cleanly instead of committing 50k rows"
     );
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max_counter() {
+    let (_tmp, root) = temp_root();
+    let db = root.join("agreed_term.db");
+    let store = Store::open(
+        &db,
+        DbBackend::Native,
+        Role::Outpost,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // 1. Outpost previously agreed with old Home term `T-old` at counter 10 on
+    //    two files: `kept.md` and `deleted.md`. Later, while disconnected from
+    //    Home, Outpost deleted `deleted.md` locally.
+    store
+        .switch_agreed_term("T-old".into(), 10, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![
+                AgreedRow {
+                    path: NfcPath::parse("kept.md").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(1),
+                        exec: false,
+                    },
+                },
+                AgreedRow {
+                    path: NfcPath::parse("deleted.md").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(2),
+                        exec: false,
+                    },
+                },
+            ],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "T-old".into(),
+                counter: 10,
+            },
+        })
+        .await
+        .unwrap();
+
+    // 2. Trying to record rows directly under a new term `T-new` without
+    //    switching terms first MUST be refused (never silently stamping stale
+    //    rows under the new term).
+    let refused = store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("kept.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(1),
+                    exec: false,
+                },
+            }],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "T-new".into(),
+                counter: 20,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StoreError::InvalidArgument(_)));
+    assert!(!store.is_poisoned());
+    assert_eq!(store.meta().await.unwrap().agreed_term, "T-old");
+
+    // 3. Home does NOT trust `T-old` and falls back to content comparison under
+    //    `T-new`. Outpost switches term with `DiscardRows`, then commits ONLY
+    //    the first partial batch (`kept.md`) before the connection drops.
+    let m = store
+        .switch_agreed_term("T-new".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    assert_eq!(m.agreed_term, "T-new");
+    assert_eq!(m.agreed_counter, 0);
+    assert!(store.list_agreed().await.unwrap().is_empty());
+
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("kept.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(1),
+                    exec: false,
+                },
+            }],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "T-new".into(),
+                counter: 20,
+            },
+        })
+        .await
+        .unwrap();
+
+    // Out-of-order fetch completion started at counter 15 finishes after 20:
+    // accepted without wedging, keeping `agreed_counter = 20` (MAX).
+    store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("late.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(3),
+                    exec: false,
+                },
+            }],
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "T-new".into(),
+                counter: 15,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.meta().await.unwrap().agreed_counter, 20);
+
+    // Reconnect after the drop: `deleted.md` is NOT in `agreed`, so the next
+    // Hello (`Agreed` under `T-new`) brings `deleted.md` back instead of
+    // sending a delete to Home.
+    store.close().await.unwrap();
+    let reopened = Store::open(
+        &db,
+        DbBackend::Native,
+        Role::Outpost,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let (meta, _, agreed) = reopened.full_snapshot().await.unwrap();
+    assert_eq!(meta.agreed_term, "T-new");
+    assert_eq!(meta.agreed_counter, 20);
+    let agreed_paths: Vec<&str> = agreed.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(agreed_paths, vec!["kept.md", "late.md"]);
+
+    // 4. Normal Home Move (`T-move` follows `T-new`): `KeepRows` preserves
+    //    existing `agreed` rows and updates `(agreed_term, agreed_counter)`.
+    let m2 = reopened
+        .switch_agreed_term("T-move".into(), 0, AgreedTermMode::KeepRows)
+        .await
+        .unwrap();
+    assert_eq!(m2.agreed_term, "T-move");
+    assert_eq!(m2.agreed_counter, 0);
+    assert_eq!(reopened.list_agreed().await.unwrap().len(), 2);
+
+    // Refuses empty term or decreasing counter on same term.
+    assert!(matches!(
+        reopened
+            .switch_agreed_term(String::new(), 0, AgreedTermMode::KeepRows)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    reopened
+        .switch_agreed_term("T-move".into(), 5, AgreedTermMode::KeepRows)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened
+            .switch_agreed_term("T-move".into(), 4, AgreedTermMode::KeepRows)
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(!reopened.is_poisoned());
     reopened.close().await.unwrap();
 }

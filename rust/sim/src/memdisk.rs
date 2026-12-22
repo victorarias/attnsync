@@ -8,9 +8,10 @@
 //! - Every call applies at once to what is on disk now.
 //! - [`DiskFile::sync`] makes a file's content, executable bit and time
 //!   durable. [`Disk::sync_dir`] makes one folder's names durable. Nothing else
-//!   does. A rename between two folders is durable on each side separately, so
-//!   after a power loss the file can be under both names or under neither: the
-//!   pessimistic reading of POSIX, which an engine must survive.
+//!   does. A cross-folder `rename` or `swap` is one atomic metadata transaction
+//!   (as on btrfs, ext4, XFS and APFS): syncing either side makes both sides
+//!   durable together, and a power loss before either side is synced undoes
+//!   both sides together.
 //! - A crash ends the life: the call that crashes and every later call fail.
 //!   With `lose_unsynced`, every change not yet durable is lost at that
 //!   instant, all of it (no reordering: a loss never keeps a later change and
@@ -76,6 +77,9 @@ pub struct StorageConfig {
     pub drop_new_dir_children: bool,
     /// Changes a watch holds before it reports an overflow.
     pub watch_capacity: usize,
+    /// Recycle freed inode numbers immediately once unlinked, closed, and no
+    /// longer referenced by durable directory entries (modeling ext4 inode reuse).
+    pub reuse_inodes: bool,
 }
 
 impl Default for StorageConfig {
@@ -90,6 +94,7 @@ impl Default for StorageConfig {
             watch_lag_us: 2_000,
             drop_new_dir_children: true,
             watch_capacity: 1_024,
+            reuse_inodes: false,
         }
     }
 }
@@ -184,6 +189,39 @@ struct Armed {
     seen: u64,
 }
 
+#[derive(Clone)]
+enum PendingAtomic {
+    Rename {
+        from_dir: u64,
+        from_key: String,
+        to_dir: u64,
+        to_key: String,
+        name: String,
+        ino: u64,
+    },
+    Swap {
+        a_dir: u64,
+        a_key: String,
+        a_name: String,
+        a_new_ino: u64,
+        b_dir: u64,
+        b_key: String,
+        b_name: String,
+        b_new_ino: u64,
+    },
+}
+
+impl PendingAtomic {
+    fn dirs(&self) -> (u64, u64) {
+        match self {
+            PendingAtomic::Rename {
+                from_dir, to_dir, ..
+            } => (*from_dir, *to_dir),
+            PendingAtomic::Swap { a_dir, b_dir, .. } => (*a_dir, *b_dir),
+        }
+    }
+}
+
 struct Fs {
     dev: u64,
     inodes: BTreeMap<u64, Inode>,
@@ -192,6 +230,9 @@ struct Fs {
     capacity: u64,
     case_insensitive: bool,
     normalization_insensitive: bool,
+    reuse_inodes: bool,
+    free_inodes: Vec<u64>,
+    pending_atomic: Vec<PendingAtomic>,
     /// Folder syncs so far, to order them.
     syncs: u64,
 }
@@ -203,6 +244,8 @@ struct Inode {
     durable_attr: Attr,
     /// A folder's place in the order of folder syncs; 0 if never synced.
     synced: u64,
+    /// Number of live open file handles referencing this inode.
+    open_count: usize,
     /// Per byte of a file: a failed fsync dropped its write, so no later
     /// fsync makes it durable until it is written again (Linux marks the
     /// pages clean when write-back fails).
@@ -302,6 +345,7 @@ impl Fs {
             attr,
             durable_attr: attr,
             synced: 0,
+            open_count: 0,
             writeback_lost: Vec::new(),
         };
         Self {
@@ -312,6 +356,9 @@ impl Fs {
             capacity: cfg.capacity,
             case_insensitive: cfg.case_insensitive,
             normalization_insensitive: cfg.normalization_insensitive,
+            reuse_inodes: cfg.reuse_inodes,
+            free_inodes: Vec::new(),
+            pending_atomic: Vec::new(),
             syncs: 0,
         }
     }
@@ -431,8 +478,19 @@ impl Fs {
             Body::Dir { .. } => 0o755,
             Body::Symlink(_) => 0o777,
         };
-        let ino = self.next;
-        self.next += 1;
+        let ino = if self.reuse_inodes {
+            if let Some(reused) = self.free_inodes.pop() {
+                reused
+            } else {
+                let n = self.next;
+                self.next += 1;
+                n
+            }
+        } else {
+            let n = self.next;
+            self.next += 1;
+            n
+        };
         let attr = Attr {
             mode,
             mtime: now,
@@ -445,10 +503,113 @@ impl Fs {
                 attr,
                 durable_attr: attr,
                 synced: 0,
+                open_count: 0,
                 writeback_lost: Vec::new(),
             },
         );
         ino
+    }
+
+    fn is_inode_referenced(&self, target: u64) -> bool {
+        if target == self.root {
+            return true;
+        }
+        for inode in self.inodes.values() {
+            if let Body::Dir { entries, durable } = &inode.body
+                && (entries.values().any(|(_, i)| *i == target)
+                    || durable.values().any(|(_, i)| *i == target))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reclaim_unreferenced_inodes(&mut self) {
+        if !self.reuse_inodes {
+            return;
+        }
+        let candidates: Vec<u64> = self
+            .inodes
+            .iter()
+            .filter_map(|(&ino, inode)| (ino != self.root && inode.open_count == 0).then_some(ino))
+            .collect();
+        for ino in candidates {
+            if !self.is_inode_referenced(ino) {
+                self.inodes.remove(&ino);
+                self.free_inodes.push(ino);
+            }
+        }
+    }
+
+    /// Commits every pending cross-directory rename/swap transitively touching
+    /// `dir` atomically to BOTH directories' `durable` maps in chronological
+    /// order.
+    fn flush_atomic_for(&mut self, dir: u64) {
+        if self.pending_atomic.is_empty() {
+            return;
+        }
+        let mut dirty_dirs = BTreeSet::from([dir]);
+        let mut flush_flags = vec![false; self.pending_atomic.len()];
+        for i in (0..self.pending_atomic.len()).rev() {
+            let (d1, d2) = self.pending_atomic[i].dirs();
+            if dirty_dirs.contains(&d1) || dirty_dirs.contains(&d2) {
+                flush_flags[i] = true;
+                dirty_dirs.insert(d1);
+                dirty_dirs.insert(d2);
+            }
+        }
+        let mut remaining = Vec::new();
+        let ops = std::mem::take(&mut self.pending_atomic);
+        for (op, should_flush) in ops.into_iter().zip(flush_flags) {
+            if !should_flush {
+                remaining.push(op);
+                continue;
+            }
+            match op {
+                PendingAtomic::Rename {
+                    from_dir,
+                    from_key,
+                    to_dir,
+                    to_key,
+                    name,
+                    ino,
+                } => {
+                    if let Some(in_from) = self.inodes.get_mut(&from_dir)
+                        && let Body::Dir { durable, .. } = &mut in_from.body
+                    {
+                        durable.remove(&from_key);
+                    }
+                    if let Some(in_to) = self.inodes.get_mut(&to_dir)
+                        && let Body::Dir { durable, .. } = &mut in_to.body
+                    {
+                        durable.insert(to_key, (name, ino));
+                    }
+                }
+                PendingAtomic::Swap {
+                    a_dir,
+                    a_key,
+                    a_name,
+                    a_new_ino,
+                    b_dir,
+                    b_key,
+                    b_name,
+                    b_new_ino,
+                } => {
+                    if let Some(in_a) = self.inodes.get_mut(&a_dir)
+                        && let Body::Dir { durable, .. } = &mut in_a.body
+                    {
+                        durable.insert(a_key, (a_name, a_new_ino));
+                    }
+                    if let Some(in_b) = self.inodes.get_mut(&b_dir)
+                        && let Body::Dir { durable, .. } = &mut in_b.body
+                    {
+                        durable.insert(b_key, (b_name, b_new_ino));
+                    }
+                }
+            }
+        }
+        self.pending_atomic = remaining;
     }
 
     fn touch(&mut self, ino: u64, now: SystemTime) {
@@ -485,51 +646,34 @@ impl Fs {
         Ok(())
     }
 
-    /// Power loss: every change not durable is gone. A rename is one
-    /// transaction on a real filesystem, so it never leaves an inode under
-    /// two names: when two folders synced apart both name an inode, the
-    /// folder synced last keeps it.
+    /// Power loss: every change not durable is gone. Cross-folder renames and
+    /// swaps are atomic metadata transactions (either committed on both sides
+    /// by a directory sync, or undone on both sides).
     fn lose_unsynced(&mut self) {
-        // The winning durable name of every inode: (folder's sync, folder, key).
-        let mut name: BTreeMap<u64, (u64, u64, String)> = BTreeMap::new();
-        let mut seen = BTreeSet::from([self.root]);
-        let mut stack = vec![self.root];
-        while let Some(dir) = stack.pop() {
-            let inode = self.inode(dir);
-            let Body::Dir { durable, .. } = &inode.body else {
-                continue;
-            };
-            for (key, (_, ino)) in durable {
-                if name
-                    .get(ino)
-                    .is_none_or(|(synced, ..)| inode.synced > *synced)
-                {
-                    name.insert(*ino, (inode.synced, dir, key.clone()));
-                }
-                if seen.insert(*ino) {
-                    stack.push(*ino);
-                }
-            }
-        }
+        self.pending_atomic.clear();
         let mut kept = BTreeMap::new();
         let mut stack = vec![self.root];
         while let Some(ino) = stack.pop() {
             let mut inode = self.inode(ino).clone();
             inode.attr = inode.durable_attr;
+            inode.open_count = 0;
             inode.writeback_lost.clear();
             match &mut inode.body {
                 Body::File { data, durable } => *data = durable.clone(),
                 Body::Dir { entries, durable } => {
-                    durable.retain(|key, (_, child)| {
-                        name.get(child)
-                            .is_some_and(|(_, d, k)| *d == ino && k == key)
-                    });
                     *entries = durable.clone();
                     stack.extend(entries.values().map(|(_, i)| *i));
                 }
                 Body::Symlink(_) => {}
             }
             kept.insert(ino, inode);
+        }
+        if self.reuse_inodes {
+            for &old_ino in self.inodes.keys() {
+                if !kept.contains_key(&old_ino) && !self.free_inodes.contains(&old_ino) {
+                    self.free_inodes.push(old_ino);
+                }
+            }
         }
         self.inodes = kept;
     }
@@ -818,8 +962,22 @@ impl State {
             }
         }
         let (ka, kb) = (f.key(na), f.key(nb));
+        let a_spelling = f.entries(da)?.get(&ka).expect("looked up").0.clone();
+        let b_spelling = f.entries(db)?.get(&kb).expect("looked up").0.clone();
         f.entries_mut(da)?.get_mut(&ka).expect("looked up").1 = ib;
         f.entries_mut(db)?.get_mut(&kb).expect("looked up").1 = ia;
+        if da != db {
+            f.pending_atomic.push(PendingAtomic::Swap {
+                a_dir: da,
+                a_key: ka,
+                a_name: a_spelling,
+                a_new_ino: ib,
+                b_dir: db,
+                b_key: kb,
+                b_name: b_spelling,
+                b_new_ino: ia,
+            });
+        }
         f.touch_ctime(ia, now);
         f.touch_ctime(ib, now);
         f.touch(da, now);
@@ -868,7 +1026,17 @@ impl State {
         let kf = f.key(nf);
         let kt = f.key(nt);
         f.entries_mut(df)?.remove(&kf);
-        f.entries_mut(dt)?.insert(kt, (nt.to_owned(), ino));
+        f.entries_mut(dt)?.insert(kt.clone(), (nt.to_owned(), ino));
+        if df != dt {
+            f.pending_atomic.push(PendingAtomic::Rename {
+                from_dir: df,
+                from_key: kf,
+                to_dir: dt,
+                to_key: kt,
+                name: nt.to_owned(),
+                ino,
+            });
+        }
         f.touch_ctime(ino, now);
         f.touch(df, now);
         f.touch(dt, now);
@@ -998,6 +1166,7 @@ impl State {
         let (fs, comps) = self.route(path)?;
         let f = &mut self.fss[fs];
         let (dir, name) = f.parent(&comps, path)?;
+        f.flush_atomic_for(dir);
         let key = f.key(name);
         let Body::Dir { entries, durable } = &mut f.inode_mut(dir).body else {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
@@ -1006,6 +1175,7 @@ impl State {
             Some(entry) => durable.insert(key, entry.clone()),
             None => durable.remove(&key),
         };
+        f.reclaim_unreferenced_inodes();
         Ok(())
     }
 
@@ -1013,6 +1183,7 @@ impl State {
         let (fs, ino) = self.resolve(path)?;
         let f = &mut self.fss[fs];
         f.entries(ino)?;
+        f.flush_atomic_for(ino);
         f.syncs += 1;
         let synced = f.syncs;
         let inode = f.inode_mut(ino);
@@ -1021,6 +1192,7 @@ impl State {
         }
         inode.durable_attr = inode.attr;
         inode.synced = synced;
+        f.reclaim_unreferenced_inodes();
         Ok(())
     }
 
@@ -1509,6 +1681,11 @@ impl MemDisk {
     }
 
     fn file(&self, (fs, ino): (usize, u64), path: &Path, writable: bool) -> MemFile {
+        if let Ok(mut st) = self.lock()
+            && let Some(inode) = st.fss[fs].inodes.get_mut(&ino)
+        {
+            inode.open_count += 1;
+        }
         MemFile {
             disk: self.clone(),
             fs,
@@ -1805,6 +1982,17 @@ impl MemFile {
     }
 }
 
+impl Drop for MemFile {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.disk.lock() {
+            if let Some(inode) = st.fss[self.fs].inodes.get_mut(&self.ino) {
+                inode.open_count = inode.open_count.saturating_sub(1);
+            }
+            st.fss[self.fs].reclaim_unreferenced_inodes();
+        }
+    }
+}
+
 impl DiskFile for MemFile {
     async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let (fs, ino) = (self.fs, self.ino);
@@ -1906,6 +2094,17 @@ struct MemVfsFile {
     ino: u64,
     path: PathBuf,
     writable: bool,
+}
+
+impl Drop for MemVfsFile {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.disk.lock() {
+            if let Some(inode) = st.fss[self.fs].inodes.get_mut(&self.ino) {
+                inode.open_count = inode.open_count.saturating_sub(1);
+            }
+            st.fss[self.fs].reclaim_unreferenced_inodes();
+        }
+    }
 }
 
 impl VfsFile for MemVfsFile {
@@ -2046,6 +2245,9 @@ impl VfsDisk for MemDisk {
                         format!("{} is read-only", path.display()),
                     ));
                 }
+                if let Some(inode) = st.fss[fs].inodes.get_mut(&ino) {
+                    inode.open_count += 1;
+                }
                 Ok((
                     Box::new(MemVfsFile {
                         disk: self.clone(),
@@ -2072,6 +2274,9 @@ impl VfsDisk for MemDisk {
                     },
                     |_| {},
                 )?;
+                if let Some(inode) = st.fss[fs].inodes.get_mut(&ino) {
+                    inode.open_count += 1;
+                }
                 Ok((
                     Box::new(MemVfsFile {
                         disk: self.clone(),

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -9,10 +9,11 @@ use attnsync_disk::{
     ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RACY_WINDOW,
     ScanError, ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
     SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
-    apply_rename_case, apply_replace, move_to_trash, prune_trash, recover_intents, scan_full,
+    apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash, prune_folder_trash,
+    prune_trash, recover_intents, scan_full,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
-use attnsync_sim::{Fault, FaultKind, Item, Storage, StorageConfig, block_on};
+use attnsync_sim::{Fault, FaultKind, Item, Rng, Storage, StorageConfig, block_on};
 use attnsync_store::{
     AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role,
     Store, StoreError,
@@ -143,13 +144,22 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
             let disk = st.disk();
 
             // 1. Old file (year 2020 mtime) moved to trash MUST get `mtime = now`
-            //    so it keeps its full 30-day retention window.
+            //    so it keeps its full 30-day retention window. When `/trash` is
+            //    on a second filesystem (`EXDEV`), rename-only trash falls back
+            //    to `<root>/.attn/trash`.
+            let fb_trash = fallback_trash_dir(Path::new(FOLDER));
+            let expected_trash_root = if cross_fs {
+                fb_trash.as_path()
+            } else {
+                Path::new(TRASH)
+            };
             let ancient = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
             st.user_write(Path::new("/folder/notes"), b"v1", false)
                 .unwrap();
             st.user_set_mode(Path::new("/folder/notes"), 0o755).unwrap();
             st.user_set_mtime(Path::new("/folder/notes"), ancient)
                 .unwrap();
+            let orig_ino = disk.lstat(Path::new("/folder/notes")).await.unwrap().inode;
 
             let now1 = clock.now();
             let p1 = move_to_trash(
@@ -157,17 +167,19 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new("/folder/notes"),
                 &NfcPath::parse("notes").unwrap(),
                 Path::new(TRASH),
+                Some(&fb_trash),
                 now1,
             )
             .await
             .unwrap();
-            assert_eq!(p1, Path::new("/trash/notes"));
+            assert_eq!(p1, expected_trash_root.join("notes"));
             let m1 = disk.lstat(&p1).await.unwrap();
             assert_eq!(m1.mtime, now1, "trashed file must have mtime = now");
+            assert_eq!(m1.inode, orig_ino, "rename-only trash must preserve inode");
             assert!(m1.exec, "trashed file must preserve exec bit");
             assert!(disk.lstat(Path::new("/folder/notes")).await.is_err());
 
-            // 2. Collision at `/trash/notes` disambiguates without overwriting.
+            // 2. Collision disambiguates without overwriting.
             st.user_write(Path::new("/folder/notes"), b"v2", false)
                 .unwrap();
             let p2 = move_to_trash(
@@ -175,6 +187,7 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new("/folder/notes"),
                 &NfcPath::parse("notes").unwrap(),
                 Path::new(TRASH),
+                Some(&fb_trash),
                 now1,
             )
             .await
@@ -183,8 +196,8 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
             assert!(disk.lstat(&p1).await.is_ok());
 
             // 3. Ancestor type collision: trashing `notes/page.md` moves aside
-            //    blocking file `/trash/notes`, creates dir `/trash/notes/`, and
-            //    places `/trash/notes/page.md`!
+            //    blocking file `<trash>/notes`, creates dir `<trash>/notes/`, and
+            //    places `<trash>/notes/page.md`!
             st.user_mkdir(Path::new("/folder/notes")).unwrap();
             st.user_write(Path::new("/folder/notes/page.md"), b"nested", false)
                 .unwrap();
@@ -193,19 +206,19 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new("/folder/notes/page.md"),
                 &NfcPath::parse("notes/page.md").unwrap(),
                 Path::new(TRASH),
+                Some(&fb_trash),
                 now1,
             )
             .await
             .unwrap();
-            assert_eq!(p3, Path::new("/trash/notes/page.md"));
-            // All three trashed payloads survive!
-            let trash_tree = st.tree(Path::new(TRASH), &[]);
+            assert_eq!(p3, expected_trash_root.join("notes/page.md"));
+            let trash_tree = st.tree(expected_trash_root, &[]);
             assert!(tree_contains_file_bytes(&trash_tree, b"v1"));
             assert!(tree_contains_file_bytes(&trash_tree, b"v2"));
             assert!(tree_contains_file_bytes(&trash_tree, b"nested"));
 
-            // 4. Symlink moved to trash is recreated with `mtime = now` (both
-            //    same-FS and cross-FS) and never followed.
+            // 4. Symlink moved to trash by rename preserves target, mtime = now,
+            //    and is never followed.
             disk.make_symlink(Path::new("target.md"), Path::new("/folder/link"))
                 .await
                 .unwrap();
@@ -214,6 +227,7 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new("/folder/link"),
                 &NfcPath::parse("link").unwrap(),
                 Path::new(TRASH),
+                Some(&fb_trash),
                 now1,
             )
             .await
@@ -225,34 +239,54 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new("target.md")
             );
 
-            // 5. Orphan `.attnsync-trash-tmp-99` swept by `prune_trash`; 29-day items
-            //    kept; 31-day items deleted along with empty subdirs; trash root
-            //    itself stays.
-            st.user_write(Path::new("/trash/.attnsync-trash-tmp-99"), b"orphan", false)
-                .unwrap();
+            // 5. User file named `.attnsync-trash-tmp-99` keeps its full 30-day
+            //    retention (Finding F: rename-only trash has no temp prefix!);
+            //    29-day items kept; 31-day items pruned by `prune_folder_trash`
+            //    across both primary and fallback trash roots.
+            st.user_write(
+                &expected_trash_root.join(".attnsync-trash-tmp-99"),
+                b"user-file",
+                false,
+            )
+            .unwrap();
             let day29 = now1 + Duration::from_secs(29 * 24 * 3600);
-            let pruned_29 = prune_trash(&disk, Path::new(TRASH), day29, DEFAULT_TRASH_MAX_AGE)
-                .await
-                .unwrap();
-            assert_eq!(pruned_29, 0, "29-day items must be kept");
+            let pruned_29 = prune_folder_trash(
+                &disk,
+                Path::new(TRASH),
+                Path::new(FOLDER),
+                day29,
+                DEFAULT_TRASH_MAX_AGE,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                pruned_29, 0,
+                "29-day items (incl .attnsync-trash-tmp-*) must be kept"
+            );
             assert!(
-                disk.lstat(Path::new("/trash/.attnsync-trash-tmp-99"))
+                disk.lstat(&expected_trash_root.join(".attnsync-trash-tmp-99"))
                     .await
-                    .is_err(),
-                "orphan .attnsync-trash-tmp-* must be swept"
+                    .is_ok(),
+                "user file named .attnsync-trash-tmp-* must NOT be pruned early"
             );
 
             let day31 = now1 + Duration::from_secs(31 * 24 * 3600);
-            let pruned_31 = prune_trash(&disk, Path::new(TRASH), day31, DEFAULT_TRASH_MAX_AGE)
-                .await
-                .unwrap();
-            assert_eq!(pruned_31, 4, "all 4 expired trash items must be pruned");
+            let pruned_31 = prune_folder_trash(
+                &disk,
+                Path::new(TRASH),
+                Path::new(FOLDER),
+                day31,
+                DEFAULT_TRASH_MAX_AGE,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pruned_31, 5, "all 5 expired trash items must be pruned");
             assert!(
-                st.tree(Path::new(TRASH), &[]).is_empty(),
+                st.tree(expected_trash_root, &[]).is_empty(),
                 "empty subdirs must be removed"
             );
             assert!(
-                disk.lstat(Path::new(TRASH)).await.is_ok(),
+                disk.lstat(expected_trash_root).await.is_ok(),
                 "trash root dir itself must never be deleted"
             );
         });
@@ -567,6 +601,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             .unwrap();
         let r_nonempty = apply_delete_dir(
             &disk,
+            &clock,
             &store,
             &ctx,
             NfcPath::parse("junkdir").unwrap(),
@@ -585,6 +620,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             .unwrap();
         let r_deldir = apply_delete_dir(
             &disk,
+            &clock,
             &store,
             &ctx,
             NfcPath::parse("junkdir").unwrap(),
@@ -1052,6 +1088,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         SwapScenario::DeleteDirWithJunk => {
                             apply_delete_dir(
                                 &disk,
+                                &clock,
                                 &store,
                                 &ctx,
                                 NfcPath::parse("olddir").unwrap(),
@@ -1062,6 +1099,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         SwapScenario::RenameCaseApfs3WayRo => {
                             apply_rename_case(
                                 &disk,
+                                &clock,
                                 &store,
                                 &ctx,
                                 NfcPath::parse("ro/Notes.md").unwrap(),
@@ -1149,9 +1187,11 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         );
                     }
 
-                    // Ledger check: ZERO user data loss across folder + trash!
+                    // Ledger check: ZERO user data loss across folder + trash
+                    // (including fallback `<root>/.attn/trash` on EXDEV)!
                     let folder_tree = st.tree(Path::new(FOLDER), &[".attn"]);
                     let trash_tree = st.tree(Path::new(TRASH), &[]);
+                    let fb_trash_tree = st.tree(&fallback_trash_dir(Path::new(FOLDER)), &[]);
                     match scenario {
                         SwapScenario::ReplaceMatchRo
                         | SwapScenario::ReplaceFileWithFolder
@@ -1159,8 +1199,9 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         | SwapScenario::ReplaceCrossFsTrash => {
                             assert!(
                                 tree_contains_file_bytes(&folder_tree, b"OLD-V1")
-                                    || tree_contains_file_bytes(&trash_tree, b"OLD-V1"),
-                                "LOST OLD-V1 ({scenario:?}, {kind:?}, after={after}) folder={folder_tree:?} trash={trash_tree:?}"
+                                    || tree_contains_file_bytes(&trash_tree, b"OLD-V1")
+                                    || tree_contains_file_bytes(&fb_trash_tree, b"OLD-V1"),
+                                "LOST OLD-V1 ({scenario:?}, {kind:?}, after={after}) folder={folder_tree:?} trash={trash_tree:?} fb={fb_trash_tree:?}"
                             );
                         }
                         SwapScenario::ReplaceConflict => {
@@ -1539,6 +1580,7 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                     DbFailOp::RenameCase => {
                         apply_rename_case(
                             &disk,
+                            &clock,
                             &store,
                             &ctx,
                             NfcPath::parse("Doc.md").unwrap(),
@@ -1921,6 +1963,7 @@ fn c421_crash_inside_recover_intents() {
                         RecCase::RenameCaseApfs3WayRo => {
                             apply_rename_case(
                                 &disk,
+                                &clock,
                                 &store,
                                 &ctx,
                                 NfcPath::parse("ro/Notes.md").unwrap(),
@@ -2677,6 +2720,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         assert_eq!(
             apply_delete_dir(
                 &disk,
+                &clock,
                 &store,
                 &ctx,
                 NfcPath::parse("rodir").unwrap(),
@@ -2699,6 +2743,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         assert!(matches!(
             apply_delete_dir(
                 &disk,
+                &clock,
                 &store,
                 &ctx,
                 NfcPath::parse("rodir").unwrap(),
@@ -2716,6 +2761,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         assert!(matches!(
             apply_delete_dir(
                 &disk,
+                &clock,
                 &store,
                 &ctx,
                 NfcPath::parse("roempty").unwrap(),
@@ -2736,7 +2782,8 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                 Err(SwapError::InvalidArgument(_))
             ));
             assert!(matches!(
-                apply_delete_dir(&disk, &store, &ctx, p.clone(), ApplyMeta::default()).await,
+                apply_delete_dir(&disk, &clock, &store, &ctx, p.clone(), ApplyMeta::default())
+                    .await,
                 Err(SwapError::InvalidArgument(_))
             ));
             assert!(matches!(
@@ -2782,6 +2829,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
             assert!(matches!(
                 apply_rename_case(
                     &disk,
+                    &clock,
                     &store,
                     &ctx,
                     p.clone(),
@@ -2852,6 +2900,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                 stage_path: "dummy-stage".into(),
                 stage_inode: 999,
                 parent_was_ro: false,
+                target_was_ro: false,
                 expected: None,
                 new_entry: None,
                 agreed_from: None,
@@ -2957,6 +3006,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
             .unwrap();
         let r_nfd = apply_rename_case(
             &disk,
+            &clock,
             &store,
             &ctx,
             NfcPath::parse("caf\u{00e9}.md").unwrap(),
@@ -3131,6 +3181,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
                 stage_path: String::new(),
                 stage_inode: to_inode,
                 parent_was_ro: false,
+                target_was_ro: false,
                 expected: None,
                 new_entry: Some(EntryKind::File {
                     hash: blake3_hash(b"body"),
@@ -3166,6 +3217,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
             Path::new("/folder/ancient.txt"),
             &NfcPath::parse("ancient.txt").unwrap(),
             Path::new(TRASH),
+            None,
             now,
         )
         .await
@@ -3182,4 +3234,1718 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         assert_eq!(pruned, 1);
         store.close().await.unwrap();
     });
+}
+
+fn content_survives_anywhere(st: &Storage, expected: &[u8]) -> bool {
+    let folder = st.tree(Path::new(FOLDER), &[".attn"]);
+    let trash = st.tree(Path::new(TRASH), &[]);
+    let fb_trash = st.tree(&fallback_trash_dir(Path::new(FOLDER)), &[]);
+    tree_contains_file_bytes(&folder, expected)
+        || tree_contains_file_bytes(&trash, expected)
+        || tree_contains_file_bytes(&fb_trash, expected)
+}
+
+#[test]
+fn probes_a_through_k_and_conflict_dedupe_content_check() {
+    // --- Probe A (live + crash/recovery, folder-child + file-inplace, WITH inode reuse!) ---
+    for variant in ["folder-child", "file-inplace"] {
+        for crash_in_window in [false, true] {
+            block_on(10_001, async move {
+                let cfg = StorageConfig {
+                    reuse_inodes: true,
+                    ..StorageConfig::default()
+                };
+                let st = Storage::new(&cfg, 10_001);
+                setup_env(&st);
+                let clock = st.clock();
+                let disk = st.disk();
+                let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+                let ignores = attn_ignores();
+                let machine = machine_tag();
+                let alloc = StageAllocator::new();
+                st.user_write(Path::new("/folder/doc.md"), b"OLD", false)
+                    .unwrap();
+                let store = Store::open(
+                    Path::new(DB_PATH),
+                    disk.db_backend(),
+                    Role::Home,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+
+                struct ProbeAHook {
+                    st: Storage,
+                    variant: &'static str,
+                    crash_in_window: bool,
+                }
+                impl SwapHook for ProbeAHook {
+                    fn on_point(
+                        &self,
+                        point: CrashPoint,
+                    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                        match point {
+                            CrashPoint::BeforeSwap => {
+                                let _ = self.st.user_remove(Path::new("/folder/doc.md"));
+                                let _ = self.st.user_mkdir(Path::new("/folder/doc.md"));
+                                let _ = self.st.user_write(
+                                    Path::new("/folder/doc.md/keep.txt"),
+                                    b"KEEP",
+                                    false,
+                                );
+                            }
+                            CrashPoint::AfterSwapBeforeSwapBack => {
+                                if self.crash_in_window {
+                                    self.st.arm(Fault {
+                                        after: 0,
+                                        kind: FaultKind::CrashBefore {
+                                            lose_unsynced: false,
+                                        },
+                                        under: None,
+                                    });
+                                } else if self.variant == "folder-child" {
+                                    let _ = self.st.user_write(
+                                        Path::new("/folder/doc.md/new.txt"),
+                                        b"USER-NEW-CHILD",
+                                        false,
+                                    );
+                                } else {
+                                    let _ = self.st.user_write(
+                                        Path::new("/folder/doc.md"),
+                                        b"USER-INPLACE",
+                                        false,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        Box::pin(async {})
+                    }
+                }
+                let hook = ProbeAHook {
+                    st: st.clone(),
+                    variant,
+                    crash_in_window,
+                };
+                let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
+                let content = if variant == "folder-child" {
+                    StagedContent::Folder
+                } else {
+                    StagedContent::Bytes {
+                        bytes: b"NEW".to_vec(),
+                        hash: blake3_hash(b"NEW"),
+                        exec: false,
+                        mtime: clock.now(),
+                    }
+                };
+                let r = apply_replace(
+                    &disk,
+                    &clock,
+                    &store,
+                    &ctx,
+                    NfcPath::parse("doc.md").unwrap(),
+                    Some(EntryKind::File {
+                        hash: blake3_hash(b"OLD"),
+                        exec: false,
+                    }),
+                    content,
+                    ApplyMeta::default(),
+                )
+                .await;
+                let needle: &[u8] = if variant == "folder-child" {
+                    b"USER-NEW-CHILD"
+                } else {
+                    b"USER-INPLACE"
+                };
+                if crash_in_window {
+                    assert!(st.fired().crashes > 0);
+                    st.disarm();
+                    drop(store);
+                    let disk2 = st.restart();
+                    // User works at `doc.md` while engine is down!
+                    if variant == "folder-child" {
+                        st.user_write(Path::new("/folder/doc.md/new.txt"), needle, false)
+                            .unwrap();
+                    } else {
+                        st.user_write(Path::new("/folder/doc.md"), needle, false)
+                            .unwrap();
+                    }
+                    let store2 = Store::open(
+                        Path::new(DB_PATH),
+                        disk2.db_backend(),
+                        Role::Home,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                    let alloc2 = StageAllocator::new();
+                    let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+                    recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+                        .await
+                        .unwrap();
+                    assert!(store2.list_intents().await.unwrap().is_empty());
+                    store2.close().await.unwrap();
+                } else {
+                    assert_eq!(r.unwrap(), SwapOutcome::UnexpectedDir);
+                    assert!(store.list_intents().await.unwrap().is_empty());
+                    store.close().await.unwrap();
+                }
+                let folder_tree = st.tree(Path::new(FOLDER), &[".attn"]);
+                assert!(
+                    tree_contains_file_bytes(&folder_tree, b"KEEP"),
+                    "Probe A[{variant}, crash={crash_in_window}]: lost KEEP"
+                );
+                assert!(
+                    tree_contains_file_bytes(&folder_tree, needle),
+                    "Probe A[{variant}, crash={crash_in_window}]: lost user work!"
+                );
+            });
+        }
+    }
+
+    // --- Probe B: warm crash right after Delete put-back -> recover -> power loss ---
+    for after in 0u64.. {
+        let mut crashed = false;
+        block_on(10_100 + after, async {
+            let st = Storage::new(&StorageConfig::default(), 10_100 + after);
+            setup_env(&st);
+            let clock = st.clock();
+            let disk = st.disk();
+            let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+            let ignores = attn_ignores();
+            let machine = machine_tag();
+            let alloc = StageAllocator::new();
+            st.user_write(Path::new("/folder/keep.md"), b"USER-EDITED", false)
+                .unwrap();
+            let store = Store::open(
+                Path::new(DB_PATH),
+                disk.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            st.arm(Fault {
+                after,
+                kind: FaultKind::CrashAfter {
+                    lose_unsynced: false,
+                },
+                under: None,
+            });
+            let _ = apply_delete(
+                &disk,
+                &clock,
+                &store,
+                &ctx,
+                NfcPath::parse("keep.md").unwrap(),
+                EntryKind::File {
+                    hash: blake3_hash(b"STALE"),
+                    exec: false,
+                },
+                ApplyMeta::default(),
+            )
+            .await;
+            crashed = st.fired().crashes > 0;
+            st.disarm();
+            if !crashed {
+                store.close().await.unwrap();
+                return;
+            }
+            drop(store);
+            let disk2 = st.restart();
+            let store2 = Store::open(
+                Path::new(DB_PATH),
+                disk2.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let alloc2 = StageAllocator::new();
+            let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+            recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+                .await
+                .unwrap();
+            store2.close().await.unwrap();
+
+            // Immediate power loss AFTER clean recovery!
+            st.arm(Fault {
+                after: 0,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                under: None,
+            });
+            let _ = disk2.make_dir(Path::new("/folder/.attn/probe")).await;
+            st.disarm();
+            let _disk3 = st.restart();
+            assert!(
+                content_survives_anywhere(&st, b"USER-EDITED"),
+                "Probe B: lost USER-EDITED on power cut after recovery (after={after})"
+            );
+        });
+        if !crashed {
+            break;
+        }
+    }
+
+    // --- Probe C: parent renamed, deleted, replaced by file, or replaced by symlink while down ---
+    for parent_mutation in ["renamed", "deleted", "to_file", "to_symlink"] {
+        for is_conflict in [false, true] {
+            block_on(10_200, async move {
+                let st = Storage::new(&StorageConfig::default(), 10_200);
+                setup_env(&st);
+                let clock = st.clock();
+                let disk = st.disk();
+                let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+                let ignores = attn_ignores();
+                let machine = machine_tag();
+                let alloc = StageAllocator::new();
+                st.user_write(Path::new("/folder/a/b/doc.md"), b"PRECIOUS-C", false)
+                    .unwrap();
+                let store = Store::open(
+                    Path::new(DB_PATH),
+                    disk.db_backend(),
+                    Role::Home,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                let st_h = st.clone();
+                let hook = FnHook {
+                    target_point: CrashPoint::AfterSwapBeforeDispose,
+                    action: Box::new(move || {
+                        st_h.arm(Fault {
+                            after: 0,
+                            kind: FaultKind::CrashBefore {
+                                lose_unsynced: false,
+                            },
+                            under: None,
+                        });
+                    }),
+                };
+                let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
+                let expected = if is_conflict {
+                    blake3_hash(b"DIFFERENT")
+                } else {
+                    blake3_hash(b"PRECIOUS-C")
+                };
+                let _ = apply_replace(
+                    &disk,
+                    &clock,
+                    &store,
+                    &ctx,
+                    NfcPath::parse("a/b/doc.md").unwrap(),
+                    Some(EntryKind::File {
+                        hash: expected,
+                        exec: false,
+                    }),
+                    StagedContent::Bytes {
+                        bytes: b"NEW-C".to_vec(),
+                        hash: blake3_hash(b"NEW-C"),
+                        exec: false,
+                        mtime: clock.now(),
+                    },
+                    ApplyMeta::default(),
+                )
+                .await;
+                st.disarm();
+                drop(store);
+
+                let disk2 = st.restart();
+                match parent_mutation {
+                    "renamed" => {
+                        disk2
+                            .rename_noreplace(Path::new("/folder/a/b"), Path::new("/folder/a/b2"))
+                            .await
+                            .unwrap();
+                        disk2.sync_dir(Path::new("/folder/a")).await.unwrap();
+                    }
+                    "deleted" => {
+                        st.user_remove(Path::new("/folder/a/b/doc.md")).unwrap();
+                        disk2
+                            .remove_empty_dir(Path::new("/folder/a/b"))
+                            .await
+                            .unwrap();
+                        disk2.sync_dir(Path::new("/folder/a")).await.unwrap();
+                    }
+                    "to_file" => {
+                        st.user_remove(Path::new("/folder/a/b/doc.md")).unwrap();
+                        disk2
+                            .remove_empty_dir(Path::new("/folder/a/b"))
+                            .await
+                            .unwrap();
+                        st.user_write(Path::new("/folder/a/b"), b"NOW-A-FILE", false)
+                            .unwrap();
+                    }
+                    "to_symlink" => {
+                        st.user_remove(Path::new("/folder/a/b/doc.md")).unwrap();
+                        disk2
+                            .remove_empty_dir(Path::new("/folder/a/b"))
+                            .await
+                            .unwrap();
+                        disk2
+                            .make_symlink(Path::new("elsewhere"), Path::new("/folder/a/b"))
+                            .await
+                            .unwrap();
+                        disk2.sync_dir(Path::new("/folder/a")).await.unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                let store2 = Store::open(
+                    Path::new(DB_PATH),
+                    disk2.db_backend(),
+                    Role::Home,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                let alloc2 = StageAllocator::new();
+                let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+                recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("Probe C[{parent_mutation}, conflict={is_conflict}] recovery wedged: {e:?}")
+                    });
+                assert!(store2.list_intents().await.unwrap().is_empty());
+                assert!(st.tree(Path::new(STAGE), &[]).is_empty());
+                assert!(
+                    content_survives_anywhere(&st, b"PRECIOUS-C"),
+                    "Probe C[{parent_mutation}, conflict={is_conflict}] lost PRECIOUS-C"
+                );
+                if is_conflict {
+                    // Conflict copy must live in nearest existing ancestor (`a/`), not trash!
+                    assert!(
+                        tree_contains_file_bytes(
+                            &st.tree(Path::new(FOLDER), &[".attn"]),
+                            b"PRECIOUS-C"
+                        ),
+                        "Probe C[{parent_mutation}] conflict copy must be placed in nearest ancestor"
+                    );
+                }
+                store2.close().await.unwrap();
+            });
+        }
+    }
+
+    // --- Probe D: folder restored from a copy (different inodes) before swap -> NEVER accepted! ---
+    for stage_copied in [true, false] {
+        block_on(10_300, async move {
+            let st = Storage::new(&StorageConfig::default(), 10_300);
+            setup_env(&st);
+            let clock = st.clock();
+            let disk = st.disk();
+            let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+            let ignores = attn_ignores();
+            let machine = machine_tag();
+            let alloc = StageAllocator::new();
+            let store = Store::open(
+                Path::new(DB_PATH),
+                disk.db_backend(),
+                Role::Outpost,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            store
+                .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
+                .await
+                .unwrap();
+
+            // Simulate backup restore: `doc.md` holds OLD with a NEW inode (different
+            // from intent's `stage_inode = 9999`), and `stage-1` optionally holds NEW
+            // with ANOTHER new inode (also != 9999).
+            st.user_write(Path::new("/folder/doc.md"), b"OLD-BACKUP", false)
+                .unwrap();
+            if stage_copied {
+                st.user_write(
+                    Path::new("/folder/.attn/stage/stage-1"),
+                    b"NEW-REMOTE",
+                    false,
+                )
+                .unwrap();
+            }
+            store
+                .insert_intent(NewIntent {
+                    op: IntentOp::Replace,
+                    path: NfcPath::parse("doc.md").unwrap(),
+                    to_path: None,
+                    agreed_from: None,
+                    stage_path: "stage-1".into(),
+                    stage_inode: 9999,
+                    parent_was_ro: false,
+                    target_was_ro: false,
+                    expected: Some(EntryKind::File {
+                        hash: blake3_hash(b"OLD-BACKUP"),
+                        exec: false,
+                    }),
+                    new_entry: Some(EntryKind::File {
+                        hash: blake3_hash(b"NEW-REMOTE"),
+                        exec: false,
+                    }),
+                    agreed_stamp: Some(AgreedStamp {
+                        term: "T1".into(),
+                        counter: 3,
+                    }),
+                    accepted: Some(("outpost-1".into(), 55)),
+                    bump_counter: true,
+                })
+                .await
+                .unwrap();
+
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            let rep = recover_intents(&disk, &clock, &store, &ctx).await.unwrap();
+            assert_eq!(
+                rep.intents_cleared, 1,
+                "Probe D[stage_copied={stage_copied}]: must clear"
+            );
+            assert_eq!(
+                rep.intents_completed, 0,
+                "Probe D: must NOT complete unswapped copy"
+            );
+            assert!(store.list_agreed().await.unwrap().is_empty());
+            assert!(
+                store
+                    .list_accepted("outpost-1", &[55])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                st.tree(Path::new(FOLDER), &[".attn"]).get("doc.md"),
+                Some(Item::File { content, .. }) if content == b"OLD-BACKUP"
+            ));
+            store.close().await.unwrap();
+        });
+    }
+
+    // --- Probe E: crash at EVERY write during trash of 90-day-old file -> prune never deletes it ---
+    for after in 0u64.. {
+        let mut crashed = false;
+        block_on(10_400 + after, async {
+            let st = Storage::new(&StorageConfig::default(), 10_400 + after);
+            setup_env(&st);
+            let clock = st.clock();
+            let disk = st.disk();
+            let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+            let ignores = attn_ignores();
+            let machine = machine_tag();
+            let alloc = StageAllocator::new();
+            st.user_write(Path::new("/folder/old.md"), b"OLD-90D", false)
+                .unwrap();
+            st.user_set_mtime(
+                Path::new("/folder/old.md"),
+                clock.now() - Duration::from_secs(90 * 86400),
+            )
+            .unwrap();
+            let store = Store::open(
+                Path::new(DB_PATH),
+                disk.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            st.arm(Fault {
+                after,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: false,
+                },
+                under: Some(PathBuf::from(TRASH)),
+            });
+            let _ = apply_delete(
+                &disk,
+                &clock,
+                &store,
+                &ctx,
+                NfcPath::parse("old.md").unwrap(),
+                EntryKind::File {
+                    hash: blake3_hash(b"OLD-90D"),
+                    exec: false,
+                },
+                ApplyMeta::default(),
+            )
+            .await;
+            crashed = st.fired().crashes > 0;
+            st.disarm();
+            drop(store);
+            let disk2 = st.restart();
+            let store2 = Store::open(
+                Path::new(DB_PATH),
+                disk2.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let alloc2 = StageAllocator::new();
+            let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+            recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+                .await
+                .unwrap();
+            let pruned = prune_folder_trash(
+                &disk2,
+                Path::new(TRASH),
+                Path::new(FOLDER),
+                st.clock().now(),
+                DEFAULT_TRASH_MAX_AGE,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                pruned, 0,
+                "Probe E: trashed file pruned immediately (after={after})"
+            );
+            assert!(
+                content_survives_anywhere(&st, b"OLD-90D"),
+                "Probe E: lost OLD-90D (after={after})"
+            );
+            store2.close().await.unwrap();
+        });
+        if !crashed {
+            break;
+        }
+    }
+
+    // --- Probe F: user file named `.attnsync-trash-tmp-*` deleted via apply_delete keeps 30d ---
+    block_on(10_500, async {
+        let st = Storage::new(&StorageConfig::default(), 10_500);
+        setup_env(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        st.user_write(
+            Path::new("/folder/.attnsync-trash-tmp-notes.md"),
+            b"PRECIOUS-F",
+            false,
+        )
+        .unwrap();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+        apply_delete(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse(".attnsync-trash-tmp-notes.md").unwrap(),
+            EntryKind::File {
+                hash: blake3_hash(b"PRECIOUS-F"),
+                exec: false,
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+        let pruned = prune_folder_trash(
+            &disk,
+            Path::new(TRASH),
+            Path::new(FOLDER),
+            clock.now(),
+            DEFAULT_TRASH_MAX_AGE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned, 0);
+        assert!(content_survives_anywhere(&st, b"PRECIOUS-F"));
+        store.close().await.unwrap();
+    });
+
+    // --- Probe G: concurrent edit after swap commits racy `new_entry` row (NOT stale OLD!) ---
+    block_on(10_600, async {
+        let st = Storage::new(&StorageConfig::default(), 10_600);
+        setup_env(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        let cancel = CancellationToken::new();
+        st.user_write(Path::new("/folder/doc.md"), b"OLD-G", false)
+            .unwrap();
+        adv(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Outpost,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        store
+            .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
+            .await
+            .unwrap();
+        let scan_opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        scan_full(&disk, &clock, &store, &scan_opts).await.unwrap();
+        let st_h = st.clone();
+        let hook = FnHook {
+            target_point: CrashPoint::AfterSwapBeforeDispose,
+            action: Box::new(move || {
+                st_h.user_write(Path::new("/folder/doc.md"), b"USER-G", true)
+                    .unwrap();
+            }),
+        };
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
+        let r = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("doc.md").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(b"OLD-G"),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"NEW-G".to_vec(),
+                hash: blake3_hash(b"NEW-G"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta {
+                agreed: Some(AgreedStamp {
+                    term: "T1".into(),
+                    counter: 1,
+                }),
+                accepted: None,
+                bump_counter: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r, SwapOutcome::Applied { row: None, .. }));
+        // DB row MUST hold `NEW-G` with `racy = true` & zeroed stat facts, NOT stale `OLD-G`!
+        let row = store
+            .get_path(&NfcPath::parse("doc.md").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.kind,
+            EntryKind::File {
+                hash: blake3_hash(b"NEW-G"),
+                exec: false,
+            }
+        );
+        assert!(row.racy);
+        assert_eq!(row.inode, 0);
+        assert_eq!(row.size, 0);
+        // Next scan immediately discovers `USER-G`!
+        scan_full(&disk, &clock, &store, &scan_opts).await.unwrap();
+        let row2 = store
+            .get_path(&NfcPath::parse("doc.md").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row2.kind,
+            EntryKind::File {
+                hash: blake3_hash(b"USER-G"),
+                exec: false,
+            }
+        );
+        store.close().await.unwrap();
+    });
+
+    // --- Probe H: full cross-FS trash falls back to `<root>/.attn/trash` cleanly ---
+    block_on(10_700, async {
+        let cfg = StorageConfig {
+            second_fs: Some(PathBuf::from(TRASH)),
+            capacity: 1_000_000,
+            ..StorageConfig::default()
+        };
+        let st = Storage::new(&cfg, 10_700);
+        setup_env(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        let big = vec![b'x'; 300_000];
+        st.user_write(Path::new("/folder/ro/big.bin"), &big, false)
+            .unwrap();
+        st.user_set_mode(Path::new("/folder/ro"), 0o555).unwrap();
+        st.user_write(Path::new("/trash/filler"), &vec![b'f'; 850_000], false)
+            .unwrap();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+        let r = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("ro/big.bin").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(&big),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"small".to_vec(),
+                hash: blake3_hash(b"small"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r, SwapOutcome::Applied { .. }));
+        assert!(
+            !disk
+                .lstat(Path::new("/folder/ro"))
+                .await
+                .unwrap()
+                .owner_writable,
+            "Probe H: RO parent must be restored"
+        );
+        assert!(store.list_intents().await.unwrap().is_empty());
+        assert!(tree_contains_file_bytes(
+            &st.tree(&fallback_trash_dir(Path::new(FOLDER)), &[]),
+            &big
+        ));
+        store.close().await.unwrap();
+    });
+
+    // --- Probe I: crash inside `apply_delete_dir` on `0o555` dir with junk restores `0o555` ---
+    for after in 0u64.. {
+        let mut crashed = false;
+        block_on(10_800 + after, async {
+            let st = Storage::new(&StorageConfig::default(), 10_800 + after);
+            setup_env(&st);
+            let disk = st.disk();
+            let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+            let ignores = attn_ignores();
+            let machine = machine_tag();
+            let alloc = StageAllocator::new();
+            st.user_mkdir(Path::new("/folder/jr")).unwrap();
+            st.user_write(Path::new("/folder/jr/.DS_Store"), b"j1", false)
+                .unwrap();
+            st.user_set_mode(Path::new("/folder/jr"), 0o555).unwrap();
+            let store = Store::open(
+                Path::new(DB_PATH),
+                disk.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            st.arm(Fault {
+                after,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: false,
+                },
+                under: None,
+            });
+            let _ = apply_delete_dir(
+                &disk,
+                &st.clock(),
+                &store,
+                &ctx,
+                NfcPath::parse("jr").unwrap(),
+                ApplyMeta::default(),
+            )
+            .await;
+            crashed = st.fired().crashes > 0;
+            st.disarm();
+            drop(store);
+            let disk2 = st.restart();
+            let store2 = Store::open(
+                Path::new(DB_PATH),
+                disk2.db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let alloc2 = StageAllocator::new();
+            let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+            recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+                .await
+                .unwrap();
+            if let Ok(m) = disk2.lstat(Path::new("/folder/jr")).await {
+                assert!(
+                    !m.owner_writable,
+                    "Probe I: surviving 0o555 folder left writable after crash (after={after})"
+                );
+            }
+            store2.close().await.unwrap();
+        });
+        if !crashed {
+            break;
+        }
+    }
+
+    // --- Probe J: after case rename, racing save changes inode -> recovery STILL completes! ---
+    block_on(10_900, async {
+        let cfg = StorageConfig {
+            case_insensitive: true,
+            normalization_insensitive: true,
+            ..StorageConfig::default()
+        };
+        let st = Storage::new(&cfg, 10_900);
+        setup_env(&st);
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        st.user_write(Path::new("/folder/notes.md"), b"orig", false)
+            .unwrap();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Outpost,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        store
+            .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
+            .await
+            .unwrap();
+        store
+            .record_agreed_batch(attnsync_store::AgreedBatch {
+                upserts: vec![AgreedRow {
+                    path: NfcPath::parse("notes.md").unwrap(),
+                    kind: EntryKind::File {
+                        hash: blake3_hash(b"orig"),
+                        exec: false,
+                    },
+                }],
+                deletes: vec![],
+                stamp: AgreedStamp {
+                    term: "T1".into(),
+                    counter: 1,
+                },
+            })
+            .await
+            .unwrap();
+        let st_h = st.clone();
+        let hook = FnHook {
+            target_point: CrashPoint::AfterRenameCaseBeforeComplete,
+            action: Box::new(move || {
+                st_h.arm(Fault {
+                    after: 0,
+                    kind: FaultKind::CrashBefore {
+                        lose_unsynced: false,
+                    },
+                    under: None,
+                });
+            }),
+        };
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
+        let _ = apply_rename_case(
+            &disk,
+            &st.clock(),
+            &store,
+            &ctx,
+            NfcPath::parse("notes.md").unwrap(),
+            NfcPath::parse("NOTES.md").unwrap(),
+            None,
+            ApplyMeta {
+                agreed: Some(AgreedStamp {
+                    term: "T1".into(),
+                    counter: 2,
+                }),
+                accepted: Some(("o1".into(), 12)),
+                bump_counter: true,
+            },
+        )
+        .await;
+        st.disarm();
+        drop(store);
+
+        let disk2 = st.restart();
+        // Racing atomic save-by-rename on `NOTES.md` changes its inode!
+        st.user_write(Path::new("/folder/NOTES.md"), b"user-resaved", true)
+            .unwrap();
+        let store2 = Store::open(
+            Path::new(DB_PATH),
+            disk2.db_backend(),
+            Role::Outpost,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let alloc2 = StageAllocator::new();
+        let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+        let rep = recover_intents(&disk2, &st.clock(), &store2, &ctx2)
+            .await
+            .unwrap();
+        assert_eq!(
+            rep.intents_completed, 1,
+            "Probe J: rename must complete despite new inode"
+        );
+        let agreed = store2.list_agreed().await.unwrap();
+        assert!(agreed.iter().any(|r| r.path.as_str() == "NOTES.md"));
+        assert!(!agreed.iter().any(|r| r.path.as_str() == "notes.md"));
+        assert!(!store2.list_accepted("o1", &[12]).await.unwrap().is_empty());
+        store2.close().await.unwrap();
+    });
+
+    // --- Probe K: failed trash sync leaves intent pending -> second apply refused until settled ---
+    block_on(11_000, async {
+        let st = Storage::new(&StorageConfig::default(), 11_000);
+        setup_env(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        st.user_write(Path::new("/folder/a.md"), b"OLD-A", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/b.md"), b"OLD-B", false)
+            .unwrap();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+        // Fail the trash write so intent remains pending!
+        st.arm(Fault {
+            after: 0,
+            kind: FaultKind::Fail,
+            under: Some(PathBuf::from(TRASH)),
+        });
+        let err1 = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("a.md").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(b"OLD-A"),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"NEW-A".to_vec(),
+                hash: blake3_hash(b"NEW-A"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err1, SwapError::Io(_)));
+        st.disarm();
+        assert_eq!(store.list_intents().await.unwrap().len(), 1);
+
+        // Second apply on unrelated `b.md` MUST be refused while intent is pending!
+        let err2 = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("b.md").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(b"OLD-B"),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"NEW-B".to_vec(),
+                hash: blake3_hash(b"NEW-B"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err2,
+            SwapError::Store(StoreError::InvalidArgument(_))
+        ));
+
+        // Running `recover_intents` settles `a.md` cleanly and survives power loss!
+        recover_intents(&disk, &clock, &store, &ctx).await.unwrap();
+        assert!(store.list_intents().await.unwrap().is_empty());
+        store.close().await.unwrap();
+        st.arm(Fault {
+            after: 0,
+            kind: FaultKind::CrashBefore {
+                lose_unsynced: true,
+            },
+            under: None,
+        });
+        let _ = disk.make_dir(Path::new("/folder/.attn/probe")).await;
+        st.disarm();
+        let _ = st.restart();
+        assert!(content_survives_anywhere(&st, b"OLD-A"));
+    });
+
+    // --- Conflict dedupe MUST compare content, not just filename (Item 11) ---
+    block_on(11_100, async {
+        let st = Storage::new(&StorageConfig::default(), 11_100);
+        setup_env(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = attn_ignores();
+        let machine = machine_tag();
+        let alloc = StageAllocator::new();
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+
+        // Pre-populate the EXACT candidate-1 conflict filename for `OLD-ORIG`
+        // with DIFFERENT content (`EDITED-CONFLICT`)!
+        let h_old = blake3_hash(b"OLD-ORIG");
+        let short = [h_old.0[0], h_old.0[1], h_old.0[2], h_old.0[3]];
+        let cand1 =
+            conflict_copy_path(&RelPath::parse("note.md").unwrap(), &machine, short, |_| {
+                false
+            });
+        st.user_write(Path::new("/folder/note.md"), b"OLD-ORIG", false)
+            .unwrap();
+        st.user_write(
+            &Path::new(FOLDER).join(cand1.as_str()),
+            b"EDITED-CONFLICT",
+            false,
+        )
+        .unwrap();
+
+        let r = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("note.md").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(b"WRONG-EXPECTED"),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"REMOTE-NEW".to_vec(),
+                hash: blake3_hash(b"REMOTE-NEW"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+        match r {
+            SwapOutcome::ReplacedWithConflict {
+                conflict_row: Some(crow),
+                ..
+            } => {
+                assert_ne!(
+                    crow.path.as_str(),
+                    cand1.as_str(),
+                    "must NOT deduplicate when existing conflict copy has different content!"
+                );
+            }
+            other => panic!("expected ReplacedWithConflict, got {other:?}"),
+        }
+        let tree = st.tree(Path::new(FOLDER), &[".attn"]);
+        assert!(tree_contains_file_bytes(&tree, b"OLD-ORIG"));
+        assert!(tree_contains_file_bytes(&tree, b"EDITED-CONFLICT"));
+        assert!(tree_contains_file_bytes(&tree, b"REMOTE-NEW"));
+
+        // Now repeat when an identical conflict copy DOES exist: deduplicates
+        // to the existing conflict path AND moves the duplicate to trash (never unlinking!).
+        st.user_write(Path::new("/folder/note2.md"), b"OLD-ORIG", false)
+            .unwrap();
+        let cand2 = conflict_copy_path(
+            &RelPath::parse("note2.md").unwrap(),
+            &machine,
+            short,
+            |_| false,
+        );
+        st.user_write(&Path::new(FOLDER).join(cand2.as_str()), b"OLD-ORIG", false)
+            .unwrap();
+        let r2 = apply_replace(
+            &disk,
+            &clock,
+            &store,
+            &ctx,
+            NfcPath::parse("note2.md").unwrap(),
+            Some(EntryKind::File {
+                hash: blake3_hash(b"WRONG-EXPECTED"),
+                exec: false,
+            }),
+            StagedContent::Bytes {
+                bytes: b"REMOTE-NEW2".to_vec(),
+                hash: blake3_hash(b"REMOTE-NEW2"),
+                exec: false,
+                mtime: clock.now(),
+            },
+            ApplyMeta::default(),
+        )
+        .await
+        .unwrap();
+        match r2 {
+            SwapOutcome::ReplacedWithConflict {
+                conflict_row: Some(crow),
+                ..
+            } => {
+                assert_eq!(crow.path.as_str(), cand2.as_str());
+            }
+            other => panic!("expected deduped ReplacedWithConflict, got {other:?}"),
+        }
+        assert!(
+            tree_contains_file_bytes(&st.tree(Path::new(TRASH), &[]), b"OLD-ORIG"),
+            "deduped duplicate must move to trash rather than unlink"
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() {
+    // Item 11: random apply -> crash at random write -> random user action while
+    // down -> crash or failing write inside recovery -> clean recovery ->
+    // immediate power loss -> verify ledger + store/disk + RO invariants!
+    const ROUNDS: u64 = 500;
+    for round in 0..ROUNDS {
+        let seed = 0x51c3_3b00 + round;
+        block_on(seed, async move {
+            let mut rng = Rng::new(seed);
+            let apfs = rng.chance(30);
+            let cross_fs = rng.chance(40);
+            let reuse_inodes = rng.chance(60);
+            let cfg = StorageConfig {
+                case_insensitive: apfs,
+                normalization_insensitive: apfs,
+                second_fs: cross_fs.then(|| PathBuf::from(TRASH)),
+                reuse_inodes,
+                ..StorageConfig::default()
+            };
+            let st = Storage::new(&cfg, seed);
+            setup_env(&st);
+            let clock = st.clock();
+            let disk = st.disk();
+            let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+            let ignores = attn_ignores();
+            let machine = machine_tag();
+            let cancel = CancellationToken::new();
+
+            // Seed multi-dir tree with normal files, RO dir, and junk dir.
+            let mut ledger: BTreeSet<Vec<u8>> = BTreeSet::new();
+            let initial_files: [(&str, &[u8]); 5] = [
+                ("a.md", b"U-a"),
+                ("d/c1.md", b"U-c1"),
+                ("d/e/f.md", b"U-f"),
+                ("ro/r1.md", b"U-r1"),
+                ("ro/Notes.md", b"U-notes"),
+            ];
+            for (rel, body) in initial_files {
+                st.user_write(&Path::new(FOLDER).join(rel), body, false)
+                    .unwrap();
+                ledger.insert(body.to_vec());
+            }
+            st.user_write(Path::new("/folder/jd/.DS_Store"), b"J-junk", false)
+                .unwrap();
+            st.user_set_mode(Path::new("/folder/jd"), 0o555).unwrap();
+            st.user_set_mode(Path::new("/folder/ro"), 0o555).unwrap();
+            let mut ro_dirs: BTreeSet<String> = BTreeSet::from(["ro".to_owned(), "jd".to_owned()]);
+
+            adv(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+            let store = Store::open(
+                Path::new(DB_PATH),
+                disk.db_backend(),
+                Role::Outpost,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+            store
+                .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
+                .await
+                .unwrap();
+            let scan_opts = ScanOptions {
+                root: Path::new(FOLDER),
+                marker_abs: Path::new(MARKER),
+                fs_behavior: beh,
+                ignores: &ignores,
+                cancel: &cancel,
+            };
+            scan_full(&disk, &clock, &store, &scan_opts).await.unwrap();
+
+            // Pick a random apply op + crash fault at a random write.
+            let op_choice = rng.below(8);
+            let target_rel = match op_choice {
+                0..=2 => ["a.md", "d/c1.md", "d/e/f.md", "ro/r1.md"][rng.index(4)],
+                3 => "ro/new.md",
+                4 => "d/newdir",
+                5 => ["a.md", "d/e/f.md", "ro/r1.md"][rng.index(3)],
+                6 => "jd",
+                _ => "ro/Notes.md",
+            };
+            let crash_after = rng.below(18);
+            let crash_kind = match rng.below(5) {
+                0 => FaultKind::CrashBefore {
+                    lose_unsynced: false,
+                },
+                1 => FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                2 => FaultKind::CrashAfter {
+                    lose_unsynced: false,
+                },
+                3 => FaultKind::CrashAfter {
+                    lose_unsynced: true,
+                },
+                _ => FaultKind::Torn {
+                    lose_unsynced: true,
+                },
+            };
+            let alloc = StageAllocator::new();
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            let meta = ApplyMeta {
+                agreed: Some(AgreedStamp {
+                    term: "T1".into(),
+                    counter: 2,
+                }),
+                accepted: Some(("o1".into(), 1)),
+                bump_counter: true,
+            };
+
+            let target_expected = |rel: &str, stale: bool| {
+                let body: &[u8] = if stale {
+                    b"STALE-EXPECT"
+                } else {
+                    initial_files
+                        .iter()
+                        .find(|(p, _)| *p == rel)
+                        .map_or(b"STALE", |(_, b)| *b)
+                };
+                EntryKind::File {
+                    hash: blake3_hash(body),
+                    exec: false,
+                }
+            };
+            let stale = rng.chance(35);
+
+            st.arm(Fault {
+                after: crash_after,
+                kind: crash_kind,
+                under: None,
+            });
+            let _ = match op_choice {
+                0 => {
+                    apply_replace(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        Some(target_expected(target_rel, stale)),
+                        StagedContent::Bytes {
+                            bytes: b"R-NEW".to_vec(),
+                            hash: blake3_hash(b"R-NEW"),
+                            exec: false,
+                            mtime: clock.now(),
+                        },
+                        meta,
+                    )
+                    .await
+                }
+                1 => {
+                    apply_replace(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        Some(target_expected(target_rel, stale)),
+                        StagedContent::Folder,
+                        meta,
+                    )
+                    .await
+                }
+                2 => {
+                    apply_replace(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        Some(target_expected(target_rel, stale)),
+                        StagedContent::Symlink {
+                            target: "sym-t".into(),
+                        },
+                        meta,
+                    )
+                    .await
+                }
+                3 => {
+                    apply_create(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        StagedContent::Bytes {
+                            bytes: b"R-CREATED".to_vec(),
+                            hash: blake3_hash(b"R-CREATED"),
+                            exec: false,
+                            mtime: clock.now(),
+                        },
+                        meta,
+                    )
+                    .await
+                }
+                4 => {
+                    apply_create_dir(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        meta,
+                    )
+                    .await
+                }
+                5 => {
+                    apply_delete(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        target_expected(target_rel, stale),
+                        meta,
+                    )
+                    .await
+                }
+                6 => {
+                    apply_delete_dir(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse(target_rel).unwrap(),
+                        meta,
+                    )
+                    .await
+                }
+                _ => {
+                    apply_rename_case(
+                        &disk,
+                        &clock,
+                        &store,
+                        &ctx,
+                        NfcPath::parse("ro/Notes.md").unwrap(),
+                        NfcPath::parse("ro/NOTES.md").unwrap(),
+                        None,
+                        meta,
+                    )
+                    .await
+                }
+            };
+            st.disarm();
+            drop(store);
+
+            // Restart #1: perform a random user action WHILE DOWN, updating ledger!
+            let disk2 = st.restart();
+            let target_abs = Path::new(FOLDER).join(target_rel);
+            let parent_rel_opt = NfcPath::parse(target_rel).unwrap().parent();
+            let parent_writable = match &parent_rel_opt {
+                Some(p) => disk2
+                    .lstat(&Path::new(FOLDER).join(p.as_str()))
+                    .await
+                    .is_ok_and(|m| m.file_type == attnsync_disk::FileType::Dir && m.owner_writable),
+                None => true,
+            };
+            let user_action = rng.below(12);
+            let user_payload = format!("U-DOWN-{round}").into_bytes();
+            let drop_from_ledger =
+                |ledger: &mut BTreeSet<Vec<u8>>, tree: &BTreeMap<String, Item>, key: &str| {
+                    if let Some(Item::File { content, .. }) = tree.get(key) {
+                        ledger.remove(content);
+                    }
+                };
+            let cur_tree = st.tree(Path::new(FOLDER), &[".attn"]);
+            match user_action {
+                0 if matches!(cur_tree.get(target_rel), Some(Item::File { .. })) => {
+                    // Edit in-place (works even in RO parent if file itself is writable).
+                    if st.user_write(&target_abs, &user_payload, false).is_ok() {
+                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                        ledger.insert(user_payload.clone());
+                    }
+                }
+                1 if parent_writable && !matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                    // Atomic save-by-rename.
+                    if st.user_write(&target_abs, &user_payload, true).is_ok() {
+                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                        ledger.insert(user_payload.clone());
+                    }
+                }
+                2 if parent_writable
+                    && matches!(cur_tree.get(target_rel), Some(Item::File { .. })) =>
+                {
+                    // User deletes file while down.
+                    if st.user_remove(&target_abs).is_ok() {
+                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                    }
+                }
+                3 if parent_writable && matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                    // User writes child inside directory at target path!
+                    if st
+                        .user_write(&target_abs.join("child.txt"), &user_payload, false)
+                        .is_ok()
+                    {
+                        ledger.insert(user_payload.clone());
+                    }
+                }
+                4 if parent_writable && !matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                    // Replace file with folder + child!
+                    if cur_tree.contains_key(target_rel) && st.user_remove(&target_abs).is_ok() {
+                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                    }
+                    if st.user_mkdir(&target_abs).is_ok()
+                        && st
+                            .user_write(&target_abs.join("in_dir.txt"), &user_payload, false)
+                            .is_ok()
+                    {
+                        ledger.insert(user_payload.clone());
+                    }
+                }
+                5 if parent_rel_opt.is_some() => {
+                    // Rename parent directory while down!
+                    let prel = parent_rel_opt.as_ref().unwrap();
+                    let pabs = Path::new(FOLDER).join(prel.as_str());
+                    let moved_abs = Path::new(FOLDER).join(format!("{}-moved", prel.as_str()));
+                    if let Some(gp) = pabs.parent()
+                        && disk2.lstat(gp).await.is_ok_and(|m| m.owner_writable)
+                        && disk2.rename_noreplace(&pabs, &moved_abs).await.is_ok()
+                    {
+                        let _ = disk2.sync_dir(gp).await;
+                        ro_dirs.remove(prel.as_str());
+                    }
+                }
+                6 => {
+                    // User chmods file to 0o000 while down.
+                    if matches!(cur_tree.get(target_rel), Some(Item::File { .. })) {
+                        let _ = st.user_set_mode(&target_abs, 0o000);
+                    }
+                }
+                7 if parent_writable && parent_rel_opt.is_some() => {
+                    // User marks parent RO while down.
+                    let prel = parent_rel_opt.as_ref().unwrap();
+                    let pabs = Path::new(FOLDER).join(prel.as_str());
+                    if st.user_set_mode(&pabs, 0o555).is_ok() {
+                        ro_dirs.insert(prel.as_str().to_owned());
+                    }
+                }
+                8 if parent_rel_opt.is_some() => {
+                    // Replace parent dir with a regular file (after moving children aside).
+                    let prel = parent_rel_opt.as_ref().unwrap();
+                    let pabs = Path::new(FOLDER).join(prel.as_str());
+                    let aside = Path::new(FOLDER).join(format!("{}-aside", prel.as_str()));
+                    if let Some(gp) = pabs.parent()
+                        && disk2.lstat(gp).await.is_ok_and(|m| m.owner_writable)
+                        && disk2.rename_noreplace(&pabs, &aside).await.is_ok()
+                    {
+                        let _ = disk2.sync_dir(gp).await;
+                        let _ = st.user_write(&pabs, b"PARENT-IS-FILE", false);
+                        ro_dirs.remove(prel.as_str());
+                    }
+                }
+                9 if parent_rel_opt.is_some() => {
+                    // Replace parent dir with a symlink (after moving children aside).
+                    let prel = parent_rel_opt.as_ref().unwrap();
+                    let pabs = Path::new(FOLDER).join(prel.as_str());
+                    let aside = Path::new(FOLDER).join(format!("{}-aside", prel.as_str()));
+                    if let Some(gp) = pabs.parent()
+                        && disk2.lstat(gp).await.is_ok_and(|m| m.owner_writable)
+                        && disk2.rename_noreplace(&pabs, &aside).await.is_ok()
+                    {
+                        let _ = disk2.make_symlink(Path::new("elsewhere"), &pabs).await;
+                        let _ = disk2.sync_dir(gp).await;
+                        ro_dirs.remove(prel.as_str());
+                    }
+                }
+                10 if disk2.remove_empty_dir(Path::new(STAGE)).await.is_ok() => {
+                    // Remove stage dir if empty while down.
+                    let _ = disk2.sync_dir(Path::new("/folder/.attn")).await;
+                }
+                _ => {} // No downtime action.
+            }
+
+            // Recovery attempt #1: inject a random crash OR failing write INSIDE recovery!
+            if let Ok(store2) = Store::open(
+                Path::new(DB_PATH),
+                disk2.db_backend(),
+                Role::Outpost,
+                CancellationToken::new(),
+            )
+            .await
+            {
+                let alloc2 = StageAllocator::new();
+                let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
+                let rec_fault = match rng.below(5) {
+                    0 => FaultKind::Fail,
+                    1 => FaultKind::CrashBefore {
+                        lose_unsynced: false,
+                    },
+                    2 => FaultKind::CrashBefore {
+                        lose_unsynced: true,
+                    },
+                    3 => FaultKind::CrashAfter {
+                        lose_unsynced: false,
+                    },
+                    _ => FaultKind::CrashAfter {
+                        lose_unsynced: true,
+                    },
+                };
+                st.arm(Fault {
+                    after: rng.below(8),
+                    kind: rec_fault,
+                    under: None,
+                });
+                let _ = recover_intents(&disk2, &st.clock(), &store2, &ctx2).await;
+                st.disarm();
+                drop(store2);
+            }
+
+            // Restart #2: CLEAN recovery (twice for idempotency)!
+            let disk3 = st.restart();
+            let store3 = Store::open(
+                Path::new(DB_PATH),
+                disk3.db_backend(),
+                Role::Outpost,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("round {round} (seed {seed}): reopen failed: {e:?}"));
+            let alloc3 = StageAllocator::new();
+            let ctx3 = make_ctx(beh, &ignores, &machine, &alloc3, None);
+            recover_intents(&disk3, &st.clock(), &store3, &ctx3)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("round {round} (seed {seed}): clean recovery failed: {e:?}")
+                });
+            let rep_idem = recover_intents(&disk3, &st.clock(), &store3, &ctx3)
+                .await
+                .unwrap();
+            assert_eq!(rep_idem.intents_completed, 0);
+            assert_eq!(rep_idem.intents_cleared, 0);
+            assert_eq!(rep_idem.orphans_removed, 0);
+            store3.close().await.unwrap();
+
+            // Immediate POWER LOSS right after clean recovery!
+            st.arm(Fault {
+                after: 0,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                under: None,
+            });
+            let _ = disk3.make_dir(Path::new("/folder/.attn/probe")).await;
+            st.disarm();
+
+            // Restart #3: verify EVERY invariant!
+            let disk4 = st.restart();
+            let clock4 = st.clock();
+            let cancel4 = CancellationToken::new();
+            let store4 = Store::open(
+                Path::new(DB_PATH),
+                disk4.db_backend(),
+                Role::Outpost,
+                cancel4.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                store4.list_intents().await.unwrap().is_empty(),
+                "round {round}: intents left after recovery + power loss"
+            );
+            assert!(
+                st.tree(Path::new(STAGE), &[]).is_empty(),
+                "round {round}: stage not empty after recovery + power loss"
+            );
+            for ro in &ro_dirs {
+                let p = Path::new(FOLDER).join(ro);
+                if let Ok(m) = disk4.lstat(&p).await
+                    && m.file_type == attnsync_disk::FileType::Dir
+                {
+                    assert!(
+                        !m.owner_writable,
+                        "round {round} (seed {seed}): RO dir {ro} left writable!"
+                    );
+                }
+            }
+            let folder_tree = st.tree(Path::new(FOLDER), &[".attn"]);
+            for body in &ledger {
+                assert!(
+                    content_survives_anywhere(&st, body),
+                    "round {round} (seed {seed}, op={op_choice}, ua={user_action}, apfs={apfs}, cross={cross_fs}, reuse={reuse_inodes}): LOST {:?}",
+                    String::from_utf8_lossy(body)
+                );
+                // Only the content the op expected may be in the trash alone.
+                // Anything else is a change the user made: it stays in the folder.
+                let op_expected = (op_choice <= 2 || op_choice == 5)
+                    && !stale
+                    && initial_files
+                        .iter()
+                        .any(|(p, b)| *p == target_rel && *b == body.as_slice());
+                assert!(
+                    op_expected || tree_contains_file_bytes(&folder_tree, body),
+                    "round {round} (seed {seed}, op={op_choice}, ua={user_action}, stale={stale}): {:?} is only in the trash",
+                    String::from_utf8_lossy(body)
+                );
+            }
+
+            // Scan after recovery + power loss matches disk 100% (except 0o000 unreadable files).
+            let scan_opts4 = ScanOptions {
+                root: Path::new(FOLDER),
+                marker_abs: Path::new(MARKER),
+                fs_behavior: beh,
+                ignores: &ignores,
+                cancel: &cancel4,
+            };
+            let srep = scan_full(&disk4, &clock4, &store4, &scan_opts4)
+                .await
+                .unwrap();
+            // Unreadable files and names that differ only by case are errors the
+            // scan reports, and it leaves their rows alone.
+            if srep.unreadable_paths.is_empty() && srep.name_errors.is_empty() {
+                assert_store_matches_disk(&st, &store4, &ignores, beh).await;
+            }
+            store4.close().await.unwrap();
+        });
+    }
 }

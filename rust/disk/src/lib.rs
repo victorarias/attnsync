@@ -17,10 +17,13 @@
 //! Callers must cancel cooperatively and reconcile state from disk/intents on
 //! recovery.
 
+mod entry;
 mod ignore;
 mod real;
 mod recover;
 mod scan;
+mod settle;
+mod stage;
 mod swap;
 mod trash;
 
@@ -33,17 +36,20 @@ use std::time::SystemTime;
 
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
-pub use recover::{RecoveryReport, recover_intents};
+pub use recover::{RecoveryReport, recover_intents, settle_pending};
 pub use scan::{
     NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport, check_folder_health,
     scan_full, scan_scoped,
 };
+pub use stage::{StageAllocator, StageWriter, StagedContent, StagedFile, check_free_space};
 pub use swap::{
-    ApplyMeta, CrashPoint, StageAllocator, StageWriter, StagedContent, StagedFile, SwapContext,
-    SwapError, SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete,
-    apply_delete_dir, apply_rename_case, apply_replace, check_free_space,
+    ApplyMeta, CrashPoint, SwapContext, SwapError, SwapHook, SwapOutcome, apply_create,
+    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
 };
-pub use trash::{DEFAULT_TRASH_MAX_AGE, TrashConfig, move_to_trash, prune_trash};
+pub use trash::{
+    DEFAULT_TRASH_MAX_AGE, TrashConfig, fallback_trash_dir, move_to_trash, prune_folder_trash,
+    prune_trash,
+};
 
 /// Returns the standardized `ELOOP` error used by [`Disk`] implementations
 /// when a path traverses or lands on a symlink.

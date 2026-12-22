@@ -57,6 +57,7 @@ CREATE TABLE intents (
     stage_path       TEXT NOT NULL,
     stage_inode      INTEGER NOT NULL DEFAULT 0,
     parent_was_ro    INTEGER NOT NULL DEFAULT 0 CHECK (parent_was_ro IN (0, 1)),
+    target_was_ro    INTEGER NOT NULL DEFAULT 0 CHECK (target_was_ro IN (0, 1)),
     expected_kind    INTEGER CHECK (expected_kind IS NULL OR expected_kind IN (0, 1, 2)),
     expected_hash    BLOB,
     expected_target  TEXT,

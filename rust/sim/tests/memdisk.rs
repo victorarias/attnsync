@@ -739,3 +739,89 @@ fn a_power_loss_leaves_a_moved_folder_under_one_name() {
         assert!(!after.contains_key("s/x"), "{after:?}");
     });
 }
+
+#[test]
+fn cross_dir_rename_and_swap_are_atomic_across_power_loss() {
+    // 1. Cross-dir swap: syncing EITHER side commits BOTH sides atomically;
+    //    syncing NEITHER side undoes BOTH sides atomically.
+    for sync_side in [None, Some("/f/s"), Some("/f/t")] {
+        block_on(10, async move {
+            let (storage, disk) = fresh(&StorageConfig::default());
+            storage
+                .user_write(Path::new("/f/s/a"), b"AAA", false)
+                .unwrap();
+            storage
+                .user_write(Path::new("/f/t/b"), b"BBB", false)
+                .unwrap();
+            disk.swap(Path::new("/f/s/a"), Path::new("/f/t/b"))
+                .await
+                .unwrap();
+            if let Some(dir) = sync_side {
+                disk.sync_dir(Path::new(dir)).await.unwrap();
+            }
+            crash(&storage, &disk, true).await;
+            let after = tree(&storage);
+            if sync_side.is_some() {
+                assert_eq!(content(&storage, "s/a").as_deref(), Some(&b"BBB"[..]));
+                assert_eq!(content(&storage, "t/b").as_deref(), Some(&b"AAA"[..]));
+            } else {
+                assert_eq!(content(&storage, "s/a").as_deref(), Some(&b"AAA"[..]));
+                assert_eq!(content(&storage, "t/b").as_deref(), Some(&b"BBB"[..]));
+            }
+            assert_eq!(after.len(), 4); // s, t, s/a, t/b
+        });
+    }
+
+    // 2. Cross-dir rename: syncing source side ALSO makes destination durable
+    //    (rename never vanishes between two directories).
+    for sync_side in [None, Some("/f/s"), Some("/f/t")] {
+        block_on(11, async move {
+            let (storage, disk) = fresh(&StorageConfig::default());
+            storage.user_mkdir(Path::new("/f/t")).unwrap();
+            storage
+                .user_write(Path::new("/f/s/a"), b"MOVED", false)
+                .unwrap();
+            disk.rename_noreplace(Path::new("/f/s/a"), Path::new("/f/t/b"))
+                .await
+                .unwrap();
+            if let Some(dir) = sync_side {
+                disk.sync_dir(Path::new(dir)).await.unwrap();
+            }
+            crash(&storage, &disk, true).await;
+            if sync_side.is_some() {
+                assert!(content(&storage, "s/a").is_none());
+                assert_eq!(content(&storage, "t/b").as_deref(), Some(&b"MOVED"[..]));
+            } else {
+                assert_eq!(content(&storage, "s/a").as_deref(), Some(&b"MOVED"[..]));
+                assert!(content(&storage, "t/b").is_none());
+            }
+        });
+    }
+}
+
+#[test]
+fn reuse_inodes_mode_recycles_freed_inodes() {
+    block_on(12, async {
+        let cfg = StorageConfig {
+            reuse_inodes: true,
+            ..StorageConfig::default()
+        };
+        let (storage, disk) = fresh(&cfg);
+        storage.user_write(Path::new("/f/a"), b"1", false).unwrap();
+        let ino_a = disk.lstat(Path::new("/f/a")).await.unwrap().inode;
+
+        // While an open file handle holds `ino_a`, removing `/f/a` must NOT
+        // recycle `ino_a` yet.
+        let held = disk.open(Path::new("/f/a")).await.unwrap();
+        storage.user_remove(Path::new("/f/a")).unwrap();
+        storage.user_write(Path::new("/f/b"), b"2", false).unwrap();
+        let ino_b = disk.lstat(Path::new("/f/b")).await.unwrap().inode;
+        assert_ne!(ino_b, ino_a, "must not reuse inode while open fd exists");
+
+        // Dropping the open handle frees `ino_a`; next created file reuses it!
+        drop(held);
+        storage.user_write(Path::new("/f/c"), b"3", false).unwrap();
+        let ino_c = disk.lstat(Path::new("/f/c")).await.unwrap().inode;
+        assert_eq!(ino_c, ino_a, "expected freed inode to be reused");
+    });
+}

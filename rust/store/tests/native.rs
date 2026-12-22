@@ -148,8 +148,9 @@ async fn populate_fixture(db_path: &Path) {
         .await
         .unwrap();
 
-    // Complete one intent to seed the `accepted` table, then insert live
-    // Replace and Rename intents so all 6 tables in the fixture have representative rows.
+    // Complete one intent to seed the `accepted` table, then insert one live
+    // pending intent (at most one pending intent per folder) so all 6 tables
+    // in the fixture have representative rows.
     let done_id = store
         .insert_intent(NewIntent {
             op: IntentOp::Create,
@@ -159,6 +160,7 @@ async fn populate_fixture(db_path: &Path) {
             stage_path: "stage-done".into(),
             stage_inode: 555,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::File {
                 hash: hash_byte(0x33),
@@ -190,6 +192,7 @@ async fn populate_fixture(db_path: &Path) {
             stage_path: "stage-pending".into(),
             stage_inode: 0x9000_0000_0000_0001,
             parent_was_ro: true,
+            target_was_ro: false,
             expected: Some(EntryKind::File {
                 hash: hash_byte(0x11),
                 exec: true,
@@ -203,27 +206,6 @@ async fn populate_fixture(db_path: &Path) {
                 counter: 2,
             }),
             accepted: Some(("outpost-a".into(), 8)),
-            bump_counter: true,
-        })
-        .await
-        .unwrap();
-
-    store
-        .insert_intent(NewIntent {
-            op: IntentOp::Rename,
-            path: NfcPath::parse("notes/Case").unwrap(),
-            to_path: Some(NfcPath::parse("notes/CASE").unwrap()),
-            agreed_from: Some(NfcPath::parse("notes/case").unwrap()),
-            stage_path: String::new(),
-            stage_inode: 104,
-            parent_was_ro: false,
-            expected: None,
-            new_entry: None,
-            agreed_stamp: Some(AgreedStamp {
-                term: "term-alpha".into(),
-                counter: 3,
-            }),
-            accepted: Some(("outpost-a".into(), 9)),
             bump_counter: true,
         })
         .await
@@ -313,13 +295,14 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     assert_eq!(agreed[0].path.as_str(), "notes/café.md");
 
     let intents = store.list_intents().await.unwrap();
-    assert_eq!(intents.len(), 2);
+    assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].op, IntentOp::Replace);
     assert_eq!(intents[0].to_path, None);
     assert_eq!(intents[0].agreed_from, None);
     assert_eq!(intents[0].stage_path, "stage-pending");
     assert_eq!(intents[0].stage_inode, 0x9000_0000_0000_0001);
     assert!(intents[0].parent_was_ro);
+    assert!(!intents[0].target_was_ro);
     assert_eq!(
         intents[0].agreed_stamp,
         Some(AgreedStamp {
@@ -329,21 +312,6 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     );
     assert_eq!(intents[0].accepted, Some(("outpost-a".into(), 8)));
     assert!(intents[0].bump_counter);
-
-    assert_eq!(intents[1].op, IntentOp::Rename);
-    assert_eq!(intents[1].path.as_str(), "notes/Case");
-    assert_eq!(
-        intents[1].to_path.as_ref().map(NfcPath::as_str),
-        Some("notes/CASE")
-    );
-    assert_eq!(
-        intents[1].agreed_from.as_ref().map(NfcPath::as_str),
-        Some("notes/case")
-    );
-    assert_eq!(intents[1].stage_path, "");
-    assert_eq!(intents[1].stage_inode, 104);
-    assert_eq!(intents[1].accepted, Some(("outpost-a".into(), 9)));
-    assert!(intents[1].bump_counter);
 
     let accepted = store.list_accepted("outpost-a", &[7, 99]).await.unwrap();
     assert_eq!(accepted.len(), 1);
@@ -803,6 +771,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             stage_path: "st-block".into(),
             stage_inode: 7,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: None,
             agreed_stamp: None,
@@ -844,6 +813,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             stage_path: String::new(),
             stage_inode: 1,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::Folder),
             agreed_stamp: Some(AgreedStamp {
@@ -1026,6 +996,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             stage_path: "st-abort".into(),
             stage_inode: 11,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: None,
             agreed_stamp: None,
@@ -1052,6 +1023,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
                 stage_path: format!("st-{op_id}"),
                 stage_inode: op_id,
                 parent_was_ro: false,
+                target_was_ro: false,
                 expected: None,
                 new_entry: Some(EntryKind::File {
                     hash: hash_byte(op_id as u8),
@@ -1508,6 +1480,7 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
                 stage_path: String::new(),
                 stage_inode: 0,
                 parent_was_ro: false,
+                target_was_ro: false,
                 expected: None,
                 new_entry: None,
                 agreed_stamp: Some(AgreedStamp {
@@ -1632,6 +1605,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             stage_path: String::new(),
             stage_inode: 1,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::Folder),
             agreed_stamp: Some(AgreedStamp {
@@ -1644,17 +1618,18 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
         .await
         .unwrap();
 
-    // Finding #7: `insert_intent` refuses any intent overlapping a pending one
-    // (`a/f -> a/F` overlaps `a -> A`).
-    let overlap = store
+    // At most one pending intent per folder: `insert_intent` refuses ANY
+    // second intent (even on an unrelated path!) while one is pending.
+    let second = store
         .insert_intent(NewIntent {
-            op: IntentOp::Rename,
-            path: NfcPath::parse("a/f").unwrap(),
-            to_path: Some(NfcPath::parse("a/F").unwrap()),
+            op: IntentOp::Create,
+            path: NfcPath::parse("unrelated.md").unwrap(),
+            to_path: None,
             agreed_from: None,
-            stage_path: String::new(),
+            stage_path: "st-other".into(),
             stage_inode: 2,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: None,
             agreed_stamp: None,
@@ -1664,8 +1639,8 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
         .await
         .unwrap_err();
     assert!(
-        matches!(overlap, StoreError::InvalidArgument(_)),
-        "expected InvalidArgument for overlapping pending intent, got {overlap:?}"
+        matches!(second, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for second pending intent, got {second:?}"
     );
 
     // Finding #3: `switch_agreed_term` refuses in BOTH modes while any intent is pending.
@@ -1711,6 +1686,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             stage_path: "st-x".into(),
             stage_inode: 5,
             parent_was_ro: false,
+            target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::File {
                 hash: hash_byte(9),

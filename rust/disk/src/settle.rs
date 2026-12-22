@@ -1,0 +1,806 @@
+//! [`Env::settle`] ends a noted change, live or after a crash. It is the only
+//! code that looks at the stage and the target, decides where each content
+//! belongs, moves it there and commits.
+//!
+//! - It makes both folders durable before it decides anything. A decision about
+//!   names that a power loss can still undo would be about another disk.
+//! - What was at a user's path is moved, never unlinked: back to its path, to a
+//!   conflict copy, or to the trash. Only what equals the expected old content
+//!   or the new content goes to the trash. An inode number proves nothing about
+//!   content: it can be edited in place, and ext4 reuses numbers.
+//! - After a crash an op is accepted only if the target shows that it happened.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use attnsync_clock::Clock;
+use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path, conflict_original_path};
+use attnsync_store::{
+    AgreedRow, EntryKind, Intent, IntentCompletion, IntentOp, NfcPath, PathRow, Store,
+};
+
+use crate::entry::{
+    EntryState, build_path_row, classify_entry, entry_meta_with_exact_spelling, folder_meta,
+    is_exists_or_is_dir, is_missing_or_not_dir, join_rel_to_root, parent_of_target,
+    racy_synthetic_row, read_entry_kind,
+};
+use crate::swap::{CrashPoint, SwapContext, SwapError, SwapOutcome};
+use crate::trash::{fallback_trash_dir, move_to_trash, trash_parent_for};
+use crate::{Disk, FileType, is_special_file_error};
+
+/// Receipt: the Notebook has ~35,000 files; the same tripwire as
+/// `attnsync_kernel::conflict::MAX_CONFLICT_ATTEMPTS`.
+const MAX_CONFLICT_PLACE_ATTEMPTS: usize = 100_000;
+
+/// Each retry needs another program to save at this very path between two
+/// calls, so 64 in a row is a program in a loop and not a person.
+const MAX_SWAP_BACK_ATTEMPTS: usize = 64;
+
+/// What the caller of [`Env::settle`] knows about the op's one change.
+pub(crate) enum Change {
+    /// The call succeeded.
+    Made,
+    /// The call was refused and changed nothing. The apply returns the outcome.
+    NotMade(SwapOutcome),
+    /// The engine died, or the call failed in a way that says nothing.
+    Unknown,
+}
+
+impl Change {
+    fn refusal(self, otherwise: SwapOutcome) -> SwapOutcome {
+        match self {
+            Change::NotMade(outcome) => outcome,
+            Change::Made | Change::Unknown => otherwise,
+        }
+    }
+}
+
+pub(crate) struct Settled {
+    /// The op is recorded as done. Otherwise its note is cleared and nothing
+    /// is recorded.
+    pub(crate) completed: bool,
+    pub(crate) outcome: SwapOutcome,
+}
+
+/// Where the content that was in the stage went.
+enum Displaced {
+    /// To the trash, or there was none.
+    Expected,
+    /// To a conflict copy, with its row if it could be read.
+    Conflict(Option<PathRow>),
+}
+
+pub(crate) struct Env<'a, D: Disk, C: Clock> {
+    pub(crate) disk: &'a D,
+    pub(crate) clock: &'a C,
+    pub(crate) store: &'a Store,
+    pub(crate) ctx: &'a SwapContext<'a>,
+}
+
+impl<D: Disk, C: Clock> Env<'_, D, C> {
+    pub(crate) async fn settle(
+        &self,
+        intent: &Intent,
+        change: Change,
+    ) -> Result<Settled, SwapError> {
+        // False if the parent is gone, is not a folder, or cannot be opened.
+        let parent_usable = self
+            .sync_folder(&parent_of_target(self.ctx.root, &intent.path))
+            .await?;
+        self.sync_folder(self.ctx.stage_dir).await?;
+        match intent.op {
+            IntentOp::Replace => self.settle_replace(intent, change, parent_usable).await,
+            IntentOp::Create => self.settle_create(intent, change, parent_usable).await,
+            IntentOp::Delete if intent.stage_path.is_empty() => {
+                self.settle_delete_dir(intent, change, parent_usable).await
+            }
+            IntentOp::Delete => self.settle_delete(intent, change, parent_usable).await,
+            IntentOp::Rename => self.settle_rename(intent, change, parent_usable).await,
+        }
+    }
+
+    async fn settle_replace(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+    ) -> Result<Settled, SwapError> {
+        let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+        let staged = classify_entry(self.disk, &stage_abs).await?;
+        if let EntryState::Dir { inode } = staged
+            && !self
+                .staged_folder_is_ours(intent, &change, &stage_abs, inode)
+                .await?
+        {
+            if parent_usable {
+                self.swap_back_folder(intent, &stage_abs).await?;
+            } else {
+                self.keep_as_conflict(&intent.path, &stage_abs, Some(&EntryKind::Folder))
+                    .await?;
+            }
+            return self.clear(intent, SwapOutcome::UnexpectedDir).await;
+        }
+        let displaced = self.dispose(intent, &stage_abs, staged).await?;
+        self.finish_upsert(
+            intent,
+            change,
+            parent_usable,
+            displaced,
+            SwapOutcome::TargetMissing,
+        )
+        .await
+    }
+
+    async fn settle_create(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+    ) -> Result<Settled, SwapError> {
+        if !intent.stage_path.is_empty() {
+            let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+            let staged = classify_entry(self.disk, &stage_abs).await?;
+            if !matches!(staged, EntryState::Absent) {
+                self.dispose(intent, &stage_abs, staged).await?;
+                return self
+                    .clear(intent, change.refusal(SwapOutcome::AlreadyExists))
+                    .await;
+            }
+        }
+        let refusal = if parent_usable {
+            SwapOutcome::AlreadyExists
+        } else {
+            SwapOutcome::TargetMissing
+        };
+        self.finish_upsert(intent, change, parent_usable, Displaced::Expected, refusal)
+            .await
+    }
+
+    async fn settle_delete(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+    ) -> Result<Settled, SwapError> {
+        let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+        let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+        let kind = match classify_entry(self.disk, &stage_abs).await? {
+            EntryState::Absent => {
+                self.sync_trash_parents(&intent.path).await?;
+                let target_exists = parent_usable && self.exists(&target_abs).await?;
+                if parent_usable && !target_exists && !matches!(change, Change::NotMade(_)) {
+                    return self.finish_delete(intent).await;
+                }
+                let refusal = if target_exists {
+                    SwapOutcome::TargetChanged {
+                        restored_as_conflict: None,
+                    }
+                } else {
+                    SwapOutcome::TargetMissing
+                };
+                return self.clear(intent, change.refusal(refusal)).await;
+            }
+            EntryState::Readable { kind } if intent.expected.as_ref() == Some(&kind) => {
+                self.trash(&stage_abs, &intent.path).await?;
+                return self.finish_delete(intent).await;
+            }
+            EntryState::Readable { kind } => Some(kind),
+            EntryState::Dir { .. } => Some(EntryKind::Folder),
+            EntryState::Unreadable => None,
+        };
+        // An edit beats a delete: put it back, or beside what is there now.
+        let restored_as_conflict =
+            if parent_usable && self.put_back(&stage_abs, &target_abs).await? {
+                None
+            } else {
+                self.keep_as_conflict(&intent.path, &stage_abs, kind.as_ref())
+                    .await?
+            };
+        self.clear(
+            intent,
+            SwapOutcome::TargetChanged {
+                restored_as_conflict,
+            },
+        )
+        .await
+    }
+
+    async fn settle_delete_dir(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+    ) -> Result<Settled, SwapError> {
+        let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+        if parent_usable && self.exists(&target_abs).await? {
+            self.restore_read_only(&target_abs, intent.target_was_ro)
+                .await?;
+            return self
+                .clear(intent, change.refusal(SwapOutcome::DirNotEmpty))
+                .await;
+        }
+        if !parent_usable || matches!(change, Change::NotMade(_)) {
+            return self
+                .clear(intent, change.refusal(SwapOutcome::TargetMissing))
+                .await;
+        }
+        self.finish_delete(intent).await
+    }
+
+    async fn settle_rename(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+    ) -> Result<Settled, SwapError> {
+        let to = intent.to_path.as_ref().ok_or_else(|| {
+            SwapError::InvalidArgument(format!("rename intent {} missing to_path", intent.id))
+        })?;
+        // Done when the old spelling is gone and the new one is there. A save
+        // that raced the rename gives the file another inode.
+        let done = parent_usable
+            && !matches!(change, Change::NotMade(_))
+            && match self.exact_meta(to).await? {
+                Some(m) => {
+                    m.inode == intent.stage_inode || self.exact_meta(&intent.path).await?.is_none()
+                }
+                None => false,
+            };
+        if !done {
+            return self
+                .clear(intent, change.refusal(SwapOutcome::TargetMissing))
+                .await;
+        }
+        self.restore_parent(intent).await?;
+        let counter = self
+            .store
+            .complete_rename_intent(intent.id, self.ctx.accepted_keep_last)
+            .await?;
+        Ok(Settled {
+            completed: true,
+            outcome: SwapOutcome::Applied { counter, row: None },
+        })
+    }
+
+    /// Ends a replace or create. It completes if the change was made or, when
+    /// nobody knows, if the target holds the new content or our inode.
+    async fn finish_upsert(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+        displaced: Displaced,
+        refusal: SwapOutcome,
+    ) -> Result<Settled, SwapError> {
+        let new_entry = intent.new_entry.as_ref().ok_or_else(|| {
+            SwapError::InvalidArgument(format!("intent {} has no new entry", intent.id))
+        })?;
+        let op_start = self.clock.now();
+        let meta = if parent_usable {
+            self.exact_meta(&intent.path).await?
+        } else {
+            None
+        };
+        let row = match &meta {
+            Some(meta) => {
+                let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+                match classify_entry(self.disk, &target_abs).await? {
+                    EntryState::Dir { .. } if *new_entry == EntryKind::Folder => true,
+                    EntryState::Readable { kind } => kind == *new_entry,
+                    _ => false,
+                }
+                .then(|| {
+                    build_path_row(
+                        &intent.path,
+                        new_entry.clone(),
+                        meta,
+                        op_start,
+                        self.clock.now(),
+                    )
+                })
+            }
+            None => None,
+        };
+        let happened = parent_usable
+            && match change {
+                Change::Made => true,
+                Change::NotMade(_) => false,
+                Change::Unknown => {
+                    row.is_some()
+                        || (intent.stage_inode != 0
+                            && meta.is_some_and(|m| m.inode == intent.stage_inode))
+                }
+            };
+        if !happened {
+            return self.clear(intent, change.refusal(refusal)).await;
+        }
+
+        let conflict_row = match &displaced {
+            Displaced::Conflict(row) => row.clone(),
+            Displaced::Expected => None,
+        };
+        // Someone may have saved over the new content already. The table still
+        // says what the engine put there, so that save is an edit on top of it.
+        let recorded = row
+            .clone()
+            .unwrap_or_else(|| racy_synthetic_row(&intent.path, new_entry.clone()));
+        let counter = self
+            .commit(
+                intent,
+                IntentCompletion {
+                    path_upserts: std::iter::once(recorded)
+                        .chain(conflict_row.clone())
+                        .collect(),
+                    path_deletes: Vec::new(),
+                    agreed_upserts: match intent.agreed_stamp {
+                        Some(_) => vec![AgreedRow {
+                            path: intent.path.clone(),
+                            kind: new_entry.clone(),
+                        }],
+                        None => Vec::new(),
+                    },
+                    agreed_deletes: Vec::new(),
+                    accepted_keep_last: self.ctx.accepted_keep_last,
+                },
+            )
+            .await?;
+        Ok(Settled {
+            completed: true,
+            outcome: match displaced {
+                Displaced::Conflict(_) => SwapOutcome::ReplacedWithConflict {
+                    counter,
+                    row,
+                    conflict_row,
+                },
+                Displaced::Expected => SwapOutcome::Applied { counter, row },
+            },
+        })
+    }
+
+    async fn finish_delete(&self, intent: &Intent) -> Result<Settled, SwapError> {
+        let counter = self
+            .commit(
+                intent,
+                IntentCompletion {
+                    path_upserts: Vec::new(),
+                    path_deletes: vec![intent.path.clone()],
+                    agreed_upserts: Vec::new(),
+                    agreed_deletes: match intent.agreed_stamp {
+                        Some(_) => vec![intent.path.clone()],
+                        None => Vec::new(),
+                    },
+                    accepted_keep_last: self.ctx.accepted_keep_last,
+                },
+            )
+            .await?;
+        Ok(Settled {
+            completed: true,
+            outcome: SwapOutcome::Applied { counter, row: None },
+        })
+    }
+
+    async fn commit(
+        &self,
+        intent: &Intent,
+        completion: IntentCompletion,
+    ) -> Result<u64, SwapError> {
+        self.restore_parent(intent).await?;
+        Ok(self.store.complete_intent(intent.id, completion).await?)
+    }
+
+    async fn clear(&self, intent: &Intent, outcome: SwapOutcome) -> Result<Settled, SwapError> {
+        self.restore_parent(intent).await?;
+        self.store.clear_intent(intent.id).await?;
+        Ok(Settled {
+            completed: false,
+            outcome,
+        })
+    }
+
+    /// Whether a folder in the stage is the empty one a replace staged. Else it
+    /// is a folder the user put at the target, which the swap took out.
+    async fn staged_folder_is_ours(
+        &self,
+        intent: &Intent,
+        change: &Change,
+        stage_abs: &Path,
+        inode: u64,
+    ) -> Result<bool, SwapError> {
+        Ok(match change {
+            Change::NotMade(_) => true,
+            Change::Made => false,
+            Change::Unknown => {
+                intent.new_entry == Some(EntryKind::Folder)
+                    && (inode == intent.stage_inode || {
+                        let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+                        folder_meta(self.disk, &target_abs).await?.is_none()
+                            && (self.disk.read_dir(stage_abs).await)
+                                .is_ok_and(|entries| entries.is_empty())
+                    })
+            }
+        })
+    }
+
+    /// Empties the stage. The new content and the expected old one go to the
+    /// trash, an empty folder of ours is removed, and anything else is
+    /// something the user wrote: it becomes a conflict copy.
+    async fn dispose(
+        &self,
+        intent: &Intent,
+        stage_abs: &Path,
+        staged: EntryState,
+    ) -> Result<Displaced, SwapError> {
+        let kind = match staged {
+            EntryState::Absent => {
+                self.sync_trash_parents(&intent.path).await?;
+                return Ok(Displaced::Expected);
+            }
+            EntryState::Readable { kind }
+                if intent.new_entry.as_ref() == Some(&kind)
+                    || intent.expected.as_ref() == Some(&kind) =>
+            {
+                self.trash(stage_abs, &intent.path).await?;
+                return Ok(Displaced::Expected);
+            }
+            EntryState::Dir { .. } => {
+                if intent.new_entry == Some(EntryKind::Folder) {
+                    match self.disk.remove_empty_dir(stage_abs).await {
+                        Ok(()) => {
+                            self.disk.sync_dir(self.ctx.stage_dir).await?;
+                            return Ok(Displaced::Expected);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                        Err(e) => return Err(SwapError::Io(e)),
+                    }
+                }
+                Some(EntryKind::Folder)
+            }
+            EntryState::Readable { kind } => Some(kind),
+            EntryState::Unreadable => None,
+        };
+        Ok(Displaced::Conflict(
+            self.keep_as_conflict(&intent.path, stage_abs, kind.as_ref())
+                .await?,
+        ))
+    }
+
+    /// Puts the user's folder back at the target. Whatever the target holds by
+    /// then goes where [`Self::dispose`] sends it. If the folder cannot go
+    /// back, it becomes a conflict copy.
+    async fn swap_back_folder(&self, intent: &Intent, stage_abs: &Path) -> Result<(), SwapError> {
+        self.fire(CrashPoint::AfterSwapBeforeSwapBack).await;
+        let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+        let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+        for _ in 0..MAX_SWAP_BACK_ATTEMPTS {
+            let target_is_ours = match classify_entry(self.disk, &target_abs).await? {
+                EntryState::Absent => {
+                    if self.put_back(stage_abs, &target_abs).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                EntryState::Readable { kind } if intent.new_entry.as_ref() == Some(&kind) => true,
+                EntryState::Readable { kind } => {
+                    self.keep_as_conflict(&intent.path, &target_abs, Some(&kind))
+                        .await?;
+                    false
+                }
+                EntryState::Dir { .. } => {
+                    let ours = intent.new_entry == Some(EntryKind::Folder)
+                        && self.disk.read_dir(&target_abs).await?.is_empty();
+                    if !ours {
+                        self.keep_as_conflict(&intent.path, &target_abs, Some(&EntryKind::Folder))
+                            .await?;
+                    }
+                    ours
+                }
+                EntryState::Unreadable => {
+                    self.keep_as_conflict(&intent.path, &target_abs, None)
+                        .await?;
+                    false
+                }
+            };
+            if !target_is_ours {
+                continue;
+            }
+            let lifted = self.lift_read_only(&parent_abs).await?;
+            let swapped = self.disk.swap(stage_abs, &target_abs).await;
+            self.restore_read_only(&parent_abs, lifted).await?;
+            match swapped {
+                Ok(()) => {}
+                Err(e) if is_missing_or_not_dir(&e) => continue,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+                Err(e) => return Err(SwapError::Io(e)),
+            }
+            self.disk.sync_dir(&parent_abs).await?;
+            self.disk.sync_dir(self.ctx.stage_dir).await?;
+            // Look at what came out: a save can land between the check above
+            // and the swap.
+            let staged = classify_entry(self.disk, stage_abs).await?;
+            self.dispose(intent, stage_abs, staged).await?;
+            return Ok(());
+        }
+        self.keep_as_conflict(&intent.path, stage_abs, Some(&EntryKind::Folder))
+            .await?;
+        Ok(())
+    }
+
+    /// Renames the stage entry to the target if nothing is there. False if
+    /// something is, or the parent is gone or does not allow it.
+    async fn put_back(&self, stage_abs: &Path, target_abs: &Path) -> Result<bool, SwapError> {
+        let parent_abs = target_abs.parent().unwrap_or(self.ctx.root);
+        let lifted = match self.lift_read_only(parent_abs).await {
+            Err(e) if is_permission_denied(&e) => return Ok(false),
+            lifted => lifted?,
+        };
+        let renamed = self.disk.rename_noreplace(stage_abs, target_abs).await;
+        self.restore_read_only(parent_abs, lifted).await?;
+        match renamed {
+            Ok(()) => {
+                self.disk.sync_dir(parent_abs).await?;
+                self.disk.sync_dir(self.ctx.stage_dir).await?;
+                Ok(true)
+            }
+            Err(e)
+                if is_exists_or_is_dir(&e)
+                    || is_missing_or_not_dir(&e)
+                    || e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(SwapError::Io(e)),
+        }
+    }
+
+    /// Moves `src_abs` to a free conflict-copy name beside `rel`, or in the
+    /// nearest ancestor that can take it. `kind` is `None` for an entry that
+    /// cannot be read. Returns the copy's row if it is known.
+    async fn keep_as_conflict(
+        &self,
+        rel: &NfcPath,
+        src_abs: &Path,
+        kind: Option<&EntryKind>,
+    ) -> Result<Option<PathRow>, SwapError> {
+        let mut dir_rel = rel.parent();
+        loop {
+            let (dir_abs, place) = match &dir_rel {
+                Some(p) => (
+                    join_rel_to_root(self.ctx.root, p),
+                    format!("{p}/{}", rel.file_name()),
+                ),
+                None => (self.ctx.root.to_path_buf(), rel.file_name().to_owned()),
+            };
+            if folder_meta(self.disk, &dir_abs).await?.is_some() {
+                let placed = match self.lift_read_only(&dir_abs).await {
+                    Ok(lifted) => {
+                        let placed = self
+                            .place_conflict(rel, &place, &dir_abs, src_abs, kind)
+                            .await;
+                        self.restore_read_only(&dir_abs, lifted).await?;
+                        placed
+                    }
+                    Err(e) => Err(e),
+                };
+                match placed {
+                    Err(e) if is_permission_denied(&e) && dir_rel.is_some() => {}
+                    placed => return placed,
+                }
+            }
+            match dir_rel {
+                Some(p) => dir_rel = p.parent(),
+                None => return Err(SwapError::FolderMissing(self.ctx.root.to_path_buf())),
+            }
+        }
+    }
+
+    async fn place_conflict(
+        &self,
+        original: &NfcPath,
+        place: &str,
+        dir_abs: &Path,
+        src_abs: &Path,
+        kind: Option<&EntryKind>,
+    ) -> Result<Option<PathRow>, SwapError> {
+        let invalid = |e: String| {
+            SwapError::InvalidArgument(format!("no conflict copy name for {original}: {e}"))
+        };
+        let place = RelPath::parse(place).map_err(|e| invalid(e.to_string()))?;
+        let short_hash = conflict_short_hash(kind, original);
+        // A copy of a conflict copy names the file both came from.
+        let copy_of = RelPath::parse(original.as_str())
+            .ok()
+            .and_then(|r| conflict_original_path(&r))
+            .and_then(|o| NfcPath::parse(o.as_str()).ok())
+            .unwrap_or_else(|| original.clone());
+        let mut tried: BTreeSet<RelPath> = BTreeSet::new();
+        for _ in 0..MAX_CONFLICT_PLACE_ATTEMPTS {
+            let candidate = self.conflict_name(&place, short_hash, &tried);
+            let copy_rel =
+                NfcPath::parse(candidate.as_str()).map_err(|e| invalid(e.to_string()))?;
+            let copy_abs = join_rel_to_root(self.ctx.root, &copy_rel);
+            let op_start = self.clock.now();
+            match self.disk.rename_noreplace(src_abs, &copy_abs).await {
+                Ok(()) => {
+                    self.disk.sync_dir(dir_abs).await?;
+                    if let Some(src_dir) = src_abs.parent().filter(|p| *p != dir_abs) {
+                        self.disk.sync_dir(src_dir).await?;
+                    }
+                }
+                Err(e) if is_exists_or_is_dir(&e) => {
+                    if !self.already_kept(&copy_rel, kind).await? {
+                        tried.insert(candidate);
+                        continue;
+                    }
+                    self.disk.sync_dir(dir_abs).await?;
+                    self.trash(src_abs, original).await?;
+                }
+                Err(e) => return Err(SwapError::Io(e)),
+            }
+            let Some(kind) = kind else {
+                return Ok(None);
+            };
+            let meta = self.disk.lstat(&copy_abs).await?;
+            let mut row =
+                build_path_row(&copy_rel, kind.clone(), &meta, op_start, self.clock.now());
+            row.original = Some(copy_of);
+            return Ok(Some(row));
+        }
+        Err(SwapError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("exhausted conflict copy names for {original}"),
+        )))
+    }
+
+    fn conflict_name(
+        &self,
+        place: &RelPath,
+        short_hash: [u8; 4],
+        tried: &BTreeSet<RelPath>,
+    ) -> RelPath {
+        let machine: &MachineTag = self.ctx.machine;
+        conflict_copy_path(place, machine, short_hash, |c| tried.contains(c))
+    }
+
+    /// Whether the copy at `copy_rel` already holds this file or symlink, by
+    /// content and exact spelling. A folder never counts.
+    async fn already_kept(
+        &self,
+        copy_rel: &NfcPath,
+        kind: Option<&EntryKind>,
+    ) -> Result<bool, SwapError> {
+        let Some(kind) = kind.filter(|k| **k != EntryKind::Folder) else {
+            return Ok(false);
+        };
+        let Some(meta) = self.exact_meta(copy_rel).await? else {
+            return Ok(false);
+        };
+        let copy_abs = join_rel_to_root(self.ctx.root, copy_rel);
+        Ok(read_entry_kind(self.disk, &copy_abs, &meta)
+            .await
+            .is_ok_and(|existing| existing == *kind))
+    }
+
+    pub(crate) async fn trash(&self, src_abs: &Path, rel: &NfcPath) -> Result<PathBuf, SwapError> {
+        Ok(move_to_trash(
+            self.disk,
+            src_abs,
+            rel,
+            self.ctx.trash_dir,
+            Some(&fallback_trash_dir(self.ctx.root)),
+            self.clock.now(),
+        )
+        .await?)
+    }
+
+    /// The stage is empty, so an earlier run may have moved its content to the
+    /// trash and died, or failed, before the sync. The intent must not end
+    /// before that rename is durable.
+    async fn sync_trash_parents(&self, rel: &NfcPath) -> Result<(), SwapError> {
+        self.sync_folder(&trash_parent_for(self.ctx.trash_dir, rel))
+            .await?;
+        self.sync_folder(&trash_parent_for(&fallback_trash_dir(self.ctx.root), rel))
+            .await?;
+        Ok(())
+    }
+
+    async fn exact_meta(&self, rel: &NfcPath) -> Result<Option<crate::Meta>, SwapError> {
+        entry_meta_with_exact_spelling(self.disk, self.ctx.root, rel, self.ctx.fs_behavior).await
+    }
+
+    async fn exists(&self, abs: &Path) -> Result<bool, SwapError> {
+        match self.disk.lstat(abs).await {
+            Ok(_) => Ok(true),
+            Err(e) if is_special_file_error(&e) => Ok(true),
+            Err(e) if is_missing_or_not_dir(&e) => Ok(false),
+            Err(e) => Err(SwapError::Io(e)),
+        }
+    }
+
+    /// Makes a folder's names durable. False if it is gone, is not a folder,
+    /// or cannot be opened.
+    async fn sync_folder(&self, abs: &Path) -> Result<bool, SwapError> {
+        if folder_meta(self.disk, abs).await?.is_none() {
+            return Ok(false);
+        }
+        match self.disk.sync_dir(abs).await {
+            Ok(()) => Ok(true),
+            Err(e) if is_missing_or_not_dir(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(false)
+            }
+            Err(e) => Err(SwapError::Io(e)),
+        }
+    }
+
+    /// Makes a folder writable for the engine. True if it was not.
+    async fn lift_read_only(&self, dir_abs: &Path) -> Result<bool, SwapError> {
+        match self.disk.lstat(dir_abs).await {
+            Ok(m) if m.file_type == FileType::Dir && !m.owner_writable => {
+                self.disk.set_writable(dir_abs, true).await?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) if is_missing_or_not_dir(&e) => Ok(false),
+            Err(e) => Err(SwapError::Io(e)),
+        }
+    }
+
+    async fn restore_parent(&self, intent: &Intent) -> Result<(), SwapError> {
+        self.restore_read_only(
+            &parent_of_target(self.ctx.root, &intent.path),
+            intent.parent_was_ro,
+        )
+        .await
+    }
+
+    async fn restore_read_only(&self, dir_abs: &Path, was_ro: bool) -> Result<(), SwapError> {
+        if !was_ro {
+            return Ok(());
+        }
+        let Some(meta) = folder_meta(self.disk, dir_abs).await? else {
+            return Ok(());
+        };
+        if meta.owner_writable {
+            match self.disk.set_writable(dir_abs, false).await {
+                Ok(()) => {}
+                Err(e) if is_missing_or_not_dir(&e) => return Ok(()),
+                Err(e) => return Err(SwapError::Io(e)),
+            }
+        }
+        self.sync_folder(dir_abs).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn fire(&self, point: CrashPoint) {
+        if let Some(hook) = self.ctx.hook {
+            hook.on_point(point).await;
+        }
+    }
+}
+
+fn is_permission_denied(err: &SwapError) -> bool {
+    matches!(err, SwapError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Eight hex digits that tell the copies of one file apart.
+fn conflict_short_hash(kind: Option<&EntryKind>, original: &NfcPath) -> [u8; 4] {
+    match kind {
+        Some(EntryKind::File { hash, .. }) => {
+            let b = hash.as_bytes();
+            [b[0], b[1], b[2], b[3]]
+        }
+        Some(EntryKind::Symlink { target }) => fnv1a_short_hash(b"S:", target.as_bytes()),
+        Some(EntryKind::Folder) => fnv1a_short_hash(b"D:", b""),
+        None => fnv1a_short_hash(b"U:", original.as_str().as_bytes()),
+    }
+}
+
+fn fnv1a_short_hash(tag: &[u8], payload: &[u8]) -> [u8; 4] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in tag.iter().chain(payload.iter()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let b = h.to_be_bytes();
+    [b[0], b[1], b[2], b[3]]
+}

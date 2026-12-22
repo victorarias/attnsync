@@ -99,6 +99,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     stage_path: "s1".into(),
                     stage_inode: 42,
                     parent_was_ro: false,
+                    target_was_ro: false,
                     expected: None,
                     new_entry: Some(EntryKind::File {
                         hash: hash_byte(3),
@@ -157,6 +158,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     stage_path: "s2".into(),
                     stage_inode: 0,
                     parent_was_ro: false,
+                    target_was_ro: false,
                     expected: None,
                     new_entry: None,
                     agreed_stamp: None,
@@ -301,17 +303,10 @@ fn vfs_opens_committed_schema_v1_fixture_loaded_into_memdisk() {
         assert_eq!(paths.len(), 4);
         assert_eq!(store.list_agreed().await.unwrap().len(), 1);
         let intents = store.list_intents().await.unwrap();
-        assert_eq!(intents.len(), 2);
+        assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].op, IntentOp::Replace);
-        assert_eq!(intents[1].op, IntentOp::Rename);
-        assert_eq!(
-            intents[1].to_path.as_ref().map(NfcPath::as_str),
-            Some("notes/CASE")
-        );
-        assert_eq!(
-            intents[1].agreed_from.as_ref().map(NfcPath::as_str),
-            Some("notes/case")
-        );
+        assert!(intents[0].parent_was_ro);
+        assert!(!intents[0].target_was_ro);
         assert_eq!(
             store.list_accepted("outpost-a", &[7]).await.unwrap().len(),
             1
@@ -350,6 +345,7 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
                     stage_path: "st1".into(),
                     stage_inode: 99,
                     parent_was_ro: false,
+                    target_was_ro: false,
                     expected: Some(EntryKind::File {
                         hash: hash_byte(1),
                         exec: false,
@@ -675,6 +671,7 @@ fn vfs_dropped_mutating_future_exercises_both_committed_and_uncommitted_from_see
                 stage_path: "s".into(),
                 stage_inode: 1,
                 parent_was_ro: false,
+                target_was_ro: false,
                 expected: None,
                 new_entry: None,
                 agreed_stamp: None,

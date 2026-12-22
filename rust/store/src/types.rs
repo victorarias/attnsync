@@ -350,6 +350,7 @@ pub struct NewIntent {
     /// Stage file inode (or source `from` inode for `IntentOp::Rename`).
     pub stage_inode: u64,
     pub parent_was_ro: bool,
+    pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
     /// Source prefix in `agreed` when `op == IntentOp::Rename` and `agreed`
@@ -370,6 +371,7 @@ pub struct Intent {
     pub stage_path: String,
     pub stage_inode: u64,
     pub parent_was_ro: bool,
+    pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
     pub agreed_from: Option<NfcPath>,

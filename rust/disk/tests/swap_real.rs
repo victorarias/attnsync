@@ -1,19 +1,20 @@
 #![expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "real-disk swap integration tests use tokio::test, RealClock, and real OS syscalls"
 )]
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::{Clock, RealClock};
 use attnsync_disk::{
-    ApplyMeta, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RealDisk, ScanOptions,
-    StageAllocator, StageWriter, StagedContent, SwapContext, SwapOutcome, apply_create,
-    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
-    prune_trash, recover_intents, scan_full,
+    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RealDisk,
+    ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext, SwapHook, SwapOutcome,
+    apply_create, apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case,
+    apply_replace, fallback_trash_dir, prune_folder_trash, prune_trash, recover_intents, scan_full,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_store::{
@@ -172,6 +173,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     // 3. Case-only rename inside RO parent works on both ext4/btrfs and APFS.
     let r_ren = apply_rename_case(
         &disk,
+        &clock,
         &store,
         &ctx,
         NfcPath::parse("ro/a.txt").unwrap(),
@@ -285,6 +287,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
                 exec: false,
             }),
             parent_was_ro: false,
+            target_was_ro: false,
             agreed_stamp: None,
             agreed_from: None,
             accepted: None,
@@ -364,6 +367,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     std::fs::write(root.join("junkdir/.DS_Store"), b"j").unwrap();
     let r_dd = apply_delete_dir(
         &disk,
+        &clock,
         &store,
         &ctx,
         NfcPath::parse("junkdir").unwrap(),
@@ -396,4 +400,172 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
 
     // Restore `ro` writable so TempDir cleans up cleanly.
     std::fs::set_permissions(root.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
+    let (_tmp, base) = temp_root();
+    let root = base.join("folder");
+    let attn_dir = root.join(".attn");
+    let stage_dir = attn_dir.join("stage");
+    let marker = attn_dir.join("marker");
+    let db_path = base.join("index.sqlite");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(&marker, b"marker").unwrap();
+
+    // On Linux, `/dev/shm` is a distinct tmpfs filesystem (`EXDEV` on rename),
+    // exercising the `<root>/.attn/trash` fallback + held-fd preservation!
+    // On macOS/other hosts, fall back to a same-FS trash dir so the held-fd and
+    // swap-back assertions still run everywhere.
+    let (_shm_tmp, trash_dir, is_cross_fs) = if Path::new("/dev/shm").is_dir() {
+        let t = TempDir::new_in("/dev/shm").unwrap();
+        let p = std::fs::canonicalize(t.path()).unwrap().join("trash");
+        (Some(t), p, true)
+    } else {
+        (None, base.join("trash"), false)
+    };
+
+    let disk = RealDisk::new();
+    let clock = RealClock;
+    let beh = disk.fs_behavior(&attn_dir).await.unwrap();
+    let ignores = IgnoreList::new(vec![IgnoreRule::new(".DS_Store", true)]);
+    let machine = MachineTag::parse("host").unwrap();
+    let alloc = StageAllocator::new();
+    let store = Store::open(
+        &db_path,
+        DbBackend::Native,
+        Role::Home,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // 1. Finding A on real disk: user writes child into engine's folder during
+    //    unexpected-dir swap-back window -> BOTH `keep.txt` AND `new.txt` survive!
+    let doc = root.join("doc.md");
+    std::fs::write(&doc, b"OLD").unwrap();
+    struct RealSwapBackHook(PathBuf);
+    impl SwapHook for RealSwapBackHook {
+        fn on_point(
+            &self,
+            point: CrashPoint,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            match point {
+                CrashPoint::BeforeSwap => {
+                    std::fs::remove_file(&self.0).unwrap();
+                    std::fs::create_dir(&self.0).unwrap();
+                    std::fs::write(self.0.join("keep.txt"), b"KEEP-REAL").unwrap();
+                }
+                CrashPoint::AfterSwapBeforeSwapBack => {
+                    std::fs::write(self.0.join("new.txt"), b"USER-NEW-REAL").unwrap();
+                }
+                _ => {}
+            }
+            Box::pin(async {})
+        }
+    }
+    let hook = RealSwapBackHook(doc.clone());
+    let ctx_hook = SwapContext {
+        root: &root,
+        stage_dir: &stage_dir,
+        marker_abs: &marker,
+        trash_dir: &trash_dir,
+        fs_behavior: beh,
+        ignores: &ignores,
+        machine: &machine,
+        stage_alloc: &alloc,
+        accepted_keep_last: 16,
+        hook: Some(&hook),
+    };
+    let r = apply_replace(
+        &disk,
+        &clock,
+        &store,
+        &ctx_hook,
+        NfcPath::parse("doc.md").unwrap(),
+        Some(EntryKind::File {
+            hash: blake3_hash(b"OLD"),
+            exec: false,
+        }),
+        StagedContent::Folder,
+        ApplyMeta::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, SwapOutcome::UnexpectedDir);
+    assert_eq!(std::fs::read(doc.join("keep.txt")).unwrap(), b"KEEP-REAL");
+    let has_new_child = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("doc.sync-conflict-")
+        })
+        .any(|e| std::fs::read(e.path().join("new.txt")).ok().as_deref() == Some(b"USER-NEW-REAL"));
+    assert!(
+        has_new_child,
+        "USER-NEW-REAL must be preserved in a conflict folder!"
+    );
+
+    // 2. Finding H on real disk: held open write fd + cross-FS trash (`EXDEV`)
+    //    renames original inode into `<root>/.attn/trash`, so subsequent writes
+    //    through the held fd land directly in the trashed file!
+    let held_path = root.join("held.txt");
+    std::fs::write(&held_path, b"BEFORE-APPLY").unwrap();
+    let held_fd = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&held_path)
+        .unwrap();
+    let ctx = SwapContext {
+        hook: None,
+        ..ctx_hook
+    };
+    let r2 = apply_replace(
+        &disk,
+        &clock,
+        &store,
+        &ctx,
+        NfcPath::parse("held.txt").unwrap(),
+        Some(EntryKind::File {
+            hash: blake3_hash(b"BEFORE-APPLY"),
+            exec: false,
+        }),
+        StagedContent::Bytes {
+            bytes: b"REMOTE-REPLACED".to_vec(),
+            hash: blake3_hash(b"REMOTE-REPLACED"),
+            exec: false,
+            mtime: clock.now(),
+        },
+        ApplyMeta::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(r2, SwapOutcome::Applied { .. }));
+    held_fd.set_len(0).unwrap();
+    held_fd.write_all_at(b"HELD-FD-AFTER-APPLY", 0).unwrap();
+    drop(held_fd);
+
+    let expected_trashed = if is_cross_fs {
+        fallback_trash_dir(&root).join("held.txt")
+    } else {
+        trash_dir.join("held.txt")
+    };
+    assert_eq!(
+        std::fs::read(&expected_trashed).unwrap(),
+        b"HELD-FD-AFTER-APPLY",
+        "rename-only trash (+ .attn/trash fallback on EXDEV) must preserve held-fd writes!"
+    );
+    let pruned = prune_folder_trash(
+        &disk,
+        &trash_dir,
+        &root,
+        clock.now() + Duration::from_secs(31 * 24 * 3600),
+        DEFAULT_TRASH_MAX_AGE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned, 1);
+
+    store.close().await.unwrap();
 }

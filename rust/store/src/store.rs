@@ -779,7 +779,7 @@ impl Store {
                         with_write_tx(conn, stop, rb, |tx| {
                             apply_agreed_stamp(tx, &stamp, stamp_counter_i64)?;
                             if af != to_owned {
-                                check_no_overlapping_intents(tx, &af, Some(&to_owned), None)?;
+                                check_no_pending_intents(tx, "rename path prefix")?;
                                 rename_agreed_in_tx(tx, &af, &to_owned)?;
                             }
                             read_counter(tx)
@@ -812,7 +812,7 @@ impl Store {
             // Check outside a write transaction when there is no agreed rename
             // so a zero-match call performs zero SQLite writes.
             if agreed_rename.is_none() {
-                check_no_overlapping_intents(conn, &from_owned, Some(&to_owned), None)?;
+                check_no_pending_intents(conn, "rename path prefix")?;
                 let matched: i64 = conn
                     .query_row(
                         "SELECT EXISTS(
@@ -830,8 +830,7 @@ impl Store {
             }
 
             with_write_tx(conn, stop, rb, |tx| {
-                let af_ref = agreed_rename.as_ref().map(|(af, _)| af);
-                check_no_overlapping_intents(tx, &from_owned, Some(&to_owned), af_ref)?;
+                check_no_pending_intents(tx, "rename path prefix")?;
                 let changed = rename_paths_in_tx(tx, &from_owned, &to_owned)?;
                 if let Some((af, stamp)) = &agreed_rename {
                     let c_i64 = stamp_counter_i64.expect("validated above");
@@ -943,25 +942,20 @@ impl Store {
                         )));
                     }
                 }
-                check_no_overlapping_intents(
-                    tx,
-                    &intent.path,
-                    intent.to_path.as_ref(),
-                    intent.agreed_from.as_ref(),
-                )?;
+                check_no_pending_intents(tx, "insert intent")?;
                 tx.execute(
                     "INSERT INTO intents (
-                        op, path, to_path, stage_path, stage_inode, parent_was_ro,
+                        op, path, to_path, stage_path, stage_inode, parent_was_ro, target_was_ro,
                         expected_kind, expected_hash, expected_target, expected_exec,
                         new_kind, new_hash, new_target, new_exec,
                         agreed_from, agreed_term, agreed_counter,
                         accepted_outpost, accepted_op_id, bump_counter
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17,
-                        ?18, ?19, ?20
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                        ?8, ?9, ?10, ?11,
+                        ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18,
+                        ?19, ?20, ?21
                      )",
                     params![
                         intent.op.as_str(),
@@ -970,6 +964,7 @@ impl Store {
                         intent.stage_path,
                         intent.stage_inode as i64,
                         i64::from(intent.parent_was_ro),
+                        i64::from(intent.target_was_ro),
                         exp_kind,
                         exp_hash,
                         exp_target,
@@ -997,7 +992,7 @@ impl Store {
         self.exec(false, |conn, _stop, _rb| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro,
+                    "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro, target_was_ro,
                             expected_kind, expected_hash, expected_target, expected_exec,
                             new_kind, new_hash, new_target, new_exec,
                             agreed_from, agreed_term, agreed_counter,
@@ -1226,7 +1221,7 @@ impl Store {
         let initial_i64 = u64_to_ordered_i64(initial_counter, "agreed_counter")?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_pending_intents(tx, "transition meta")?;
+                check_no_pending_intents(tx, "switch agreed term")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row(
                         "SELECT agreed_term, agreed_counter FROM meta WHERE id = 1",
@@ -1341,7 +1336,7 @@ impl Store {
         };
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_pending_intents(tx, "transition meta")?;
+                check_no_pending_intents(tx, "switch agreed term")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row("SELECT term, counter FROM meta WHERE id = 1", [], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -2330,20 +2325,21 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     let stage_path: String = r.get(4)?;
     let stage_inode_i: i64 = r.get(5)?;
     let parent_was_ro_i: i64 = r.get(6)?;
-    let exp_kind: Option<i64> = r.get(7)?;
-    let exp_hash: Option<Vec<u8>> = r.get(8)?;
-    let exp_target: Option<String> = r.get(9)?;
-    let exp_exec: Option<i64> = r.get(10)?;
-    let new_kind: Option<i64> = r.get(11)?;
-    let new_hash: Option<Vec<u8>> = r.get(12)?;
-    let new_target: Option<String> = r.get(13)?;
-    let new_exec: Option<i64> = r.get(14)?;
-    let agreed_from_s: Option<String> = r.get(15)?;
-    let agreed_term: Option<String> = r.get(16)?;
-    let agreed_counter_i: Option<i64> = r.get(17)?;
-    let acc_outpost: Option<String> = r.get(18)?;
-    let acc_op_id: Option<i64> = r.get(19)?;
-    let bump_counter_i: i64 = r.get(20)?;
+    let target_was_ro_i: i64 = r.get(7)?;
+    let exp_kind: Option<i64> = r.get(8)?;
+    let exp_hash: Option<Vec<u8>> = r.get(9)?;
+    let exp_target: Option<String> = r.get(10)?;
+    let exp_exec: Option<i64> = r.get(11)?;
+    let new_kind: Option<i64> = r.get(12)?;
+    let new_hash: Option<Vec<u8>> = r.get(13)?;
+    let new_target: Option<String> = r.get(14)?;
+    let new_exec: Option<i64> = r.get(15)?;
+    let agreed_from_s: Option<String> = r.get(16)?;
+    let agreed_term: Option<String> = r.get(17)?;
+    let agreed_counter_i: Option<i64> = r.get(18)?;
+    let acc_outpost: Option<String> = r.get(19)?;
+    let acc_op_id: Option<i64> = r.get(20)?;
+    let bump_counter_i: i64 = r.get(21)?;
 
     Ok((|| {
         let expected = match exp_kind {
@@ -2391,6 +2387,7 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             stage_path,
             stage_inode: stage_inode_i as u64,
             parent_was_ro: parent_was_ro_i != 0,
+            target_was_ro: target_was_ro_i != 0,
             expected,
             new_entry,
             agreed_from,
@@ -2455,10 +2452,6 @@ fn query_all_agreed(conn: &Connection) -> Result<Vec<AgreedRow>, StoreError> {
     collect_rows(rows)
 }
 
-fn paths_overlap(a: &NfcPath, b: &NfcPath) -> bool {
-    a == b || a.starts_with_dir(b) || b.starts_with_dir(a)
-}
-
 fn check_no_batch_overlap<'a>(
     upserts: impl Iterator<Item = &'a NfcPath>,
     deletes: &[NfcPath],
@@ -2493,7 +2486,7 @@ fn check_no_pending_intents(conn: &Connection, action: &str) -> Result<(), Store
 fn read_intent_by_id(conn: &Connection, id: i64) -> Result<Intent, StoreError> {
     let row = conn
         .query_row(
-            "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro,
+            "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro, target_was_ro,
                     expected_kind, expected_hash, expected_target, expected_exec,
                     new_kind, new_hash, new_target, new_exec,
                     agreed_from, agreed_term, agreed_counter,
@@ -2510,47 +2503,6 @@ fn read_intent_by_id(conn: &Connection, id: i64) -> Result<Intent, StoreError> {
             "intent {id} not found"
         ))),
     }
-}
-
-fn check_no_overlapping_intents(
-    conn: &Connection,
-    first: &NfcPath,
-    second: Option<&NfcPath>,
-    third: Option<&NfcPath>,
-) -> Result<(), StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT id, path, to_path, agreed_from FROM intents")
-        .map_err(map_sqlite_err)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(map_sqlite_err)?;
-    let check_against = |candidate: &NfcPath| {
-        paths_overlap(candidate, first)
-            || second.is_some_and(|s| paths_overlap(candidate, s))
-            || third.is_some_and(|t| paths_overlap(candidate, t))
-    };
-    for item in rows {
-        let (intent_id, p_s, to_opt, af_opt) = item.map_err(map_sqlite_err)?;
-        let p = parse_db_path(p_s)?;
-        let tp = to_opt.map(parse_db_path).transpose()?;
-        let afp = af_opt.map(parse_db_path).transpose()?;
-        if check_against(&p)
-            || tp.as_ref().is_some_and(check_against)
-            || afp.as_ref().is_some_and(check_against)
-        {
-            return Err(StoreError::InvalidArgument(format!(
-                "pending intent {intent_id} overlaps {first}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn apply_agreed_stamp(

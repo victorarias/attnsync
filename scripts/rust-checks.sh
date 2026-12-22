@@ -13,6 +13,42 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 case "$mode" in
 gate)
+	# On Linux, cross-check macOS #[cfg(target_os = "macos")] code when the
+	# rustup target is installed. Clippy never links, so tiny stub cc/ar
+	# scripts satisfy libsqlite3-sys's bundled build script in milliseconds
+	# without needing a macOS SDK, isolated in target/cross-clippy.
+	if [ "$(uname -s)" = "Linux" ] && command -v rustup >/dev/null 2>&1 \
+		&& rustup target list --installed | grep -qx 'aarch64-apple-darwin'; then
+		stub_dir="$(pwd)/target/cross-clippy/stub"
+		mkdir -p "$stub_dir"
+		cat > "$stub_dir/cc" << 'EOF'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	*) shift ;;
+	esac
+done
+[ -n "$out" ] && : > "$out"
+EOF
+		cat > "$stub_dir/ar" << 'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+	case "$a" in
+	*.a) : > "$a" ;;
+	esac
+done
+EOF
+		chmod +x "$stub_dir/cc" "$stub_dir/ar"
+		CC_aarch64_apple_darwin="$stub_dir/cc" \
+			AR_aarch64_apple_darwin="$stub_dir/ar" \
+			RUSTC_WRAPPER="" CC_WRAPPER="" \
+			cargo clippy --workspace --all-targets --locked \
+				--target aarch64-apple-darwin \
+				--target-dir target/cross-clippy \
+				-- -D warnings
+	fi
 	PROPTEST_CASES=${PROPTEST_CASES:-64} cargo test --workspace --locked
 	;;
 ci)

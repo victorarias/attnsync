@@ -2,19 +2,22 @@
 //!
 //! Works identically when the trash directory is on the same filesystem as the
 //! folder (atomic `rename_noreplace` fast path) and when it is on another
-//! filesystem (copy-sync-rename-remove with `.trash-tmp-*` staging and orphan
-//! cleanup on prune).
+//! filesystem (copy-sync-rename-remove with `.attnsync-trash-tmp-*` staging and
+//! orphan cleanup on prune).
 //!
 //! Key guarantees:
 //! - Never overwrites an existing trashed entry (`rename_noreplace` /
 //!   `make_symlink`, disambiguating collisions on `AlreadyExists` and
 //!   `IsADirectory` with `-<unix_secs>-<seq>` bounded to 255 UTF-8 bytes).
-//! - Always sets the trashed entry's `mtime = now` so old files get their full
-//!   30-day retention window (recreating symlinks so symlink `mtime = now` on
-//!   both same-FS and cross-FS, since `set_mtime` refuses symlinks with `ELOOP`).
+//! - Always sets the trashed entry's `mtime = now` so old files and symlinks
+//!   get their full 30-day retention window.
 //! - Moves aside blocking file/symlink ancestors inside `trash_dir` before
 //!   creating subdirectories.
 //! - Never follows symlinks.
+//! - [`prune_trash`] must be serialized with [`move_to_trash`] on the same
+//!   `trash_dir` (enforced by `LocalFolder`'s single actor), so any leftover
+//!   `.attnsync-trash-tmp-*` file seen during `prune_trash` is an orphan from a
+//!   crashed cross-FS move.
 
 use std::ffi::OsString;
 use std::io;
@@ -33,11 +36,17 @@ pub const DEFAULT_TRASH_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// measured `READ_CHUNK` (128 KiB).
 const COPY_CHUNK: usize = crate::real::READ_CHUNK;
 
-/// Prefix for temporary files created during cross-filesystem trash copies.
-const TRASH_TMP_PREFIX: &str = ".trash-tmp-";
+/// Engine-reserved prefix for temporary files created during cross-filesystem
+/// trash copies (distinct from ordinary user files).
+const TRASH_TMP_PREFIX: &str = ".attnsync-trash-tmp-";
 
 /// Tripwire for disambiguation suffix attempts inside one directory.
-const MAX_DISAMBIG_ATTEMPTS: u64 = 10_000;
+///
+/// Receipt: the entire Notebook holds ~35,000 files (`attnsync-design-v6.md`);
+/// 100,000 attempts (~3× the entire Notebook colliding on a single filename in
+/// the same second) matches `attnsync_kernel::conflict::MAX_CONFLICT_ATTEMPTS`
+/// and is unreachable unless the disk layer is broken.
+const MAX_DISAMBIG_ATTEMPTS: u64 = 100_000;
 
 /// Configuration for a folder's trash directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +61,20 @@ impl TrashConfig {
             dir: dir.into(),
             max_age: DEFAULT_TRASH_MAX_AGE,
         }
+    }
+}
+
+/// Returns the expected parent directory inside `trash_dir` for `rel_path`.
+pub(crate) fn trash_parent_for(trash_dir: &Path, rel_path: &NfcPath) -> PathBuf {
+    match rel_path.parent() {
+        Some(p) => {
+            let mut out = trash_dir.to_path_buf();
+            for seg in p.as_str().split('/') {
+                out.push(seg);
+            }
+            out
+        }
+        None => trash_dir.to_path_buf(),
     }
 }
 
@@ -83,10 +106,12 @@ pub async fn move_to_trash<D: Disk>(
     let unix_secs = unix_secs_for_suffix(now);
 
     if meta.file_type == FileType::Symlink {
-        // Recreate the symlink in trash so its `mtime` is `now` on BOTH same-FS
-        // and cross-FS (POSIX `set_mtime` refuses symlinks with `ELOOP`).
+        // Recreate the symlink in trash (works uniformly for same-FS and
+        // cross-FS) and stamp `mtime = now` with `set_mtime` (no-follow) so it
+        // uses the caller's `now` clock consistently with regular files.
         let target = disk.read_link(src_abs).await?;
         let dst = place_symlink_in_trash(disk, &target, &dst_parent, leaf, unix_secs).await?;
+        disk.set_mtime(&dst, now).await?;
         disk.sync_dir(&dst_parent).await?;
         disk.remove_file(src_abs).await?;
         disk.sync_dir(src_parent).await?;
@@ -100,14 +125,18 @@ pub async fn move_to_trash<D: Disk>(
         let dst = dst_parent.join(&candidate_name);
         match disk.rename_noreplace(src_abs, &dst).await {
             Ok(()) => {
-                // Destination directory durable BEFORE updating mtime or
-                // syncing source directory removal.
+                // Destination directory durable BEFORE syncing source directory
+                // removal; also update & fsync `dst`'s inode metadata (`mtime`).
                 disk.sync_dir(&dst_parent).await?;
                 disk.set_mtime(&dst, now).await?;
-                if let Ok(mut f) = disk.open(&dst).await {
-                    let _ = f.sync().await;
+                match disk.open(&dst).await {
+                    Ok(mut f) => f.sync().await?,
+                    // A `0o000` / write-only file cannot be opened `O_RDONLY`,
+                    // so skip `f.sync()` only on `PermissionDenied`; propagate
+                    // every real I/O or crash error.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(e),
                 }
-                disk.sync_dir(&dst_parent).await?;
                 disk.sync_dir(src_parent).await?;
                 return Ok(dst);
             }
@@ -147,11 +176,12 @@ pub async fn move_to_trash<D: Disk>(
 }
 
 /// Deletes trashed files and symlinks older than `now - max_age`, sweeps
-/// orphaned `.trash-tmp-*` files from crashed cross-FS moves, and removes empty
-/// subdirectories beneath `trash_dir` (never removing `trash_dir` itself, never
-/// following symlinks).
+/// orphaned `.attnsync-trash-tmp-*` files from crashed cross-FS moves, and
+/// removes empty subdirectories beneath `trash_dir` (never removing `trash_dir`
+/// itself, never following symlinks).
 ///
-/// Returns the number of trashed files/symlinks deleted.
+/// Must be serialized with [`move_to_trash`] on the same `trash_dir`.
+/// Returns the number of expired trashed files/symlinks deleted.
 pub async fn prune_trash<D: Disk>(
     disk: &D,
     trash_dir: &Path,
@@ -164,13 +194,12 @@ pub async fn prune_trash<D: Disk>(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     }
-    prune_dir(disk, trash_dir, true, now, max_age).await
+    prune_dir(disk, trash_dir, now, max_age).await
 }
 
 fn prune_dir<'a, D: Disk>(
     disk: &'a D,
     dir: &'a Path,
-    is_root: bool,
     now: SystemTime,
     max_age: Duration,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, io::Error>> + Send + 'a>> {
@@ -189,7 +218,7 @@ fn prune_dir<'a, D: Disk>(
             let child_abs = dir.join(&entry.name);
             match entry.file_type {
                 FileType::Dir => {
-                    deleted += prune_dir(disk, &child_abs, false, now, max_age).await?;
+                    deleted += prune_dir(disk, &child_abs, now, max_age).await?;
                     // Try removing the subdirectory if it is now empty.
                     match disk.remove_empty_dir(&child_abs).await {
                         Ok(()) => {
@@ -200,12 +229,17 @@ fn prune_dir<'a, D: Disk>(
                                 e.kind(),
                                 io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
                             ) => {}
-                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                            if !lifted_dir && disk.set_writable(dir, true).await.is_ok() {
-                                lifted_dir = true;
-                                if disk.remove_empty_dir(&child_abs).await.is_ok() {
-                                    modified = true;
-                                }
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !lifted_dir => {
+                            disk.set_writable(dir, true).await?;
+                            lifted_dir = true;
+                            match disk.remove_empty_dir(&child_abs).await {
+                                Ok(()) => modified = true,
+                                Err(e2)
+                                    if matches!(
+                                        e2.kind(),
+                                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                                    ) => {}
+                                Err(e2) => return Err(e2),
                             }
                         }
                         Err(e) => return Err(e),
@@ -234,19 +268,20 @@ fn prune_dir<'a, D: Disk>(
                                 modified = true;
                             }
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                                if !lifted_dir && disk.set_writable(dir, true).await.is_ok() {
-                                    lifted_dir = true;
-                                    match disk.remove_file(&child_abs).await {
-                                        Ok(()) => {
-                                            if !is_tmp {
-                                                deleted += 1;
-                                            }
-                                            modified = true;
+                            Err(e)
+                                if e.kind() == io::ErrorKind::PermissionDenied && !lifted_dir =>
+                            {
+                                disk.set_writable(dir, true).await?;
+                                lifted_dir = true;
+                                match disk.remove_file(&child_abs).await {
+                                    Ok(()) => {
+                                        if !is_tmp {
+                                            deleted += 1;
                                         }
-                                        Err(e2) if e2.kind() == io::ErrorKind::NotFound => {}
-                                        Err(e2) => return Err(e2),
+                                        modified = true;
                                     }
+                                    Err(e2) if e2.kind() == io::ErrorKind::NotFound => {}
+                                    Err(e2) => return Err(e2),
                                 }
                             }
                             Err(e) => return Err(e),
@@ -256,7 +291,7 @@ fn prune_dir<'a, D: Disk>(
             }
         }
 
-        if modified || (is_root && lifted_dir) {
+        if modified || lifted_dir {
             disk.sync_dir(dir).await?;
         }
         Ok(deleted)
@@ -269,13 +304,16 @@ async fn ensure_trash_ancestors<D: Disk>(
     rel_path: &NfcPath,
     now: SystemTime,
 ) -> Result<PathBuf, io::Error> {
-    // Ensure `trash_dir` itself exists.
+    // Ensure `trash_dir` itself exists and its entry in its parent directory is
+    // durable (even if a warm-cache SIGKILL interrupted right after `make_dir`
+    // before `sync_dir(parent)`).
     match disk.lstat(trash_dir).await {
         Ok(m) if m.file_type == FileType::Dir => {
             if !m.owner_writable {
                 disk.set_writable(trash_dir, true).await?;
                 disk.sync_dir(trash_dir).await?;
             }
+            sync_trash_root_parent(disk, trash_dir).await?;
         }
         Ok(_) => {
             return Err(io::Error::new(
@@ -285,11 +323,7 @@ async fn ensure_trash_ancestors<D: Disk>(
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             disk.make_dir(trash_dir).await?;
-            if let Some(p) = trash_dir.parent()
-                && !p.as_os_str().is_empty()
-            {
-                let _ = disk.sync_dir(p).await;
-            }
+            sync_trash_root_parent(disk, trash_dir).await?;
         }
         Err(e) => return Err(e),
     }
@@ -310,9 +344,15 @@ async fn ensure_trash_ancestors<D: Disk>(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let m = disk.lstat(&cur).await?;
                 if m.file_type == FileType::Dir {
+                    // Sync `&parent` even on `AlreadyExists`: a prior warm-cache
+                    // SIGKILL between `make_dir(&cur)` and `sync_dir(&parent)`
+                    // leaves `cur` present in page cache but NOT durable in
+                    // `parent`, which would lose any file moved into `cur` on a
+                    // subsequent power loss.
+                    disk.sync_dir(&parent).await?;
                     if !m.owner_writable {
                         disk.set_writable(&cur, true).await?;
-                        disk.sync_dir(&parent).await?;
+                        disk.sync_dir(&cur).await?;
                     }
                 } else {
                     // Blocking file or symlink at ancestor path: move it aside
@@ -326,6 +366,22 @@ async fn ensure_trash_ancestors<D: Disk>(
         }
     }
     Ok(cur)
+}
+
+async fn sync_trash_root_parent<D: Disk>(disk: &D, trash_dir: &Path) -> Result<(), io::Error> {
+    if let Some(p) = trash_dir.parent()
+        && !p.as_os_str().is_empty()
+    {
+        match disk.sync_dir(p).await {
+            Ok(()) => {}
+            // System mount parents like `/tmp` or non-readable parents may
+            // return `PermissionDenied` on `sync_dir`; propagate all real I/O
+            // or crash errors.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn move_blocking_ancestor_aside<D: Disk>(

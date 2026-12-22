@@ -39,9 +39,9 @@ pub use scan::{
     scan_full, scan_scoped,
 };
 pub use swap::{
-    ApplyMeta, CrashPoint, StageWriter, StagedContent, StagedFile, SwapContext, SwapError,
-    SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
-    apply_rename_case, apply_replace, check_free_space,
+    ApplyMeta, CrashPoint, StageAllocator, StageWriter, StagedContent, StagedFile, SwapContext,
+    SwapError, SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete,
+    apply_delete_dir, apply_rename_case, apply_replace, check_free_space,
 };
 pub use trash::{DEFAULT_TRASH_MAX_AGE, TrashConfig, move_to_trash, prune_trash};
 

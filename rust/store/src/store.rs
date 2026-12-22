@@ -933,6 +933,16 @@ impl Store {
             let to_path = intent.to_path.as_ref().map(NfcPath::as_str);
 
             with_write_tx(conn, stop, rb, |tx| {
+                if let Some(term) = agreed_term {
+                    let cur_term: String = tx
+                        .query_row("SELECT agreed_term FROM meta WHERE id = 1", [], |r| r.get(0))
+                        .map_err(map_sqlite_err)?;
+                    if term != cur_term {
+                        return Err(StoreError::InvalidArgument(format!(
+                            "agreed_term mismatch on intent: got {term:?}, current is {cur_term:?} (call switch_agreed_term first)"
+                        )));
+                    }
+                }
                 check_no_overlapping_intents(
                     tx,
                     &intent.path,
@@ -1216,7 +1226,7 @@ impl Store {
         let initial_i64 = u64_to_ordered_i64(initial_counter, "agreed_counter")?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_pending_intents(tx, "switch agreed term")?;
+                check_no_pending_intents(tx, "transition meta")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row(
                         "SELECT agreed_term, agreed_counter FROM meta WHERE id = 1",
@@ -1331,7 +1341,7 @@ impl Store {
         };
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_pending_intents(tx, "switch agreed term")?;
+                check_no_pending_intents(tx, "transition meta")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row("SELECT term, counter FROM meta WHERE id = 1", [], |r| {
                         Ok((r.get(0)?, r.get(1)?))

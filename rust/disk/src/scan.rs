@@ -169,13 +169,13 @@ pub async fn scan_full<D: Disk, C: Clock>(
     check_folder_health(disk, opts.root, opts.marker_abs).await?;
 
     let scan_start = clock.now();
-    let (meta, existing_rows) = store.snapshot().await?;
+    let (_, existing_rows) = store.snapshot().await?;
     let existing: BTreeMap<NfcPath, PathRow> = existing_rows
         .into_iter()
         .map(|r| (r.path.clone(), r))
         .collect();
 
-    let mut acc = ScanAcc::new(scan_start, meta.counter, existing);
+    let mut acc = ScanAcc::new(scan_start, existing);
     walk_dir(disk, clock, opts, opts.root, None, 0, &mut acc).await?;
     commit_scan(disk, store, opts, acc).await
 }
@@ -221,7 +221,6 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
     }
 
     let scan_start = clock.now();
-    let initial_counter = store.meta().await?.counter;
 
     // Group active scopes by parent directory so each parent is read once and
     // sibling scopes share ancestor lookups cleanly.
@@ -272,7 +271,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
         }
     }
 
-    let mut acc = ScanAcc::new(scan_start, initial_counter, existing);
+    let mut acc = ScanAcc::new(scan_start, existing);
     // Mark every context ancestor immediately so Pass 2 can NEVER delete one.
     for a in &context_ancestors {
         acc.present_on_disk.insert(a.clone());
@@ -386,7 +385,6 @@ enum FoldSlot {
 
 struct ScanAcc {
     scan_start: SystemTime,
-    initial_counter: u64,
     existing: BTreeMap<NfcPath, PathRow>,
     present_on_disk: BTreeSet<NfcPath>,
     protected_prefixes: Vec<NfcPath>,
@@ -405,14 +403,9 @@ struct ScanAcc {
 }
 
 impl ScanAcc {
-    fn new(
-        scan_start: SystemTime,
-        initial_counter: u64,
-        existing: BTreeMap<NfcPath, PathRow>,
-    ) -> Self {
+    fn new(scan_start: SystemTime, existing: BTreeMap<NfcPath, PathRow>) -> Self {
         Self {
             scan_start,
-            initial_counter,
             existing,
             present_on_disk: BTreeSet::new(),
             protected_prefixes: Vec::new(),
@@ -1111,8 +1104,9 @@ async fn commit_scan<D: Disk>(
     let total_deletes = deletes.len();
 
     if total_upserts == 0 && total_deletes == 0 {
+        let counter = store.apply_scan_batch(vec![], vec![], false).await?;
         return Ok(ScanReport {
-            counter: acc.initial_counter,
+            counter,
             upserts: 0,
             deletes: 0,
             hashed_files: acc.hashed_files,

@@ -4,7 +4,7 @@
 //! The simulation runs on one thread. Work that goes on after its caller is
 //! dropped, and calls that overlap inside the disk, are tested on the real disk.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
@@ -14,15 +14,15 @@ use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
-    StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
+    ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, IgnoreRule,
+    LocalFolder, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_sim::{
     Fault, FaultKind, Item, MemDisk, Rng, SimClock, Storage, StorageConfig, Tree, block_on,
     for_each_seed,
 };
-use attnsync_store::{EntryKind, Hash, NfcPath, Role, Store};
+use attnsync_store::{AgreedStamp, AgreedTermMode, EntryKind, Hash, NfcPath, Role, Store};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -130,15 +130,28 @@ impl Machine {
     }
 
     /// The rows of a table that no folder has open.
-    async fn closed_table(&self) -> BTreeMap<String, EntryKind> {
-        let store = Store::open(
+    async fn closed_store(&self) -> Store {
+        Store::open(
             Path::new("/data/folder.sqlite"),
             self.st.disk().db_backend(),
             Role::Home,
             CancellationToken::new(),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The table as after a first sync with a peer, ready for [`agreed`].
+    async fn first_sync(&self) {
+        let store = self.closed_store().await;
+        let discard = AgreedTermMode::DiscardRows;
+        let term = store.switch_agreed_term("t".into(), 0, discard);
+        term.await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    async fn closed_table(&self) -> BTreeMap<String, EntryKind> {
+        let store = self.closed_store().await;
         assert!(store.list_intents().await.unwrap().is_empty());
         let (_, rows) = store.snapshot().await.unwrap();
         store.close().await.unwrap();
@@ -433,6 +446,52 @@ fn a_failed_table_write_stops_the_folder_with_an_error() {
         folder.close().await.unwrap();
         m.all_tasks_end().await;
     });
+}
+
+/// An apply fails, and so does settling it. The table cannot be trusted then: the
+/// folder stops with an error, and the next open settles the change.
+#[test]
+fn a_second_failure_stops_the_folder() {
+    let mut stopped = 0;
+    for after in 0..40 {
+        block_on(43, async {
+            let m = Machine::new(&StorageConfig::default(), 43);
+            m.write("a.md", b"old");
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let fail = |after| {
+                m.st.arm(Fault {
+                    after,
+                    kind: FaultKind::Fail,
+                    under: Some(FOLDER.into()),
+                });
+            };
+            fail(after);
+            let old = Some(file_kind(b"old"));
+            let new = bytes(b"new", &m.clock);
+            let first = folder
+                .apply_replace(path("a.md"), old, new, ApplyMeta::default())
+                .await;
+            if first.is_ok() {
+                return;
+            }
+            fail(0);
+            m.sleep(Duration::from_secs(1)).await;
+            m.st.disarm();
+            if matches!(&*folder.status().borrow(), FolderStatus::Stopped { .. }) {
+                stopped += 1;
+                assert!(folder.wait_scan_current().await.is_err());
+            } else {
+                folder.close().await.unwrap();
+            }
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+    assert!(stopped > 0);
 }
 
 /// The failed apply leaves its intent. The folder ends it by itself, before
@@ -1227,6 +1286,278 @@ fn a_change_in_a_folder_no_scan_has_seen_records_the_folder_too() {
     });
 }
 
+/// A change that the peer and this machine agree on from then on.
+fn agreed(counter: u64) -> ApplyMeta {
+    ApplyMeta {
+        agreed: Some(AgreedStamp {
+            term: "t".into(),
+            counter,
+        }),
+        ..ApplyMeta::default()
+    }
+}
+
+/// The other machines may not tell `Note.md` from `note.md`, so a peer's change
+/// never makes the one beside the other, also on a disk that could hold both.
+#[test]
+fn a_change_never_makes_two_names_that_differ_only_by_case() {
+    block_on(39, async {
+        let m = Machine::new(&StorageConfig::default(), 39);
+        m.write("d/Note.md", b"one");
+        m.write("Two.md", b"one");
+        m.write("TWO.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let before = m.tree();
+        let meta = ApplyMeta::default;
+        let new = bytes(b"two", &m.clock);
+        let taken = [
+            folder.apply_create(path("d/note.md"), new, meta()).await,
+            folder.apply_create_dir(path("D"), meta()).await,
+            folder
+                .apply_rename_case(path("Two.md"), path("two.md"), None, meta())
+                .await,
+        ];
+        let names = ["d/Note.md", "d", "TWO.md"];
+        for (done, name) in taken.iter().zip(names) {
+            let Ok(SwapOutcome::CaseConflict { existing }) = done else {
+                panic!("{name}: {done:?}");
+            };
+            assert_eq!(existing, name);
+        }
+        assert_eq!(m.tree(), before);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Someone deletes `note.md`, and before that is recorded the peer makes
+/// `Note.md` and renames it to `note.md`. The folder goes on, and opens again.
+#[test]
+fn a_case_rename_to_a_name_just_deleted_does_not_stop_the_folder() {
+    block_on(40, async {
+        let m = Machine::new(&StorageConfig::default(), 40);
+        m.first_sync().await;
+        let folder = m.open().await;
+        let old = bytes(b"one", &m.clock);
+        folder
+            .apply_create(path("note.md"), old, agreed(1))
+            .await
+            .unwrap();
+        m.remove("note.md");
+        let new = bytes(b"two", &m.clock);
+        folder
+            .apply_create(path("Note.md"), new, agreed(2))
+            .await
+            .unwrap();
+        let done = folder
+            .apply_rename_case(path("Note.md"), path("note.md"), None, agreed(3))
+            .await;
+        assert!(matches!(done, Ok(SwapOutcome::Applied { .. })), "{done:?}");
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        let folder = m.open().await;
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The same with a folder that had something in it. What was below the old name
+/// goes with it, and the others hear of that.
+#[test]
+fn a_case_rename_onto_a_folder_just_deleted_takes_its_rows_along() {
+    block_on(46, async {
+        let m = Machine::new(&StorageConfig::default(), 46);
+        m.write("d/y.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.remove("d/y.md");
+        m.st.user_remove_dir(Path::new("/folder/d")).unwrap();
+        let meta = ApplyMeta::default;
+        let made = folder.apply_create_dir(path("D"), meta()).await;
+        let Ok(SwapOutcome::Applied { counter, .. }) = made else {
+            panic!("{made:?}");
+        };
+        let before = counter;
+        let done = folder
+            .apply_rename_case(path("D"), path("d"), None, meta())
+            .await;
+        let Ok(SwapOutcome::Applied { counter, .. }) = done else {
+            panic!("{done:?}");
+        };
+        assert!(counter > before);
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A person changed only the case of a name, and the peer's rename changes it
+/// back. Both had agreed on the file under that name, and still do.
+#[test]
+fn a_case_rename_back_to_the_agreed_name_keeps_the_agreement() {
+    block_on(47, async {
+        let m = Machine::new(&StorageConfig::default(), 47);
+        m.first_sync().await;
+        let folder = m.open().await;
+        let new = bytes(b"one", &m.clock);
+        let made = folder.apply_create(path("note.md"), new, agreed(1)).await;
+        made.unwrap();
+        let root = Path::new(FOLDER);
+        let (lower, upper) = (root.join("note.md"), root.join("Note.md"));
+        m.st.disk().rename_noreplace(&lower, &upper).await.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        let done = folder
+            .apply_rename_case(path("Note.md"), path("note.md"), None, agreed(2))
+            .await;
+        assert!(matches!(done, Ok(SwapOutcome::Applied { .. })), "{done:?}");
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+
+        let store = m.closed_store().await;
+        let rows = store.list_agreed().await.unwrap();
+        store.close().await.unwrap();
+        let rows: Vec<_> = rows.iter().map(|r| (r.path.as_str(), &r.kind)).collect();
+        assert_eq!(rows, [("note.md", &file_kind(b"one"))]);
+    });
+}
+
+/// `Build` is ignored here, so no other machine has it, and the peer's `build`
+/// takes nothing away from it.
+#[test]
+fn an_ignored_name_does_not_refuse_one_that_differs_only_by_case() {
+    block_on(48, async {
+        let m = Machine::new(&StorageConfig::default(), 48);
+        m.write("Build/out.o", b"local");
+        let mut cfg = m.config(FOLDER);
+        cfg.ignores = IgnoreList::new(vec![IgnoreRule::new("Build", false)]);
+        let (disk, clock) = (m.st.disk(), m.clock.clone());
+        let folder = LocalFolder::open(disk, clock, cfg, &m.tracker, m.cancel.clone());
+        let folder = folder.await.unwrap();
+        let new = bytes(b"a script", &m.clock);
+        let done = folder
+            .apply_create(path("build"), new, ApplyMeta::default())
+            .await;
+        assert!(matches!(done, Ok(SwapOutcome::Applied { .. })), "{done:?}");
+        folder.wait_scan_current().await.unwrap();
+        let rows = table(&folder).await.unwrap();
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["build"]);
+        assert!(m.tree().contains_key("Build/out.o"));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The new folder gets the inode of the old one, and the watcher loses the
+/// event that says so. The id still tells them apart.
+#[test]
+fn another_folder_with_the_same_inode_stops_the_folder() {
+    block_on(41, async {
+        let cfg = StorageConfig {
+            reuse_inodes: true,
+            watch_capacity: 2,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 41);
+        m.write("a.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let rows = table(&folder).await.unwrap();
+        let root = Path::new(FOLDER);
+        let inode = async || m.st.disk().lstat(root).await.unwrap().inode;
+        let before = inode().await;
+        for name in ["a.md", ".attn/marker", ".attn/folder-id"] {
+            m.remove(name);
+        }
+        for dir in [
+            "/folder/.attn/stage",
+            "/folder/.attn/trash",
+            "/folder/.attn",
+            FOLDER,
+        ] {
+            let _ = m.st.user_remove_dir(Path::new(dir));
+        }
+        m.write(".attn/marker", b"m");
+        m.write("b.md", b"another folder's");
+        assert_eq!(inode().await, before, "the test needs the same inode");
+        let stopped = folder.wait_scan_current().await.unwrap_err();
+        assert!(stopped.to_string().contains("not the folder"), "{stopped}");
+        m.all_tasks_end().await;
+        assert_eq!(m.closed_table().await, rows);
+    });
+}
+
+/// `.attn` is deleted, the id with it. The user hears of the marker, not that this
+/// is another folder, because the advice for that is to delete the table.
+#[test]
+fn a_folder_without_its_marker_says_so_before_it_asks_for_the_id() {
+    block_on(44, async {
+        let m = Machine::new(&StorageConfig::default(), 44);
+        m.write("a.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.remove(".attn/folder-id");
+        m.remove(".attn/marker");
+        let stopped = folder.wait_scan_current().await.unwrap_err();
+        assert!(stopped.to_string().contains("marker missing"), "{stopped}");
+        m.all_tasks_end().await;
+    });
+}
+
+/// The id cannot be read for a while. The folder goes on, and still refuses
+/// another one that takes its name.
+#[test]
+fn an_id_that_cannot_be_read_does_not_stop_the_folder() {
+    block_on(45, async {
+        let m = Machine::new(&StorageConfig::default(), 45);
+        m.write("a.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let id = Path::new("/folder/.attn/folder-id");
+        m.st.user_set_mode(id, 0o000).unwrap();
+        assert!(m.st.disk().open(id).await.is_err());
+        m.write("b.md", b"two");
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+
+        m.st.user_set_mode(id, 0o600).unwrap();
+        m.remove(".attn/folder-id");
+        m.write(".attn/folder-id", b"0123456789abcdef0123456789abcdef");
+        m.write("c.md", b"three");
+        let stopped = folder.wait_scan_current().await.unwrap_err();
+        assert!(stopped.to_string().contains("not the folder"), "{stopped}");
+        m.all_tasks_end().await;
+    });
+}
+
+/// A change in a folder that its owner may not write in, but the group may.
+#[test]
+fn a_read_only_folder_keeps_the_write_bits_of_the_others() {
+    block_on(42, async {
+        let m = Machine::new(&StorageConfig::default(), 42);
+        m.write("ro/a.md", b"one");
+        let dir = Path::new("/folder/ro");
+        m.st.user_set_mode(dir, 0o575).unwrap();
+        let folder = m.open().await;
+        let new = bytes(b"two", &m.clock);
+        folder
+            .apply_replace(
+                path("ro/a.md"),
+                Some(file_kind(b"one")),
+                new,
+                ApplyMeta::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m.st.disk().lstat(dir).await.unwrap().mode, 0o575);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// One program appends to a log and another keeps making and removing files. They
 /// hold up nothing that a person does to other files,
 /// for the other machines or for a caller that waits.
@@ -1328,15 +1659,18 @@ fn a_move_shows_the_new_name_first_and_the_table_always_makes_sense() {
                 m.write("d", b"a file now");
                 m.sleep(Duration::from_secs(1)).await;
             };
+            let new_name_first = Cell::new(false);
             let watched = after_every_scan(&folder, |rows| {
                 assert_makes_sense(rows);
-                let named = rows.contains_key("a.md") || rows.contains_key("moved.md");
-                assert!(named, "{rows:?}");
+                let (old, new) = (rows.contains_key("a.md"), rows.contains_key("moved.md"));
+                assert!(old || new, "{rows:?}");
+                new_name_first.set(new_name_first.get() || (old && new));
             });
             tokio::select! {
                 () = person => {}
                 () = watched => panic!("the folder stopped"),
             }
+            assert!(new_name_first.get());
             assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
             folder.close().await.unwrap();
             m.all_tasks_end().await;

@@ -1032,7 +1032,7 @@ impl Disk for RealDisk {
                 chmod_nofollow(&path, |ft, cur| match (ft, writable) {
                     (NixFileType::RegularFile, true) => Ok(cur | 0o600),
                     (NixFileType::Directory, true) => Ok(cur | 0o200),
-                    (NixFileType::RegularFile | NixFileType::Directory, false) => Ok(cur & !0o222),
+                    (NixFileType::RegularFile | NixFileType::Directory, false) => Ok(cur & !0o200),
                     _ => Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "set_writable applies only to regular files and directories",

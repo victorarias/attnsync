@@ -425,6 +425,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     /// Waits until the table holds every change made before this call, deletes
     /// included. Later changes do not keep it waiting. A file that changes every
     /// time it is read does.
+    ///
+    /// Two kinds of change it cannot know of, because the system reports neither:
+    /// a write through an open `mmap`, and for each other hard link of a file, a
+    /// write through this one. The next scan of that name finds them, at the
+    /// latest the hourly one.
     pub async fn wait_scan_current(&self) -> Result<ScanCurrent, FolderError> {
         let (tx, rx) = oneshot::channel();
         self.send(Box::new(move |a| Box::pin(a.wait_current(tx))))
@@ -984,19 +989,30 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     }
 
     /// Runs before every scan, apply and use of the table. Refuses a folder that
-    /// is not the table's, then ends what a failed apply left. A second failure
+    /// is not the table's. The id says so, because a new folder can get the inode
+    /// of the one before it. Then ends what a failed apply left. A second failure
     /// in a row stops the folder.
     async fn ready(&mut self) -> Step {
         // Whoever uses a missing root says so.
         if let Ok(root) = self.disk.lstat(&self.place.root).await {
             let root = Some((root.device, root.inode));
-            if self.root != root {
-                let id = read_folder_id(&self.disk, &self.place.root).await?;
-                if id.as_ref() != Some(&self.place.id) {
+            match read_folder_id(&self.disk, &self.place.root).await {
+                Ok(id) if id.as_ref() == Some(&self.place.id) => {}
+                Ok(_) => {
+                    // Without its marker, the folder is gone or on its way. That
+                    // is what the user has to hear.
+                    let place = &self.place;
+                    check_folder_health(&self.disk, &place.root, &place.marker_abs).await?;
                     return Err(Stop::from(OtherFolder {
                         root: self.place.root.clone(),
                     }));
                 }
+                // A file that cannot be read just now does not make it another
+                // folder. The next use of the table tries again.
+                Err(_) if self.root == root => {}
+                Err(e) => return Err(e.into()),
+            }
+            if self.root != root {
                 self.root = root;
                 // The watch may follow the folder that was here before. A full
                 // scan gets a new one.

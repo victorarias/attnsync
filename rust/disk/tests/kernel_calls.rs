@@ -145,6 +145,11 @@ async fn rename_noreplace_never_overwrites_existing_file() {
     assert_eq!(read_file(&disk, &src).await, b"new");
     assert_eq!(read_file(&disk, &dst).await, b"existing");
 
+    // A new file never takes the place of one either.
+    let err = disk.create_new(&dst).await.err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(read_file(&disk, &dst).await, b"existing");
+
     disk.rename_noreplace(&src, &free).await.unwrap();
     assert_eq!(read_file(&disk, &free).await, b"new");
     assert_eq!(
@@ -229,6 +234,14 @@ async fn readonly_parent_and_zero_mode_file_can_be_lifted_and_restored() {
     write_file(&disk, &ro_dir.join("allowed"), b"ok").await;
     disk.set_writable(&ro_dir, false).await.unwrap();
     assert!(!disk.lstat(&ro_dir).await.unwrap().owner_writable);
+
+    // Only the owner's bit changes, not those of the group and others.
+    let bits = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(&ro_dir, bits(0o575)).unwrap();
+    disk.set_writable(&ro_dir, true).await.unwrap();
+    assert_eq!(disk.lstat(&ro_dir).await.unwrap().mode, 0o775);
+    disk.set_writable(&ro_dir, false).await.unwrap();
+    assert_eq!(disk.lstat(&ro_dir).await.unwrap().mode, 0o575);
 
     // Restore so TempDir cleanup succeeds.
     disk.set_writable(&ro_dir, true).await.unwrap();

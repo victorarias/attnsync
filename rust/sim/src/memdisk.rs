@@ -1957,7 +1957,7 @@ impl Disk for MemDisk {
                     Ok(())
                 }
                 (FileType::File | FileType::Dir, false) => {
-                    attr.mode &= !0o222;
+                    attr.mode &= !0o200;
                     Ok(())
                 }
                 (FileType::Symlink, _) => Err(symlink_error()),

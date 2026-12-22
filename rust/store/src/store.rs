@@ -1151,7 +1151,8 @@ impl Store {
     /// pointers), renames `agreed_from -> to_path` in `agreed` + stamps
     /// `agreed_counter` (`MAX`) when the stored intent carries `agreed_stamp`,
     /// records `accepted` when the stored intent carries `accepted`, and bumps
-    /// `counter` iff `intent.bump_counter` is true.
+    /// `counter` if `intent.bump_counter` is true or if it deleted rows that were
+    /// still at `to_path`.
     ///
     /// Every field (`from`, `to`, `agreed_from`, `agreed_stamp`, `accepted`,
     /// `bump_counter`) comes directly from the stored intent row; non-overlap
@@ -1184,6 +1185,9 @@ impl Store {
                 tx.execute("DELETE FROM intents WHERE id = ?1", [id])
                     .map_err(map_sqlite_err)?;
 
+                // The disk has made the rename, so a row at `to` is of an entry that
+                // was gone before, and that no scan has deleted yet.
+                let also_changed = clear_rename_target(tx, "paths", &from, &to)?;
                 rename_paths_in_tx(tx, &from, &to)?;
                 if let Some(ref stamp) = intent.agreed_stamp {
                     let c_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
@@ -1195,6 +1199,7 @@ impl Store {
                                 "invalid agreed rename prefix {af} -> {to}"
                             )));
                         }
+                        clear_rename_target(tx, "agreed", af, &to)?;
                         rename_agreed_in_tx(tx, af, &to)?;
                     }
                 }
@@ -1208,7 +1213,7 @@ impl Store {
                     upsert_accepted(tx, &accepted_op, accepted_keep_last)?;
                 }
                 stop.check()?;
-                if intent.bump_counter {
+                if intent.bump_counter || also_changed > 0 {
                     bump_meta_counter(tx)
                 } else {
                     read_counter(tx)
@@ -2650,6 +2655,30 @@ fn rename_paths_in_tx(
         )
         .map_err(map_sqlite_err)?;
     Ok(changed)
+}
+
+/// Deletes the rows at and below `to` in `table`, if a row at `from` is about to
+/// take their place. Returns how many it deleted.
+fn clear_rename_target(
+    tx: &Transaction<'_>,
+    table: &str,
+    from: &NfcPath,
+    to: &NfcPath,
+) -> Result<usize, StoreError> {
+    tx.execute(
+        &format!(
+            "DELETE FROM {table}
+             WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
+               AND EXISTS (SELECT 1 FROM {table} WHERE path = ?4)"
+        ),
+        [
+            to.as_str(),
+            &format!("{to}/"),
+            &format!("{to}0"),
+            from.as_str(),
+        ],
+    )
+    .map_err(map_sqlite_err)
 }
 
 fn rename_agreed_in_tx(

@@ -6,6 +6,7 @@
 //! A folder has at most one intent at a time, so applies run one by one, and
 //! never beside a scan. Staging may run in parallel.
 
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -265,7 +266,7 @@ pub async fn apply_create_dir<D: Disk, C: Clock>(
         store,
         ctx,
     };
-    let parent_was_ro = match env.check(&path).await? {
+    let parent_was_ro = match env.check_new_name(&path).await? {
         Ok(ro) => ro,
         Err(refused) => return Ok(refused),
     };
@@ -473,6 +474,9 @@ pub async fn apply_rename_case<D: Disk, C: Clock>(
     if leaf_nfc != from.file_name() {
         return Ok(SwapOutcome::CaseConflict { existing: leaf_nfc });
     }
+    if let Some(existing) = env.sibling_spelled_otherwise(&to, Some(&leaf)).await? {
+        return Ok(SwapOutcome::CaseConflict { existing });
+    }
     let from_abs = parent_abs.join(&leaf);
     let from_meta = match disk.lstat(&from_abs).await {
         Ok(m) => m,
@@ -553,6 +557,17 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             .ok_or(SwapOutcome::TargetMissing))
     }
 
+    /// [`Self::check`], and that the new name is free in every spelling.
+    async fn check_new_name(&self, path: &NfcPath) -> Result<Result<bool, SwapOutcome>, SwapError> {
+        let checked = self.check(path).await?;
+        if checked.is_ok()
+            && let Some(existing) = self.sibling_spelled_otherwise(path, None).await?
+        {
+            return Ok(Err(SwapOutcome::CaseConflict { existing }));
+        }
+        Ok(checked)
+    }
+
     /// [`Self::check`], then the content in the stage. A refusal sends a file
     /// that was staged before the call to the trash.
     async fn check_and_stage(
@@ -561,7 +576,12 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         content: StagedContent,
         target_must_exist: bool,
     ) -> Result<Result<(bool, PreparedStage), SwapOutcome>, SwapError> {
-        let refusal = match self.check(path).await {
+        let checked = if target_must_exist {
+            self.check(path).await
+        } else {
+            self.check_new_name(path).await
+        };
+        let refusal = match checked {
             Ok(Ok(parent_was_ro)) => {
                 let target_abs = join_rel_to_root(self.ctx.root, path);
                 match self.disk.lstat(&target_abs).await {
@@ -641,6 +661,43 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                 })
             }
         }
+    }
+
+    /// The entry beside `path` whose name differs from it only by case or Unicode
+    /// form. A disk that tells them apart would take both, but the other machines
+    /// could not. An ignored entry does not count: it never leaves this machine.
+    ///
+    /// `renamed` is the entry that is about to become `path`.
+    async fn sibling_spelled_otherwise(
+        &self,
+        path: &NfcPath,
+        renamed: Option<&OsStr>,
+    ) -> Result<Option<String>, SwapError> {
+        let key = attnsync_kernel::fold_key(path.file_name());
+        let same_entry = |name: &str| {
+            name == path.file_name()
+                || (!self.ctx.fs_behavior.normalization_sensitive
+                    && name.nfc().eq(path.file_name().chars()))
+        };
+        let parent_abs = parent_of_target(self.ctx.root, path);
+        let entries = match self.disk.read_dir(&parent_abs).await {
+            Ok(entries) => entries,
+            Err(e) if is_missing_or_not_dir(&e) => return Ok(None),
+            Err(e) => return Err(SwapError::Io(e)),
+        };
+        Ok(entries.iter().find_map(|entry| {
+            let name = entry.name.to_str()?;
+            let other = Some(entry.name.as_os_str()) != renamed && !same_entry(name);
+            if !other || attnsync_kernel::fold_key(name) != key {
+                return None;
+            }
+            let rel = match path.parent() {
+                Some(dir) => format!("{dir}/{name}"),
+                None => name.to_owned(),
+            };
+            let ignored = (self.ctx.ignores).is_ignored_path(&rel, self.ctx.fs_behavior);
+            (!ignored).then_some(rel)
+        }))
     }
 
     /// Why a create found its name taken.

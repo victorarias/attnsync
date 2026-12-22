@@ -2,8 +2,10 @@
 //! code that looks at the stage and the target, decides where each content
 //! belongs, moves it there and commits.
 //!
-//! - It makes both folders durable before it decides anything. A decision about
-//!   names that a power loss can still undo would be about another disk.
+//! - It makes the parent and the stage durable before it decides anything. That
+//!   covers a move into the trash too, because a rename is one transaction on
+//!   both folders. A decision about names that a power loss can still undo
+//!   would be about another disk.
 //! - What was at a user's path is moved, never unlinked: back to its path, to a
 //!   conflict copy, or to the trash. Only what equals the expected old content
 //!   or the new content goes to the trash. An inode number proves nothing about
@@ -26,8 +28,8 @@ use crate::entry::{
     racy_synthetic_row, read_entry_kind,
 };
 use crate::swap::{CrashPoint, SwapContext, SwapError, SwapOutcome};
-use crate::trash::{fallback_trash_dir, move_to_trash, trash_parent_for};
-use crate::{Disk, FileType, is_special_file_error};
+use crate::trash::{fallback_trash_dir, move_to_trash};
+use crate::{Disk, is_special_file_error};
 
 /// Receipt: the Notebook has ~35,000 files; the same tripwire as
 /// `attnsync_kernel::conflict::MAX_CONFLICT_ATTEMPTS`.
@@ -38,6 +40,10 @@ const MAX_CONFLICT_PLACE_ATTEMPTS: usize = 100_000;
 const MAX_SWAP_BACK_ATTEMPTS: usize = 64;
 
 /// What the caller of [`Env::settle`] knows about the op's one change.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one lives at a time, on the stack of its apply"
+)]
 pub(crate) enum Change {
     /// The call succeeded.
     Made,
@@ -116,7 +122,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             if parent_usable {
                 self.swap_back_folder(intent, &stage_abs).await?;
             } else {
-                self.keep_as_conflict(&intent.path, &stage_abs, Some(&EntryKind::Folder))
+                self.keep_as_conflict(intent, &stage_abs, Some(&EntryKind::Folder))
                     .await?;
             }
             return self.clear(intent, SwapOutcome::UnexpectedDir).await;
@@ -167,7 +173,6 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
         let kind = match classify_entry(self.disk, &stage_abs).await? {
             EntryState::Absent => {
-                self.sync_trash_parents(&intent.path).await?;
                 let target_exists = parent_usable && self.exists(&target_abs).await?;
                 if parent_usable && !target_exists && !matches!(change, Change::NotMade(_)) {
                     return self.finish_delete(intent).await;
@@ -190,13 +195,12 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             EntryState::Unreadable => None,
         };
         // An edit beats a delete: put it back, or beside what is there now.
-        let restored_as_conflict =
-            if parent_usable && self.put_back(&stage_abs, &target_abs).await? {
-                None
-            } else {
-                self.keep_as_conflict(&intent.path, &stage_abs, kind.as_ref())
-                    .await?
-            };
+        let restored_as_conflict = if parent_usable && self.put_back(intent, &stage_abs).await? {
+            None
+        } else {
+            self.keep_as_conflict(intent, &stage_abs, kind.as_ref())
+                .await?
+        };
         self.clear(
             intent,
             SwapOutcome::TargetChanged {
@@ -432,10 +436,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         staged: EntryState,
     ) -> Result<Displaced, SwapError> {
         let kind = match staged {
-            EntryState::Absent => {
-                self.sync_trash_parents(&intent.path).await?;
-                return Ok(Displaced::Expected);
-            }
+            EntryState::Absent => return Ok(Displaced::Expected),
             EntryState::Readable { kind }
                 if intent.new_entry.as_ref() == Some(&kind)
                     || intent.expected.as_ref() == Some(&kind) =>
@@ -460,7 +461,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             EntryState::Unreadable => None,
         };
         Ok(Displaced::Conflict(
-            self.keep_as_conflict(&intent.path, stage_abs, kind.as_ref())
+            self.keep_as_conflict(intent, stage_abs, kind.as_ref())
                 .await?,
         ))
     }
@@ -473,16 +474,19 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
         let parent_abs = parent_of_target(self.ctx.root, &intent.path);
         for _ in 0..MAX_SWAP_BACK_ATTEMPTS {
+            if !self.may_write_in(intent, &parent_abs).await? {
+                break;
+            }
             let target_is_ours = match classify_entry(self.disk, &target_abs).await? {
                 EntryState::Absent => {
-                    if self.put_back(stage_abs, &target_abs).await? {
+                    if self.put_back(intent, stage_abs).await? {
                         return Ok(());
                     }
                     continue;
                 }
                 EntryState::Readable { kind } if intent.new_entry.as_ref() == Some(&kind) => true,
                 EntryState::Readable { kind } => {
-                    self.keep_as_conflict(&intent.path, &target_abs, Some(&kind))
+                    self.keep_as_conflict(intent, &target_abs, Some(&kind))
                         .await?;
                     false
                 }
@@ -490,24 +494,21 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                     let ours = intent.new_entry == Some(EntryKind::Folder)
                         && self.disk.read_dir(&target_abs).await?.is_empty();
                     if !ours {
-                        self.keep_as_conflict(&intent.path, &target_abs, Some(&EntryKind::Folder))
+                        self.keep_as_conflict(intent, &target_abs, Some(&EntryKind::Folder))
                             .await?;
                     }
                     ours
                 }
                 EntryState::Unreadable => {
-                    self.keep_as_conflict(&intent.path, &target_abs, None)
-                        .await?;
+                    self.keep_as_conflict(intent, &target_abs, None).await?;
                     false
                 }
             };
             if !target_is_ours {
                 continue;
             }
-            let lifted = self.lift_read_only(&parent_abs).await?;
-            let swapped = self.disk.swap(stage_abs, &target_abs).await;
-            self.restore_read_only(&parent_abs, lifted).await?;
-            match swapped {
+            self.fire(CrashPoint::BeforeSwapBack).await;
+            match self.disk.swap(stage_abs, &target_abs).await {
                 Ok(()) => {}
                 Err(e) if is_missing_or_not_dir(&e) => continue,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
@@ -521,24 +522,22 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             self.dispose(intent, stage_abs, staged).await?;
             return Ok(());
         }
-        self.keep_as_conflict(&intent.path, stage_abs, Some(&EntryKind::Folder))
+        self.keep_as_conflict(intent, stage_abs, Some(&EntryKind::Folder))
             .await?;
         Ok(())
     }
 
     /// Renames the stage entry to the target if nothing is there. False if
     /// something is, or the parent is gone or does not allow it.
-    async fn put_back(&self, stage_abs: &Path, target_abs: &Path) -> Result<bool, SwapError> {
-        let parent_abs = target_abs.parent().unwrap_or(self.ctx.root);
-        let lifted = match self.lift_read_only(parent_abs).await {
-            Err(e) if is_permission_denied(&e) => return Ok(false),
-            lifted => lifted?,
-        };
-        let renamed = self.disk.rename_noreplace(stage_abs, target_abs).await;
-        self.restore_read_only(parent_abs, lifted).await?;
-        match renamed {
+    async fn put_back(&self, intent: &Intent, stage_abs: &Path) -> Result<bool, SwapError> {
+        let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+        if !self.may_write_in(intent, &parent_abs).await? {
+            return Ok(false);
+        }
+        let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+        match self.disk.rename_noreplace(stage_abs, &target_abs).await {
             Ok(()) => {
-                self.disk.sync_dir(parent_abs).await?;
+                self.disk.sync_dir(&parent_abs).await?;
                 self.disk.sync_dir(self.ctx.stage_dir).await?;
                 Ok(true)
             }
@@ -553,45 +552,43 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         }
     }
 
-    /// Moves `src_abs` to a free conflict-copy name beside `rel`, or in the
-    /// nearest ancestor that can take it. `kind` is `None` for an entry that
-    /// cannot be read. Returns the copy's row if it is known.
+    /// Moves `src_abs` to a free conflict-copy name beside the intent's path, or
+    /// in the nearest ancestor that can take it. `kind` is `None` for an entry
+    /// that cannot be read. Returns the copy's row if it is known.
     async fn keep_as_conflict(
         &self,
-        rel: &NfcPath,
+        intent: &Intent,
         src_abs: &Path,
         kind: Option<&EntryKind>,
     ) -> Result<Option<PathRow>, SwapError> {
+        let rel = &intent.path;
         let mut dir_rel = rel.parent();
-        loop {
-            let (dir_abs, place) = match &dir_rel {
-                Some(p) => (
-                    join_rel_to_root(self.ctx.root, p),
-                    format!("{p}/{}", rel.file_name()),
-                ),
-                None => (self.ctx.root.to_path_buf(), rel.file_name().to_owned()),
-            };
-            if folder_meta(self.disk, &dir_abs).await?.is_some() {
-                let placed = match self.lift_read_only(&dir_abs).await {
-                    Ok(lifted) => {
-                        let placed = self
-                            .place_conflict(rel, &place, &dir_abs, src_abs, kind)
-                            .await;
-                        self.restore_read_only(&dir_abs, lifted).await?;
-                        placed
-                    }
-                    Err(e) => Err(e),
-                };
-                match placed {
-                    Err(e) if is_permission_denied(&e) && dir_rel.is_some() => {}
+        while let Some(dir) = dir_rel {
+            let dir_abs = join_rel_to_root(self.ctx.root, &dir);
+            if self.may_write_in(intent, &dir_abs).await? {
+                let place = format!("{dir}/{}", rel.file_name());
+                match self
+                    .place_conflict(rel, &place, &dir_abs, src_abs, kind)
+                    .await
+                {
+                    Err(SwapError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => {}
                     placed => return placed,
                 }
             }
-            match dir_rel {
-                Some(p) => dir_rel = p.parent(),
-                None => return Err(SwapError::FolderMissing(self.ctx.root.to_path_buf())),
-            }
+            dir_rel = dir.parent();
         }
+        // The root is the last place there is, so a read-only root is lifted
+        // even if the intent does not say so.
+        let root = self.ctx.root;
+        let lift = !self.may_write_in(intent, root).await?;
+        if lift {
+            self.disk.set_writable(root, true).await?;
+        }
+        let placed = self
+            .place_conflict(rel, rel.file_name(), root, src_abs, kind)
+            .await;
+        self.restore_read_only(root, lift).await?;
+        placed
     }
 
     async fn place_conflict(
@@ -693,17 +690,6 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         .await?)
     }
 
-    /// The stage is empty, so an earlier run may have moved its content to the
-    /// trash and died, or failed, before the sync. The intent must not end
-    /// before that rename is durable.
-    async fn sync_trash_parents(&self, rel: &NfcPath) -> Result<(), SwapError> {
-        self.sync_folder(&trash_parent_for(self.ctx.trash_dir, rel))
-            .await?;
-        self.sync_folder(&trash_parent_for(&fallback_trash_dir(self.ctx.root), rel))
-            .await?;
-        Ok(())
-    }
-
     async fn exact_meta(&self, rel: &NfcPath) -> Result<Option<crate::Meta>, SwapError> {
         entry_meta_with_exact_spelling(self.disk, self.ctx.root, rel, self.ctx.fs_behavior).await
     }
@@ -732,15 +718,25 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         }
     }
 
-    /// Makes a folder writable for the engine. True if it was not.
-    async fn lift_read_only(&self, dir_abs: &Path) -> Result<bool, SwapError> {
-        match self.disk.lstat(dir_abs).await {
-            Ok(m) if m.file_type == FileType::Dir && !m.owner_writable => {
-                self.disk.set_writable(dir_abs, true).await?;
-                Ok(true)
+    /// Whether the engine may move entries in and out of `dir_abs`. It lifts a
+    /// read-only bit only if the intent notes it, because a crash would leave
+    /// any other one lifted for good. A folder the user made read-only since
+    /// stays so, and what belongs in it goes to an ancestor.
+    async fn may_write_in(&self, intent: &Intent, dir_abs: &Path) -> Result<bool, SwapError> {
+        let Some(meta) = folder_meta(self.disk, dir_abs).await? else {
+            return Ok(false);
+        };
+        if meta.owner_writable {
+            return Ok(true);
+        }
+        if !intent.parent_was_ro || dir_abs != parent_of_target(self.ctx.root, &intent.path) {
+            return Ok(false);
+        }
+        match self.disk.set_writable(dir_abs, true).await {
+            Ok(()) => Ok(true),
+            Err(e) if is_missing_or_not_dir(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(false)
             }
-            Ok(_) => Ok(false),
-            Err(e) if is_missing_or_not_dir(&e) => Ok(false),
             Err(e) => Err(SwapError::Io(e)),
         }
     }
@@ -776,10 +772,6 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             hook.on_point(point).await;
         }
     }
-}
-
-fn is_permission_denied(err: &SwapError) -> bool {
-    matches!(err, SwapError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Eight hex digits that tell the copies of one file apart.

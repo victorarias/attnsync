@@ -46,4 +46,4 @@ pub use memdisk::{
     Death, Fault, FaultKind, Fired, Item, MemDisk, MemFile, MemWatch, Storage, StorageConfig, Tree,
 };
 pub use rng::{Fnv, Rng};
-pub use seeds::{check, check_corpus, corpus_seeds, seeds};
+pub use seeds::{check, check_corpus, corpus_seeds, for_each_seed, seeds};

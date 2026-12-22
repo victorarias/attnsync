@@ -38,6 +38,13 @@ pub(crate) async fn classify_entry<D: Disk>(disk: &D, abs: &Path) -> Result<Entr
     match read_entry_kind(disk, abs, &meta).await {
         Ok(kind) => Ok(EntryState::Readable { kind }),
         Err(SwapError::Io(e)) if is_unreadable_err(&e) => Ok(EntryState::Unreadable),
+        // Someone removed or replaced it between the two calls, so what
+        // `lstat` saw is gone.
+        Err(SwapError::Io(e))
+            if is_missing_or_not_dir(&e) || e.kind() == io::ErrorKind::IsADirectory =>
+        {
+            Ok(EntryState::Absent)
+        }
         Err(e) => Err(e),
     }
 }

@@ -8,7 +8,7 @@
 //! - Every call applies at once to what is on disk now.
 //! - [`DiskFile::sync`] makes a file's content, executable bit and time
 //!   durable. [`Disk::sync_dir`] makes one folder's names durable. Nothing else
-//!   does. A cross-folder `rename` or `swap` is one atomic metadata transaction
+//!   does. A `rename` or `swap` is one atomic metadata transaction
 //!   (as on btrfs, ext4, XFS and APFS): syncing either side makes both sides
 //!   durable together, and a power loss before either side is synced undoes
 //!   both sides together.
@@ -233,8 +233,6 @@ struct Fs {
     reuse_inodes: bool,
     free_inodes: Vec<u64>,
     pending_atomic: Vec<PendingAtomic>,
-    /// Folder syncs so far, to order them.
-    syncs: u64,
 }
 
 #[derive(Clone)]
@@ -242,8 +240,6 @@ struct Inode {
     body: Body,
     attr: Attr,
     durable_attr: Attr,
-    /// A folder's place in the order of folder syncs; 0 if never synced.
-    synced: u64,
     /// Number of live open file handles referencing this inode.
     open_count: usize,
     /// Per byte of a file: a failed fsync dropped its write, so no later
@@ -344,7 +340,6 @@ impl Fs {
             },
             attr,
             durable_attr: attr,
-            synced: 0,
             open_count: 0,
             writeback_lost: Vec::new(),
         };
@@ -359,7 +354,6 @@ impl Fs {
             reuse_inodes: cfg.reuse_inodes,
             free_inodes: Vec::new(),
             pending_atomic: Vec::new(),
-            syncs: 0,
         }
     }
 
@@ -502,7 +496,6 @@ impl Fs {
                 body,
                 attr,
                 durable_attr: attr,
-                synced: 0,
                 open_count: 0,
                 writeback_lost: Vec::new(),
             },
@@ -542,7 +535,7 @@ impl Fs {
         }
     }
 
-    /// Commits every pending cross-directory rename/swap transitively touching
+    /// Commits every pending rename/swap transitively touching
     /// `dir` atomically to BOTH directories' `durable` maps in chronological
     /// order.
     fn flush_atomic_for(&mut self, dir: u64) {
@@ -610,6 +603,25 @@ impl Fs {
             }
         }
         self.pending_atomic = remaining;
+    }
+
+    /// A folder can be removed only once it is empty, so its removal from
+    /// `dir` is never durable without the renames that emptied it.
+    fn flush_removed_folders_of(&mut self, dir: u64) {
+        let Body::Dir { entries, durable } = &self.inode(dir).body else {
+            return;
+        };
+        let gone: Vec<u64> = durable
+            .iter()
+            .filter(|(key, (_, ino))| entries.get(*key).is_none_or(|(_, now)| now != ino))
+            .map(|(_, (_, ino))| *ino)
+            .filter(|ino| {
+                matches!(&self.inode(*ino).body, Body::Dir { entries, .. } if entries.is_empty())
+            })
+            .collect();
+        for ino in gone {
+            self.flush_atomic_for(ino);
+        }
     }
 
     fn touch(&mut self, ino: u64, now: SystemTime) {
@@ -966,18 +978,16 @@ impl State {
         let b_spelling = f.entries(db)?.get(&kb).expect("looked up").0.clone();
         f.entries_mut(da)?.get_mut(&ka).expect("looked up").1 = ib;
         f.entries_mut(db)?.get_mut(&kb).expect("looked up").1 = ia;
-        if da != db {
-            f.pending_atomic.push(PendingAtomic::Swap {
-                a_dir: da,
-                a_key: ka,
-                a_name: a_spelling,
-                a_new_ino: ib,
-                b_dir: db,
-                b_key: kb,
-                b_name: b_spelling,
-                b_new_ino: ia,
-            });
-        }
+        f.pending_atomic.push(PendingAtomic::Swap {
+            a_dir: da,
+            a_key: ka,
+            a_name: a_spelling,
+            a_new_ino: ib,
+            b_dir: db,
+            b_key: kb,
+            b_name: b_spelling,
+            b_new_ino: ia,
+        });
         f.touch_ctime(ia, now);
         f.touch_ctime(ib, now);
         f.touch(da, now);
@@ -1027,16 +1037,14 @@ impl State {
         let kt = f.key(nt);
         f.entries_mut(df)?.remove(&kf);
         f.entries_mut(dt)?.insert(kt.clone(), (nt.to_owned(), ino));
-        if df != dt {
-            f.pending_atomic.push(PendingAtomic::Rename {
-                from_dir: df,
-                from_key: kf,
-                to_dir: dt,
-                to_key: kt,
-                name: nt.to_owned(),
-                ino,
-            });
-        }
+        f.pending_atomic.push(PendingAtomic::Rename {
+            from_dir: df,
+            from_key: kf,
+            to_dir: dt,
+            to_key: kt,
+            name: nt.to_owned(),
+            ino,
+        });
         f.touch_ctime(ino, now);
         f.touch(df, now);
         f.touch(dt, now);
@@ -1094,8 +1102,16 @@ impl State {
                 ));
             }
             f.entries_mut(dir)?.remove(&kf);
-            f.entries_mut(dir)?.insert(kt, (nt.clone(), ino));
+            f.entries_mut(dir)?.insert(kt.clone(), (nt.clone(), ino));
         }
+        f.pending_atomic.push(PendingAtomic::Rename {
+            from_dir: dir,
+            from_key: kf,
+            to_dir: dir,
+            to_key: kt,
+            name: nt.clone(),
+            ino,
+        });
         f.touch_ctime(ino, now);
         f.touch(dir, now);
         self.emit(from);
@@ -1159,6 +1175,22 @@ impl State {
         Ok(())
     }
 
+    fn entry_is_durable(&self, path: &Path) -> io::Result<bool> {
+        let (fs, comps) = self.route(path)?;
+        let f = &self.fss[fs];
+        if comps.is_empty() {
+            return Ok(true); // the root of a filesystem
+        }
+        let (dir, name) = f.parent(&comps, path)?;
+        let key = f.key(name);
+        Ok(match &f.inode(dir).body {
+            Body::Dir { entries, durable } => {
+                entries.get(&key).map(|(_, ino)| ino) == durable.get(&key).map(|(_, ino)| ino)
+            }
+            _ => false,
+        })
+    }
+
     /// Makes durable the one entry at `path` in its folder, as it is now
     /// (present or gone), and nothing else in that folder. The workload's own
     /// writes use it, so they never make the engine's pending names durable.
@@ -1167,6 +1199,7 @@ impl State {
         let f = &mut self.fss[fs];
         let (dir, name) = f.parent(&comps, path)?;
         f.flush_atomic_for(dir);
+        f.flush_removed_folders_of(dir);
         let key = f.key(name);
         let Body::Dir { entries, durable } = &mut f.inode_mut(dir).body else {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
@@ -1184,14 +1217,12 @@ impl State {
         let f = &mut self.fss[fs];
         f.entries(ino)?;
         f.flush_atomic_for(ino);
-        f.syncs += 1;
-        let synced = f.syncs;
+        f.flush_removed_folders_of(ino);
         let inode = f.inode_mut(ino);
         if let Body::Dir { entries, durable } = &mut inode.body {
             *durable = entries.clone();
         }
         inode.durable_attr = inode.attr;
-        inode.synced = synced;
         f.reclaim_unreferenced_inodes();
         Ok(())
     }
@@ -1540,7 +1571,14 @@ impl Storage {
         for c in components(path)? {
             at.push(&c);
             match st.lstat(&at) {
-                Ok(m) if m.file_type == FileType::Dir => continue,
+                Ok(m) if m.file_type == FileType::Dir => {
+                    // What a person saved durably is at a path that is durable
+                    // too, also through a folder the engine has just made.
+                    if !st.entry_is_durable(&at)? {
+                        st.persist_entry(&at)?;
+                    }
+                    continue;
+                }
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder")),
                 Err(_) => {}
             }

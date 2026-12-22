@@ -80,6 +80,32 @@ fn report(out: &Outcome, corpus: &str) -> String {
     )
 }
 
+/// Runs `case` for every seed kept in `corpus` and every seed of [`seeds`], for
+/// a test that drives the disk itself instead of a [`System`]. The seed that
+/// panics prints the line that replays it.
+pub fn for_each_seed(corpus: &str, fixed: u64, case: impl Fn(u64)) {
+    struct Replay<'a>(u64, &'a str);
+    impl Drop for Replay<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let (seed, corpus) = (self.0, self.1);
+                eprintln!(
+                    "replay: {}\nkeep it: commit rust/corpus/sim/{corpus}/{seed:016x}",
+                    replay(seed)
+                );
+            }
+        }
+    }
+    let kept = match std::env::var(SEED) {
+        Ok(_) => Vec::new(),
+        Err(_) => corpus_seeds(corpus),
+    };
+    for seed in kept.into_iter().chain(seeds(fixed)) {
+        let _replay = Replay(seed, corpus);
+        case(seed);
+    }
+}
+
 /// Runs the seeds of [`seeds`] and panics at the first that fails, with the
 /// line that replays it.
 pub fn check<S: System>(corpus: &str, plan: &Plan, fixed: u64) {

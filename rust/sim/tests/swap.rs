@@ -10,10 +10,10 @@ use attnsync_disk::{
     ScanError, ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
     SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
     apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash, prune_folder_trash,
-    prune_trash, recover_intents, scan_full,
+    prune_trash, recover_intents, scan_full, settle_pending,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
-use attnsync_sim::{Fault, FaultKind, Item, Rng, Storage, StorageConfig, block_on};
+use attnsync_sim::{Fault, FaultKind, Item, Rng, Storage, StorageConfig, block_on, for_each_seed};
 use attnsync_store::{
     AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role,
     Store, StoreError,
@@ -4437,9 +4437,8 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
     // Item 11: random apply -> crash at random write -> random user action while
     // down -> crash or failing write inside recovery -> clean recovery ->
     // immediate power loss -> verify ledger + store/disk + RO invariants!
-    const ROUNDS: u64 = 500;
-    for round in 0..ROUNDS {
-        let seed = 0x51c3_3b00 + round;
+    for_each_seed("swap", 500, |seed| {
+        let round = seed;
         block_on(seed, async move {
             let mut rng = Rng::new(seed);
             let apfs = rng.chance(30);
@@ -4514,7 +4513,9 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 _ => "ro/Notes.md",
             };
             let crash_after = rng.below(18);
-            let crash_kind = match rng.below(5) {
+            // A write that fails without a crash is settled live, on the same store.
+            let crash_kind = match rng.below(6) {
+                5 => FaultKind::Fail,
                 0 => FaultKind::CrashBefore {
                     lose_unsynced: false,
                 },
@@ -4676,6 +4677,12 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 }
             };
             st.disarm();
+            if st.death().is_none() && !store.is_poisoned() {
+                settle_pending(&disk, &clock, &store, &ctx)
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed:#x}: live settle failed: {e}"));
+                assert!(store.list_intents().await.unwrap().is_empty());
+            }
             drop(store);
 
             // Restart #1: perform a random user action WHILE DOWN, updating ledger!
@@ -4698,30 +4705,37 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                     }
                 };
             let cur_tree = st.tree(Path::new(FOLDER), &[".attn"]);
+            // The name the target has now: a case-insensitive disk finds it under
+            // the old spelling after a case rename.
+            let seen_rel = cur_tree
+                .keys()
+                .find(|k| *k == target_rel || (apfs && k.eq_ignore_ascii_case(target_rel)))
+                .cloned()
+                .unwrap_or_else(|| target_rel.to_owned());
             match user_action {
-                0 if matches!(cur_tree.get(target_rel), Some(Item::File { .. })) => {
+                0 if matches!(cur_tree.get(&seen_rel), Some(Item::File { .. })) => {
                     // Edit in-place (works even in RO parent if file itself is writable).
                     if st.user_write(&target_abs, &user_payload, false).is_ok() {
-                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                        drop_from_ledger(&mut ledger, &cur_tree, &seen_rel);
                         ledger.insert(user_payload.clone());
                     }
                 }
-                1 if parent_writable && !matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                1 if parent_writable && !matches!(cur_tree.get(&seen_rel), Some(Item::Dir)) => {
                     // Atomic save-by-rename.
                     if st.user_write(&target_abs, &user_payload, true).is_ok() {
-                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                        drop_from_ledger(&mut ledger, &cur_tree, &seen_rel);
                         ledger.insert(user_payload.clone());
                     }
                 }
                 2 if parent_writable
-                    && matches!(cur_tree.get(target_rel), Some(Item::File { .. })) =>
+                    && matches!(cur_tree.get(&seen_rel), Some(Item::File { .. })) =>
                 {
                     // User deletes file while down.
                     if st.user_remove(&target_abs).is_ok() {
-                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                        drop_from_ledger(&mut ledger, &cur_tree, &seen_rel);
                     }
                 }
-                3 if parent_writable && matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                3 if parent_writable && matches!(cur_tree.get(&seen_rel), Some(Item::Dir)) => {
                     // User writes child inside directory at target path!
                     if st
                         .user_write(&target_abs.join("child.txt"), &user_payload, false)
@@ -4730,10 +4744,14 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         ledger.insert(user_payload.clone());
                     }
                 }
-                4 if parent_writable && !matches!(cur_tree.get(target_rel), Some(Item::Dir)) => {
+                4 if parent_writable && !matches!(cur_tree.get(&seen_rel), Some(Item::Dir)) => {
                     // Replace file with folder + child!
-                    if cur_tree.contains_key(target_rel) && st.user_remove(&target_abs).is_ok() {
-                        drop_from_ledger(&mut ledger, &cur_tree, target_rel);
+                    if cur_tree.contains_key(&seen_rel) && st.user_remove(&target_abs).is_ok() {
+                        drop_from_ledger(&mut ledger, &cur_tree, &seen_rel);
+                    }
+                    if !cur_tree.contains_key(&seen_rel) {
+                        // The op deleted the folder; this one is the user's.
+                        ro_dirs.remove(target_rel);
                     }
                     if st.user_mkdir(&target_abs).is_ok()
                         && st
@@ -4758,7 +4776,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 }
                 6 => {
                     // User chmods file to 0o000 while down.
-                    if matches!(cur_tree.get(target_rel), Some(Item::File { .. })) {
+                    if matches!(cur_tree.get(&seen_rel), Some(Item::File { .. })) {
                         let _ = st.user_set_mode(&target_abs, 0o000);
                     }
                 }
@@ -4904,7 +4922,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 {
                     assert!(
                         !m.owner_writable,
-                        "round {round} (seed {seed}): RO dir {ro} left writable!"
+                        "seed {seed:#x} (op={op_choice}, ua={user_action}, crash={crash_kind:?} after {crash_after}, apfs={apfs}): RO dir {ro} left writable!"
                     );
                 }
             }
@@ -4947,5 +4965,5 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
             }
             store4.close().await.unwrap();
         });
-    }
+    });
 }

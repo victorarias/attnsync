@@ -1,0 +1,2 @@
+The user makes the parent read-only while the engine is down. Recovery lifted
+the bit without noting it, and a crash there left the folder writable.

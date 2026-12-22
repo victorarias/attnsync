@@ -37,6 +37,8 @@ pub enum CrashPoint {
     BeforeSwap,
     AfterSwapBeforeDispose,
     AfterSwapBeforeSwapBack,
+    /// The target was checked and is about to be swapped with the user's folder.
+    BeforeSwapBack,
     BeforeCreateRename,
     AfterCreateRenameBeforeComplete,
     BeforeDeleteRename,

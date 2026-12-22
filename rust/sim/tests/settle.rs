@@ -2,10 +2,15 @@
 //! accepted only if it happened, what the user wrote stays in the folder, and
 //! no state of the trash directory keeps a folder from opening.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use attnsync_clock::Clock;
 use attnsync_disk::{
-    Disk, FsBehavior, IgnoreList, RecoveryReport, StageAllocator, SwapContext, SwapError,
+    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, RecoveryReport, StageAllocator,
+    StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_replace,
     fallback_trash_dir, recover_intents,
 };
 use attnsync_kernel::MachineTag;
@@ -190,6 +195,92 @@ fn a_trash_directory_that_cannot_be_used_does_not_stop_recovery() {
                 rig.holds(&fallback_trash_dir(Path::new(FOLDER)), b"OLD"),
                 "trash {case}: OLD is not in the folder's own trash"
             );
+        });
+    }
+}
+
+/// Puts a folder at `doc.md` just before the engine's swap, and saves a file
+/// over the engine's just before it swaps that folder back.
+struct TwoRaces {
+    st: Storage,
+    by_rename: bool,
+    saved: AtomicBool,
+}
+
+impl SwapHook for TwoRaces {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let doc = Path::new("/folder/doc.md");
+        match point {
+            CrashPoint::BeforeSwap => {
+                self.st.user_remove(doc).unwrap();
+                self.st
+                    .user_write(&doc.join("child.md"), b"CHILD", false)
+                    .unwrap();
+            }
+            CrashPoint::BeforeSwapBack if !self.saved.swap(true, Ordering::Relaxed) => {
+                self.st
+                    .user_write(doc, b"USER-SAVE", self.by_rename)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        Box::pin(async {})
+    }
+}
+
+/// The engine checked that the target still holds its own file, and the user
+/// saved there before the swap back. The save has the engine's inode if the
+/// editor writes in place.
+#[test]
+fn a_save_between_the_check_and_the_swap_back_is_kept() {
+    for by_rename in [false, true] {
+        block_on(20_004, async {
+            let rig = Rig::with_pending_replace(20_004).await;
+            rig.write("/folder/doc.md", b"OLD");
+            rig.recover().await.unwrap();
+            let hook = TwoRaces {
+                st: rig.st.clone(),
+                by_rename,
+                saved: AtomicBool::new(false),
+            };
+            let ctx = SwapContext {
+                root: Path::new(FOLDER),
+                stage_dir: Path::new(STAGE),
+                marker_abs: Path::new(MARKER),
+                trash_dir: Path::new(TRASH),
+                fs_behavior: rig.beh,
+                ignores: &IgnoreList::new(vec![]),
+                machine: &MachineTag::parse("mac").unwrap(),
+                stage_alloc: &StageAllocator::new(),
+                accepted_keep_last: 16,
+                hook: Some(&hook),
+            };
+            let clock = rig.st.clock();
+            let outcome = apply_replace(
+                &rig.disk,
+                &clock,
+                &rig.store,
+                &ctx,
+                NfcPath::parse("doc.md").unwrap(),
+                Some(file_kind(b"OLD")),
+                StagedContent::Bytes {
+                    bytes: b"NEW".to_vec(),
+                    hash: Hash(*blake3::hash(b"NEW").as_bytes()),
+                    exec: false,
+                    mtime: clock.now(),
+                },
+                ApplyMeta::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, SwapOutcome::UnexpectedDir);
+            assert!(hook.saved.load(Ordering::Relaxed));
+            assert!(rig.holds(Path::new(FOLDER), b"CHILD"));
+            assert!(
+                rig.holds(Path::new(FOLDER), b"USER-SAVE"),
+                "by_rename={by_rename}: the save is gone"
+            );
+            rig.assert_nothing_accepted().await;
         });
     }
 }

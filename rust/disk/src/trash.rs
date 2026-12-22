@@ -55,16 +55,6 @@ pub fn fallback_trash_dir(root: &Path) -> PathBuf {
     root.join(".attn").join("trash")
 }
 
-pub(crate) fn trash_parent_for(trash_dir: &Path, rel_path: &NfcPath) -> PathBuf {
-    match rel_path.parent() {
-        Some(p) => p
-            .as_str()
-            .split('/')
-            .fold(trash_dir.to_path_buf(), |acc, seg| acc.join(seg)),
-        None => trash_dir.to_path_buf(),
-    }
-}
-
 /// Moves `src_abs` into `trash_dir/<rel_path>` by atomic `rename_noreplace`.
 /// Stamps `mtime = now` and syncs BEFORE renaming; falls back to `fallback_dir`
 /// if `trash_dir` cannot take the entry.

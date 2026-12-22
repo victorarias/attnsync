@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use attnsync_clock::{Clock, RealClock};
 use attnsync_disk::{
@@ -87,8 +86,6 @@ impl Machine {
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
                 initial_role: Role::Home,
-                watch_delay: Duration::from_millis(100),
-                accepted_keep_last: 16,
             },
             hook,
             &TaskTracker::new(),

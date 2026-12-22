@@ -23,6 +23,9 @@ use attnsync_disk::{
 };
 use tempfile::TempDir;
 
+mod other_filesystem;
+use other_filesystem::OtherFilesystem;
+
 async fn setup() -> (TempDir, PathBuf, RealDisk) {
     let dir = TempDir::new().expect("tempdir");
     let disk = RealDisk::new();
@@ -399,66 +402,10 @@ async fn cross_filesystem_rename_returns_crosses_devices() {
     write_file(&disk, &src, b"cross-fs").await;
     let src_dev = disk.lstat(&src).await.unwrap().device;
 
-    #[cfg(target_os = "linux")]
-    let (other_dir, _guard): (PathBuf, Option<TempDir>) = {
-        let shm = TempDir::new_in("/dev/shm").expect("tempdir in /dev/shm");
-        let p = disk.resolve_root(shm.path()).await.unwrap();
-        (p, Some(shm))
-    };
-
-    #[cfg(target_os = "macos")]
-    struct MountedDmg {
-        mount: PathBuf,
-        _backing: TempDir,
-    }
-    #[cfg(target_os = "macos")]
-    impl Drop for MountedDmg {
-        fn drop(&mut self) {
-            let _ = Command::new("hdiutil")
-                .args(["detach", "-force"])
-                .arg(&self.mount)
-                .status();
-        }
-    }
-    #[cfg(target_os = "macos")]
-    let (other_dir, _guard) = {
-        let backing = TempDir::new().unwrap();
-        let dmg = backing.path().join("second.dmg");
-        let mount = backing.path().join("mnt");
-        std::fs::create_dir(&mount).unwrap();
-        let create = Command::new("hdiutil")
-            .args([
-                "create",
-                "-size",
-                "16m",
-                "-fs",
-                "APFS",
-                "-volname",
-                "attnsync_test",
-            ])
-            .arg(&dmg)
-            .status()
-            .expect("hdiutil create");
-        assert!(create.success(), "hdiutil create failed");
-        let attach = Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-mountpoint"])
-            .arg(&mount)
-            .arg(&dmg)
-            .status()
-            .expect("hdiutil attach");
-        assert!(attach.success(), "hdiutil attach failed");
-        let resolved = disk.resolve_root(&mount).await.unwrap();
-        (
-            resolved,
-            MountedDmg {
-                mount,
-                _backing: backing,
-            },
-        )
-    };
-
+    let other = OtherFilesystem::mount();
+    let other_dir = &other.path;
     let dst = other_dir.join("dst");
-    let other_dev = disk.lstat(&other_dir).await.unwrap().device;
+    let other_dev = disk.lstat(other_dir).await.unwrap().device;
     assert_ne!(
         src_dev, other_dev,
         "test requires two distinct filesystems (same st_dev {src_dev})"

@@ -5,7 +5,7 @@
 )]
 
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -23,6 +23,9 @@ use attnsync_store::{
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+
+mod other_filesystem;
+use other_filesystem::OtherFilesystem;
 
 fn temp_root() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
@@ -413,17 +416,8 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
     std::fs::create_dir_all(&stage_dir).unwrap();
     std::fs::write(&marker, b"marker").unwrap();
 
-    // On Linux, `/dev/shm` is a distinct tmpfs filesystem (`EXDEV` on rename),
-    // exercising the `<root>/.attn/trash` fallback + held-fd preservation!
-    // On macOS/other hosts, fall back to a same-FS trash dir so the held-fd and
-    // swap-back assertions still run everywhere.
-    let (_shm_tmp, trash_dir, is_cross_fs) = if Path::new("/dev/shm").is_dir() {
-        let t = TempDir::new_in("/dev/shm").unwrap();
-        let p = std::fs::canonicalize(t.path()).unwrap().join("trash");
-        (Some(t), p, true)
-    } else {
-        (None, base.join("trash"), false)
-    };
+    let other = OtherFilesystem::mount();
+    let trash_dir = other.path.join("trash");
 
     let disk = RealDisk::new();
     let clock = RealClock;
@@ -546,11 +540,7 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
     held_fd.write_all_at(b"HELD-FD-AFTER-APPLY", 0).unwrap();
     drop(held_fd);
 
-    let expected_trashed = if is_cross_fs {
-        fallback_trash_dir(&root).join("held.txt")
-    } else {
-        trash_dir.join("held.txt")
-    };
+    let expected_trashed = fallback_trash_dir(&root).join("held.txt");
     assert_eq!(
         std::fs::read(&expected_trashed).unwrap(),
         b"HELD-FD-AFTER-APPLY",

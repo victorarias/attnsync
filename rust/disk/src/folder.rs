@@ -41,6 +41,21 @@ use crate::{
 /// finds what a watcher missed (design v6, kept from the Go engine).
 const RESCAN_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// How long changes gather before a scan looks at them, so that no scan sees
+/// half a save. An editor that moves the old file away and writes the new one
+/// leaves the name free in between, and a scan there would announce a delete.
+/// That took 0.9 ms (p50), 3.2 ms (p99) and 70 ms at most in 2,000 saves with an
+/// fsync on btrfs under load 30. The price is that a save shows 100 ms later:
+/// 150 to 230 ms after it, instead of 40 to 120. [`LocalFolder::wait_scan_current`]
+/// does not wait for it.
+const WATCH_DELAY: Duration = Duration::from_millis(100);
+
+/// Accepted changes remembered for each outpost, so that one whose answer got
+/// lost can ask again. It bounds how many changes an outpost may have sent
+/// without an answer: the home must not have forgotten any of them. Each is one
+/// row.
+pub const ACCEPTED_KEEP_LAST: usize = 64;
+
 /// Tripwire for [`Watch::barrier`], whose own docs hold the measurement:
 /// 60 ms was the slowest of 30 on btrfs.
 const BARRIER_DEADLINE: Duration = Duration::from_secs(5);
@@ -57,10 +72,6 @@ pub struct FolderConfig {
     pub machine: MachineTag,
     /// The role of a new table. An existing one keeps its own.
     pub initial_role: Role,
-    /// How long changes gather before a scan looks at them.
-    pub watch_delay: Duration,
-    /// Accepted operations kept per outpost.
-    pub accepted_keep_last: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +136,6 @@ struct Place {
     ignores: IgnoreList,
     machine: MachineTag,
     stage_alloc: StageAllocator,
-    accepted_keep_last: usize,
     hook: Option<Arc<dyn SwapHook>>,
 }
 
@@ -140,7 +150,7 @@ impl Place {
             ignores: &self.ignores,
             machine: &self.machine,
             stage_alloc: &self.stage_alloc,
-            accepted_keep_last: self.accepted_keep_last,
+            accepted_keep_last: ACCEPTED_KEEP_LAST,
             hook: self.hook.as_deref(),
         }
     }
@@ -230,7 +240,6 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             ignores: cfg.ignores,
             machine: cfg.machine,
             stage_alloc: StageAllocator::new(),
-            accepted_keep_last: cfg.accepted_keep_last,
             hook,
         });
         let store = Store::open(
@@ -264,7 +273,6 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             place: place.clone(),
             cancel,
             status: status_tx,
-            watch_delay: cfg.watch_delay,
             changed: Changed::default(),
             scan_at: None,
             rescan_at: now,
@@ -581,7 +589,6 @@ struct Actor<D: Disk, C: Clock> {
     place: Arc<Place>,
     cancel: CancellationToken,
     status: watch::Sender<FolderStatus>,
-    watch_delay: Duration,
     changed: Changed,
     /// When to scan what changed.
     scan_at: Option<Instant>,
@@ -842,7 +849,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     /// the scan off.
     fn changes_wait(&mut self) {
         if self.scan_at.is_none() {
-            self.scan_at = Some(self.clock.instant() + self.watch_delay);
+            self.scan_at = Some(self.clock.instant() + WATCH_DELAY);
         }
         self.status.send_if_modified(|status| match status {
             FolderStatus::Running { current, .. } => std::mem::replace(current, false),

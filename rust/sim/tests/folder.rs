@@ -11,22 +11,21 @@ use std::time::Duration;
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
-    StagedContent, SwapError, SwapHook, TrashConfig,
+    ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
+    StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_sim::{
     Fault, FaultKind, Item, MemDisk, Rng, SimClock, Storage, StorageConfig, Tree, block_on,
     for_each_seed,
 };
-use attnsync_store::{EntryKind, Hash, NfcPath, Role};
+use attnsync_store::{EntryKind, Hash, NfcPath, Role, Store};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const FOLDER: &str = "/folder";
 const TRASH: &str = "/trash";
-const WATCH_DELAY: Duration = Duration::from_millis(100);
 
 type Folder = LocalFolder<MemDisk, SimClock>;
 
@@ -89,8 +88,6 @@ impl Machine {
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
                 initial_role: Role::Home,
-                watch_delay: WATCH_DELAY,
-                accepted_keep_last: 16,
             },
             hook,
             &self.tracker,
@@ -495,6 +492,263 @@ fn a_scan_waits_for_the_apply_even_when_its_caller_gave_up() {
                 ("b.md".into(), file_kind(b"edit")),
             ])
         );
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A watcher can miss a change without knowing it. The hourly scan finds it.
+#[test]
+fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
+    block_on(9, async {
+        let cfg = StorageConfig {
+            // Its events are years away.
+            watch_lag_us: 1 << 50,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 9);
+        let folder = m.open().await;
+        let mut status = folder.status();
+        status
+            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
+            .await
+            .unwrap();
+        m.write("a.md", b"missed");
+        let written = m.clock.instant();
+        status
+            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 2, .. }))
+            .await
+            .unwrap();
+        assert!(m.clock.instant() - written < Duration::from_secs(3_601));
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The watcher has failed, as when the system has no more watches to give, and
+/// says so. Whoever waits still gets a table that holds every edit.
+#[test]
+fn a_wait_finds_what_a_failed_watcher_does_not_report() {
+    block_on(14, async {
+        let cfg = StorageConfig {
+            // Its events are years away.
+            watch_lag_us: 1 << 50,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 14);
+        let folder = m.open().await;
+        let mut status = folder.status();
+        status
+            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
+            .await
+            .unwrap();
+        m.st.degrade_watches("no watches left");
+        // The failure itself brings a full scan. The edit comes after it.
+        status
+            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 2, .. }))
+            .await
+            .unwrap();
+        m.write("a.md", b"unreported");
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        assert!(matches!(
+            &*folder.status().borrow(),
+            FolderStatus::Running {
+                watch_degraded: Some(_),
+                ..
+            }
+        ));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The watcher went silent without saying so. The wait ends all the same, with a
+/// table that holds every edit.
+#[test]
+fn a_wait_finds_what_a_silent_watcher_does_not_report() {
+    block_on(15, async {
+        let cfg = StorageConfig {
+            // Its events are years away.
+            watch_lag_us: 1 << 50,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 15);
+        let folder = m.open().await;
+        let mut status = folder.status();
+        status
+            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
+            .await
+            .unwrap();
+        m.write("a.md", b"unreported");
+        m.st.lose_next_barrier();
+        let asked = m.clock.instant();
+        folder.wait_scan_current().await.unwrap();
+        assert!(m.clock.instant() - asked < Duration::from_secs(60));
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The peer's change arrives as soon as the folder opens, for a file that was
+/// edited while the engine was not running.
+#[test]
+fn an_edit_made_while_the_engine_was_down_survives_the_first_apply() {
+    block_on(10, async {
+        let m = Machine::new(&StorageConfig::default(), 10);
+        m.write("a.md", b"old");
+        m.write("b.md", b"old");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        folder.close().await.unwrap();
+
+        m.write("a.md", b"edit of a");
+        m.write("b.md", b"edit of b");
+        let folder = m.open().await;
+        let replaced = folder
+            .apply_replace(
+                path("a.md"),
+                Some(file_kind(b"old")),
+                bytes(b"new", &m.clock),
+                ApplyMeta::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(replaced, SwapOutcome::ReplacedWithConflict { .. }),
+            "{replaced:?}"
+        );
+        let deleted = folder
+            .apply_delete(path("b.md"), file_kind(b"old"), ApplyMeta::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(deleted, SwapOutcome::TargetChanged { .. }),
+            "{deleted:?}"
+        );
+        let on_disk = kinds(&m.tree());
+        assert_eq!(on_disk["a.md"], file_kind(b"new"));
+        assert_eq!(on_disk["b.md"], file_kind(b"edit of b"));
+        assert!(on_disk.values().any(|k| *k == file_kind(b"edit of a")));
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), on_disk);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The watcher reports what the engine itself wrote. That is no new change, or
+/// two machines would send each other the same file for ever.
+#[test]
+fn the_engines_own_writes_are_not_announced_as_changes() {
+    block_on(11, async {
+        let m = Machine::new(&StorageConfig::default(), 11);
+        m.write("a.md", b"old");
+        m.write("b.md", b"old");
+        let folder = m.open().await;
+        let before = folder.wait_scan_current().await.unwrap();
+        let meta = || ApplyMeta {
+            bump_counter: true,
+            ..ApplyMeta::default()
+        };
+        let old = || file_kind(b"old");
+        let new = || bytes(b"new", &m.clock);
+        folder
+            .apply_replace(path("a.md"), Some(old()), new(), meta())
+            .await
+            .unwrap();
+        folder.apply_create_dir(path("d"), meta()).await.unwrap();
+        folder
+            .apply_create(path("d/c.md"), new(), meta())
+            .await
+            .unwrap();
+        folder
+            .apply_delete(path("b.md"), old(), meta())
+            .await
+            .unwrap();
+        // Two hourly scans too.
+        m.sleep(Duration::from_secs(7_300)).await;
+        let after = folder.wait_scan_current().await.unwrap();
+        assert_eq!(after.counter, before.counter + 4, "one for each apply");
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A volume is unmounted at some moment of a scan: every file is gone at once,
+/// and so is the marker.
+#[test]
+fn a_folder_that_vanishes_during_a_scan_deletes_no_rows() {
+    // The scan takes about 300 ms of simulated time.
+    for vanish_after_ms in (0..400).step_by(10) {
+        block_on(12, async {
+            let m = Machine::new(&StorageConfig::default(), 12);
+            let names: Vec<String> = (0..20).map(|i| format!("{i:02}.md")).collect();
+            for name in &names {
+                m.write(name, b"one");
+            }
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let rows = table(&folder).await.unwrap();
+            folder.close().await.unwrap();
+
+            let folder = m.open().await;
+            let mut status = folder.status();
+            m.sleep(Duration::from_millis(vanish_after_ms)).await;
+            m.st.user_remove(Path::new("/folder/.attn/marker")).unwrap();
+            for name in &names {
+                m.st.user_remove(&Path::new(FOLDER).join(name)).unwrap();
+            }
+            status
+                .wait_for(|s| matches!(s, FolderStatus::Stopped { .. }))
+                .await
+                .unwrap();
+            m.all_tasks_end().await;
+            let store = Store::open(
+                Path::new("/data/folder.sqlite"),
+                m.st.disk().db_backend(),
+                Role::Home,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let kept: BTreeMap<String, EntryKind> = (store.list_paths(None).await.unwrap())
+                .into_iter()
+                .map(|r| (r.path.as_str().to_owned(), r.kind))
+                .collect();
+            assert_eq!(kept, rows, "vanished after {vanish_after_ms} ms");
+            store.close().await.unwrap();
+        });
+    }
+}
+
+/// Neither has a byte that a download could tell from an empty stage.
+#[test]
+fn an_empty_file_and_one_of_zeros_arrive_whole() {
+    block_on(13, async {
+        let m = Machine::new(&StorageConfig::default(), 13);
+        let folder = m.open().await;
+        for (rel, content) in [("empty.md", vec![]), ("zeros.bin", vec![0; 300_000])] {
+            let mut w = folder.begin_stage(content.len() as u64).await.unwrap();
+            for chunk in content.chunks(128 * 1024) {
+                w.write_chunk(chunk).await.unwrap();
+            }
+            let staged = w.finish(hash(&content), false, m.clock.now()).await;
+            folder
+                .apply_create(
+                    path(rel),
+                    StagedContent::StagedFile(staged.unwrap()),
+                    ApplyMeta::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(kinds(&m.tree())[rel], file_kind(&content));
+        }
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         folder.close().await.unwrap();
         m.all_tasks_end().await;
     });

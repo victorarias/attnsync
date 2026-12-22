@@ -2634,9 +2634,30 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
             b"000-data"
         ));
 
-        // 2. `0o444` regular file & symlink at `parent_abs` return
+        // 2. A missing parent, and a `0o444` regular file & symlink there, return
         //    `TargetMissing` cleanly without mutating `parent_file`'s mode or
         //    leaving a stuck intent!
+        assert_eq!(
+            apply_create(
+                &disk,
+                &clock,
+                &store,
+                &ctx,
+                NfcPath::parse("gone/child.txt").unwrap(),
+                StagedContent::Bytes {
+                    bytes: b"x".to_vec(),
+                    hash: blake3_hash(b"x"),
+                    exec: false,
+                    mtime: clock.now(),
+                },
+                ApplyMeta::default(),
+            )
+            .await
+            .unwrap(),
+            SwapOutcome::TargetMissing
+        );
+        assert!(disk.lstat(Path::new("/folder/gone")).await.is_err());
+        assert!(store.list_intents().await.unwrap().is_empty());
         st.user_write(Path::new("/folder/ro_file"), b"not-a-dir", false)
             .unwrap();
         st.user_set_mode(Path::new("/folder/ro_file"), 0o444)

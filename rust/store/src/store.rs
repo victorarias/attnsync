@@ -81,6 +81,7 @@ enum StoreInner {
 
 struct ConnState {
     conn: Option<Connection>,
+    wal_path: PathBuf,
     wal_pages: Arc<AtomicU32>,
     rolling_back: Arc<AtomicBool>,
 }
@@ -235,7 +236,7 @@ impl Store {
                         }
                         NativeCmd::Close { reply } => {
                             closing_thread.store(true, Ordering::Release);
-                            let res = close_conn(&mut state.conn, &poisoned_thread);
+                            let res = close_conn(&mut state, &poisoned_thread, None);
                             let _ = reply.send(res);
                             break;
                         }
@@ -365,7 +366,7 @@ impl Store {
                     return Ok(());
                 };
                 let _vfs_guard = ActiveVfsGuard::enter(vc.slot.vfs().clone());
-                let res = close_conn(&mut vc.state.conn, &self.poisoned);
+                let res = close_conn(&mut vc.state, &self.poisoned, Some(&**vc.slot.vfs()));
                 drop(vc);
                 res
             }
@@ -1519,7 +1520,8 @@ fn publish_fresh_db(
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sqlite_err)?;
         init_schema_v1(&mut tmp_conn, initial_role).map_err(map_sqlite_err)?;
-        run_wal_checkpoint_truncate(&tmp_conn)?;
+        let tmp_wal = wal_path_for(&tmp_path);
+        run_wal_checkpoint_truncate(&tmp_conn, &tmp_wal, vfs_info.map(|(_, v)| v))?;
         Ok(())
     })();
 
@@ -1672,12 +1674,13 @@ fn open_existing_connection(
             .map_err(map_sqlite_err)?;
         verify_existing_schema(&conn, map_sqlite_err)?;
 
-        // Checkpoint & truncate `-wal` on open: after an unclean shutdown or
-        // failed WAL fsync without power loss, this rewrites every recovered
-        // page into the main DB and truncates `-wal` to 0 bytes so subsequent
-        // appends can never sit behind writeback-lost bytes. On a cleanly
-        // closed DB this is an instant `(0, 0, 0)` no-op.
-        run_wal_checkpoint_truncate(&conn)?;
+        // Checkpoint & truncate `-wal` on open, then fsync `-wal` so the
+        // truncation itself is durable before handing out `Store`. Without
+        // syncing `-wal`, a power loss before the next commit can revert the
+        // truncation while the main DB retains the checkpointed frames, leaving
+        // the database malformed.
+        let wal_path = wal_path_for(real_path);
+        run_wal_checkpoint_truncate(&conn, &wal_path, vfs_info.map(|(_, v)| v))?;
 
         let wal_pages_hook = wal_pages.clone();
         conn.wal_hook(Some(
@@ -1709,6 +1712,7 @@ fn open_existing_connection(
 
     Ok(ConnState {
         conn: Some(conn),
+        wal_path: wal_path_for(real_path),
         wal_pages,
         rolling_back,
     })
@@ -1879,7 +1883,28 @@ fn sweep_leftover_init_files(parent: &Path, fname: &std::ffi::OsStr, vfs: Option
     }
 }
 
-fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn sync_wal_file(wal_path: &Path, vfs: Option<&dyn VfsDisk>) -> Result<(), StoreError> {
+    match vfs {
+        Some(v) => match v.open_file(wal_path, false, false, false) {
+            Ok((mut f, _)) => f.sync().map_err(StoreError::Io),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Io(e)),
+        },
+        None => native_sync_file_if_exists(wal_path).map_err(StoreError::Io),
+    }
+}
+
+fn run_wal_checkpoint_truncate(
+    conn: &Connection,
+    wal_path: &Path,
+    vfs: Option<&dyn VfsDisk>,
+) -> Result<(), StoreError> {
     let mut stmt = conn
         .prepare("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(map_sqlite_err)?;
@@ -1903,24 +1928,53 @@ fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
             "wal_checkpoint(TRUNCATE) incomplete: busy={busy} log={log} checkpointed={checkpointed}"
         )));
     }
+    // SQLite's `wal_checkpoint(TRUNCATE)` syncs the main DB and truncates
+    // `-wal` to 0 bytes, but does NOT fsync `-wal` after truncation. Sync
+    // `-wal` explicitly so a power loss before the next commit cannot revert
+    // the truncation over the checkpointed main DB.
+    sync_wal_file(wal_path, vfs)?;
     Ok(())
 }
 
-fn native_sync_dir(dir: &Path) -> io::Result<()> {
-    let fd = open_native_dir(dir)?;
+fn native_fsync_fd(fd: &rustix::fd::OwnedFd) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        match rustix::fs::fcntl_fullfsync(&fd) {
+        match rustix::fs::fcntl_fullfsync(fd) {
             Ok(()) => Ok(()),
             Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {
-                rustix::fs::fsync(&fd).map_err(io::Error::from)
+                rustix::fs::fsync(fd).map_err(io::Error::from)
             }
             Err(e) => Err(io::Error::from(e)),
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        rustix::fs::fsync(&fd).map_err(io::Error::from)
+        rustix::fs::fsync(fd).map_err(io::Error::from)
+    }
+}
+
+fn native_sync_dir(dir: &Path) -> io::Result<()> {
+    let fd = open_native_dir(dir)?;
+    native_fsync_fd(&fd)
+}
+
+fn native_sync_file_if_exists(path: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    let Some(fname) = path.file_name() else {
+        return Ok(());
+    };
+    let parent_fd = open_native_dir(db_parent(path))?;
+    match openat(
+        &parent_fd,
+        fname,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => native_fsync_fd(&fd),
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(io::Error::from(e)),
     }
 }
 
@@ -2019,7 +2073,7 @@ fn run_on_conn<T>(
         let ckpt_res = if vfs_opt.is_some_and(|v| v.checkpoint_should_cancel()) {
             Err(StoreError::Cancelled)
         } else {
-            run_wal_checkpoint_truncate(conn)
+            run_wal_checkpoint_truncate(conn, &state.wal_path, vfs_opt)
         };
         match ckpt_res {
             Ok(()) => state.wal_pages.store(0, Ordering::Relaxed),
@@ -2057,8 +2111,12 @@ fn run_on_conn<T>(
     res
 }
 
-fn close_conn(conn_slot: &mut Option<Connection>, poisoned: &AtomicBool) -> Result<(), StoreError> {
-    let Some(conn) = conn_slot.take() else {
+fn close_conn(
+    state: &mut ConnState,
+    poisoned: &AtomicBool,
+    vfs_opt: Option<&dyn VfsDisk>,
+) -> Result<(), StoreError> {
+    let Some(conn) = state.conn.take() else {
         return Ok(());
     };
     if poisoned.load(Ordering::Acquire) {
@@ -2066,7 +2124,7 @@ fn close_conn(conn_slot: &mut Option<Connection>, poisoned: &AtomicBool) -> Resu
         drop(conn);
         return Ok(());
     }
-    match run_wal_checkpoint_truncate(&conn) {
+    match run_wal_checkpoint_truncate(&conn, &state.wal_path, vfs_opt) {
         Ok(()) => {
             drop(conn);
             Ok(())
@@ -2818,7 +2876,7 @@ mod tests {
                 .unwrap()
                 .progress_handler(0, None::<fn() -> bool>)
                 .unwrap();
-            close_conn(&mut st.conn, &poisoned).unwrap();
+            close_conn(&mut st, &poisoned, None).unwrap();
         }
 
         // 2. Cancel INSIDE a statement (update_hook cancels on 5th row of a 20-row batch).
@@ -2871,7 +2929,7 @@ mod tests {
                 .progress_handler(0, None::<fn() -> bool>)
                 .unwrap();
             assert_eq!(query_all_paths(st.conn.as_ref().unwrap()).unwrap().len(), 0);
-            close_conn(&mut st.conn, &poisoned).unwrap();
+            close_conn(&mut st, &poisoned, None).unwrap();
         }
 
         // 3. Cancel AT COMMIT (commit_hook cancels and aborts commit cleanly).
@@ -2908,7 +2966,7 @@ mod tests {
                 c.progress_handler(0, None::<fn() -> bool>).unwrap();
                 assert_eq!(query_all_paths(c).unwrap().len(), 0);
             }
-            close_conn(&mut st.conn, &poisoned).unwrap();
+            close_conn(&mut st, &poisoned, None).unwrap();
         }
 
         // 4. Cancel DURING POST-COMMIT CHECKPOINT: commit succeeds durably in
@@ -2967,7 +3025,7 @@ mod tests {
                 query_all_paths(st.conn.as_ref().unwrap()).unwrap().len(),
                 100
             );
-            close_conn(&mut st.conn, &poisoned).unwrap();
+            close_conn(&mut st, &poisoned, None).unwrap();
         }
     }
 }

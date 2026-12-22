@@ -1313,3 +1313,110 @@ fn vfs_seeded_checkpoint_cancel_keeps_committed_ok_and_survives_power_loss() {
         "expected seeded checkpoint cancellation to fire across seeds, got {cancelled_seeds}"
     );
 }
+
+#[test]
+fn vfs_reopen_after_failed_wal_fsync_then_power_loss_keeps_db_intact() {
+    // Regression test for Orchestrator Finding #5:
+    // After a committed batch, a subsequent batch whose WAL fsync fails, a
+    // reopen (which runs `wal_checkpoint(TRUNCATE)`), and a power loss before
+    // any new commit, `-wal` truncation MUST have been synced before handing
+    // out `Store` — otherwise `-wal` reverts on power loss over the newer main
+    // DB and `PRAGMA integrity_check` fails.
+    let db_dir = PathBuf::from("/f/.attn");
+    let db = db_dir.join("i.db");
+    let mut verified_cases = 0usize;
+
+    for seed in 0..4u64 {
+        for fail_after in 0..80u64 {
+            let hit = block_on(seed, async {
+                let st = Storage::new(&StorageConfig::default(), seed);
+                st.user_mkdir(&db_dir).unwrap();
+                let disk = st.disk();
+                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
+                    .await
+                    .unwrap();
+                let make_rows = |a: u64, b: u64, h: u8| -> Vec<PathRow> {
+                    (a..b)
+                        .map(|i| {
+                            file_row(&format!("{:04}-{}", (i * 37) % 1000, "x".repeat(60)), h, i)
+                        })
+                        .collect()
+                };
+                s.apply_scan_batch(make_rows(0, 200 + seed, 1), vec![], true)
+                    .await
+                    .unwrap();
+                s.close().await.unwrap();
+
+                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
+                    .await
+                    .unwrap();
+                s.apply_scan_batch(make_rows(5, 6, 3), vec![], true)
+                    .await
+                    .unwrap();
+                let before = s.full_snapshot().await.unwrap();
+
+                st.arm(Fault {
+                    after: fail_after,
+                    kind: FaultKind::Fail,
+                    under: Some(db_dir.clone()),
+                });
+                let res = s
+                    .apply_scan_batch(make_rows(500, 540 + 3 * seed, 2), vec![], true)
+                    .await;
+                st.disarm();
+                if res.is_ok() {
+                    s.close().await.unwrap();
+                    return false;
+                }
+                drop(s);
+
+                // Reopen without power loss: if the unsynced WAL frames from the
+                // failed commit were recovered & checkpointed, `seen != before`.
+                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
+                    .await
+                    .unwrap();
+                let seen = s.full_snapshot().await.unwrap();
+                if seen == before {
+                    s.close().await.unwrap();
+                    return false;
+                }
+
+                // Now simulate power loss before any new commit.
+                trigger_power_loss(&st, &disk).await;
+                drop(s);
+
+                let disk2 = st.restart();
+                let reopened = Store::open(
+                    &db,
+                    disk2.db_backend(),
+                    Role::Home,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "DB open failed after reopen + power loss (seed={seed}, fail_after={fail_after}): {e:?}"
+                    )
+                });
+                let after_loss = reopened.full_snapshot().await.unwrap_or_else(|e| {
+                    panic!(
+                        "DB corrupted after reopen + power loss (seed={seed}, fail_after={fail_after}): {e:?}"
+                    )
+                });
+                assert_eq!(
+                    after_loss, seen,
+                    "reopened state changed after power loss (seed={seed}, fail_after={fail_after})"
+                );
+                reopened.close().await.unwrap();
+                true
+            });
+            if hit {
+                verified_cases += 1;
+            }
+        }
+    }
+    assert!(
+        verified_cases >= 4,
+        "expected at least 4 recovered-WAL cases across seeds, got {verified_cases}"
+    );
+}

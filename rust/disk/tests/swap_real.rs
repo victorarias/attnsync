@@ -7,6 +7,7 @@
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::{Clock, RealClock};
@@ -26,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 mod other_filesystem;
 use other_filesystem::OtherFilesystem;
+
+static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
 fn temp_root() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
@@ -56,7 +59,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     let beh = disk.fs_behavior(&attn_dir).await.unwrap();
     let ignores = IgnoreList::new(vec![IgnoreRule::new(".DS_Store", true)]);
     let machine = MachineTag::parse("host").unwrap();
-    let alloc = StageAllocator::new();
+    let alloc = StageAllocator::new(1);
     let cancel = CancellationToken::new();
 
     let store = Store::open(&db_path, DbBackend::Native, Role::Outpost, cancel.clone())
@@ -78,6 +81,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
         stage_alloc: &alloc,
         accepted_keep_last: 16,
         hook: None,
+        cancel: &NEVER,
     };
 
     // 1. Create dir + RO parent + streaming StageWriter + apply_create.
@@ -386,6 +390,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
         &trash_dir,
         clock.now() + Duration::from_secs(31 * 24 * 3600),
         DEFAULT_TRASH_MAX_AGE,
+        &NEVER,
     )
     .await
     .unwrap();
@@ -393,6 +398,8 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
 
     let scan_opts = ScanOptions {
         deletes: Deletes::AtOnce,
+        root_id: None,
+        follow: None,
         root: &root,
         marker_abs: &marker,
         fs_behavior: beh,
@@ -425,7 +432,7 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
     let beh = disk.fs_behavior(&attn_dir).await.unwrap();
     let ignores = IgnoreList::new(vec![IgnoreRule::new(".DS_Store", true)]);
     let machine = MachineTag::parse("host").unwrap();
-    let alloc = StageAllocator::new();
+    let alloc = StageAllocator::new(1);
     let store = Store::open(
         &db_path,
         DbBackend::Native,
@@ -471,6 +478,7 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
         stage_alloc: &alloc,
         accepted_keep_last: 16,
         hook: Some(&hook),
+        cancel: &NEVER,
     };
     let r = apply_replace(
         &disk,
@@ -553,6 +561,7 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
         &root,
         clock.now() + Duration::from_secs(31 * 24 * 3600),
         DEFAULT_TRASH_MAX_AGE,
+        &NEVER,
     )
     .await
     .unwrap();

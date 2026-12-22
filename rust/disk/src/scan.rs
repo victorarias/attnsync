@@ -15,8 +15,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
@@ -28,7 +30,8 @@ use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::{
-    Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, is_special_file_error, is_symlink_error,
+    Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, Watch, is_special_file_error,
+    is_symlink_error,
 };
 
 /// Timestamp racy window: any file whose `ctime` is within 1 second of
@@ -70,6 +73,8 @@ pub struct NameError {
 pub enum ScanError {
     FolderMissing(PathBuf),
     MarkerMissing(PathBuf),
+    /// Another folder took the root's name since [`ScanOptions::root_id`].
+    RootReplaced(PathBuf),
     Store(StoreError),
     Io(io::Error),
     Cancelled,
@@ -80,6 +85,9 @@ impl fmt::Display for ScanError {
         match self {
             ScanError::FolderMissing(p) => write!(f, "folder root missing: {}", p.display()),
             ScanError::MarkerMissing(p) => write!(f, "folder marker missing: {}", p.display()),
+            ScanError::RootReplaced(p) => {
+                write!(f, "another folder took the name {}", p.display())
+            }
             ScanError::Store(e) => write!(f, "store error during scan: {e}"),
             ScanError::Io(e) => write!(f, "I/O error during scan: {e}"),
             ScanError::Cancelled => f.write_str("scan cancelled"),
@@ -142,7 +150,37 @@ pub struct ScanOptions<'a> {
     pub fs_behavior: FsBehavior,
     pub ignores: &'a IgnoreList,
     pub deletes: Deletes<'a>,
+    /// The device and inode of the root. The scan fails with
+    /// [`ScanError::RootReplaced`], and records nothing, if another folder has
+    /// its name.
+    pub root_id: Option<(u64, u64)>,
+    /// Told of each folder before the scan reads it, see
+    /// [`Watch::follow`](crate::Watch::follow).
+    pub follow: Option<&'a dyn FollowDir>,
     pub cancel: &'a CancellationToken,
+}
+
+/// [`Watch::follow`](crate::Watch::follow) of any watch.
+pub trait FollowDir: Sync {
+    fn follow_dir<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+impl<W: Watch> FollowDir for W {
+    fn follow_dir<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.follow(dir))
+    }
+}
+
+/// [`check_folder_health`], and that the root is still the same folder.
+async fn check_root<D: Disk>(disk: &D, opts: &ScanOptions<'_>) -> Result<(), ScanError> {
+    check_folder_health(disk, opts.root, opts.marker_abs).await?;
+    if let Some(id) = opts.root_id {
+        let now = disk.lstat(opts.root).await.map_err(ScanError::Io)?;
+        if (now.device, now.inode) != id {
+            return Err(ScanError::RootReplaced(opts.root.to_path_buf()));
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that the folder root exists as a directory and its marker entry
@@ -182,7 +220,7 @@ pub async fn scan_full<D: Disk, C: Clock>(
     opts: &ScanOptions<'_>,
 ) -> Result<ScanReport, ScanError> {
     check_cancel(opts.cancel)?;
-    check_folder_health(disk, opts.root, opts.marker_abs).await?;
+    check_root(disk, opts).await?;
 
     let scan_start = clock.now();
     let (_, existing_rows) = store.snapshot().await?;
@@ -216,7 +254,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
     scopes: &[NfcPath],
 ) -> Result<ScanReport, ScanError> {
     check_cancel(opts.cancel)?;
-    check_folder_health(disk, opts.root, opts.marker_abs).await?;
+    check_root(disk, opts).await?;
 
     let active_scopes: Vec<NfcPath> = collapse_scopes(scopes)
         .into_iter()
@@ -646,6 +684,9 @@ fn walk_dir<'a, D: Disk, C: Clock>(
     Box::pin(async move {
         check_cancel(opts.cancel)?;
 
+        if let Some(watch) = opts.follow {
+            watch.follow_dir(dir_abs).await;
+        }
         let entries = match disk.read_dir(dir_abs).await {
             Ok(e) => e,
             Err(e)
@@ -1165,7 +1206,7 @@ async fn commit_scan<D: Disk>(
         .chain(acc.meta_only_upserts.into_values())
         .collect();
     check_cancel(opts.cancel)?;
-    check_folder_health(disk, opts.root, opts.marker_abs).await?;
+    check_root(disk, opts).await?;
     let counter = store
         .apply_scan_batch(upserts, deletes, has_content_changes)
         .await?;

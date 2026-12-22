@@ -36,13 +36,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use folder::{
-    ACCEPTED_KEEP_LAST, FolderConfig, FolderError, FolderStatus, LocalFolder, ScanCurrent,
+    ACCEPTED_KEEP_LAST, FolderConfig, FolderError, FolderStatus, LocalFolder, OtherFolder,
+    ScanCurrent,
 };
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
 pub use recover::{RecoveryReport, recover_intents, settle_pending};
 pub use scan::{
-    Deletes, NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport,
+    Deletes, FollowDir, NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport,
     check_folder_health, scan_full, scan_scoped,
 };
 pub use stage::{StageAllocator, StageWriter, StagedContent, StagedFile, check_free_space};
@@ -323,6 +324,18 @@ pub trait DiskFile: Send + 'static {
 }
 
 pub trait Watch: Send + Sync + 'static {
+    /// Reports what changes directly in `dir` from now on. A new watch follows
+    /// only the root and `.attn`, because no watcher can be trusted to add the
+    /// folders below in time: what is written into a new folder before the
+    /// watcher gets there is reported by nobody. So whoever wants to know what
+    /// a folder holds follows it first and reads it then, again whenever the
+    /// folder itself is reported.
+    ///
+    /// A folder that is gone is no error: its own folder reports that. Any
+    /// other failure shows in [`Watch::degraded`]. Where the system follows
+    /// whole trees (macOS), this does nothing.
+    fn follow(&self, dir: &Path) -> impl Future<Output = ()> + Send;
+
     /// Waits for the next changes.
     fn next(&self) -> impl Future<Output = io::Result<WatchEvent>> + Send;
 

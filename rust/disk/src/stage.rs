@@ -4,9 +4,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use attnsync_store::{EntryKind, Hash};
+use tokio::sync::Notify;
 
 use crate::swap::SwapError;
 use crate::{Disk, DiskFile, FileType, Meta, is_special_file_error};
@@ -17,34 +19,96 @@ const MIN_FREE_PERCENT: u128 = 1;
 /// stage names means the stage folder is broken.
 const MAX_STAGE_NAME_ATTEMPTS: usize = 100_000;
 
-/// Per-folder monotonic allocator for `.attn/stage/` filenames.
-#[derive(Debug, Default)]
-pub struct StageAllocator(AtomicU64);
+/// Gives out the names in `.attn/stage/`. None is ever given twice, so a writer
+/// that outlives its folder cannot touch the file of another.
+#[derive(Debug)]
+pub struct StageAllocator {
+    open: u128,
+    last: AtomicU64,
+    unused: Arc<Unused>,
+}
 
 impl StageAllocator {
-    pub fn new() -> Self {
-        Self(AtomicU64::new(0))
+    /// For one opening of the folder: `open` is a random number of its own. A count
+    /// in the table would start again when someone deletes the table.
+    pub fn new(open: u128) -> Self {
+        Self {
+            open,
+            last: AtomicU64::new(0),
+            unused: Arc::default(),
+        }
     }
 
-    pub(crate) fn next_id(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed) + 1
+    fn next_name(&self) -> String {
+        let last = self.last.fetch_add(1, Ordering::Relaxed);
+        format!("stage-{:032x}-{}", self.open, last + 1)
+    }
+
+    /// Waits for a file that nobody will put at its path any more.
+    pub(crate) async fn next_unused(&self) -> PathBuf {
+        loop {
+            if let Some(abs) = self.unused.files.lock().expect("unused stage files").pop() {
+                return abs;
+            }
+            self.unused.added.notified().await;
+        }
     }
 }
 
+#[derive(Debug, Default)]
+struct Unused {
+    files: Mutex<Vec<PathBuf>>,
+    added: Notify,
+}
+
+/// A file in the stage that only its holder knows of. Dropped, it tells the
+/// folder to remove the file.
+#[derive(Debug)]
+struct StageGuard {
+    abs: PathBuf,
+    unused: Option<Arc<Unused>>,
+}
+
+impl StageGuard {
+    /// The file is gone, or an intent is about to name it.
+    fn release(&mut self) {
+        self.unused = None;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(unused) = self.unused.take() {
+            let abs = std::mem::take(&mut self.abs);
+            unused.files.lock().expect("unused stage files").push(abs);
+            unused.added.notify_one();
+        }
+    }
+}
+
+/// A finished file in the stage, for one apply of the folder that staged it.
 #[derive(Debug)]
 pub struct StagedFile {
-    pub stage_name: String,
-    pub stage_abs: PathBuf,
-    pub hash: Hash,
-    pub exec: bool,
-    pub inode: u64,
+    name: String,
+    guard: StageGuard,
+    open: u128,
+    hash: Hash,
+    exec: bool,
+    inode: u64,
+}
+
+impl StagedFile {
+    pub(crate) fn abs(&self) -> &Path {
+        &self.guard.abs
+    }
 }
 
 pub struct StageWriter<D: Disk> {
     disk: D,
     stage_dir: PathBuf,
-    stage_name: String,
-    stage_abs: PathBuf,
+    name: String,
+    guard: StageGuard,
+    open: u128,
     file: Option<D::File>,
     hasher: blake3::Hasher,
     written: u64,
@@ -58,13 +122,13 @@ impl<D: Disk> StageWriter<D> {
         expected_size: u64,
     ) -> Result<Self, SwapError> {
         check_free_space(&disk, &stage_dir, expected_size).await?;
-        let (stage_name, stage_abs, file) =
-            create_unique_stage_file(&disk, &stage_dir, alloc).await?;
+        let (name, guard, file) = create_unique_stage_file(&disk, &stage_dir, alloc).await?;
         Ok(Self {
             disk,
             stage_dir,
-            stage_name,
-            stage_abs,
+            name,
+            guard,
+            open: alloc.open,
             file: Some(file),
             hasher: blake3::Hasher::new(),
             written: 0,
@@ -109,15 +173,16 @@ impl<D: Disk> StageWriter<D> {
         let meta = f.meta().await?;
         let mode = with_exec(meta.mode, exec);
         if mode != meta.mode {
-            self.disk.set_mode(&self.stage_abs, mode).await?;
+            self.disk.set_mode(&self.guard.abs, mode).await?;
         }
-        self.disk.set_mtime(&self.stage_abs, mtime).await?;
+        self.disk.set_mtime(&self.guard.abs, mtime).await?;
         f.sync().await?;
         drop(f);
         self.disk.sync_dir(&self.stage_dir).await?;
         Ok(StagedFile {
-            stage_name: self.stage_name,
-            stage_abs: self.stage_abs,
+            name: self.name,
+            guard: self.guard,
+            open: self.open,
             hash: actual,
             exec,
             inode: meta.inode,
@@ -127,7 +192,8 @@ impl<D: Disk> StageWriter<D> {
     /// Aborts a partial download before it ever entered an intent or user path.
     pub async fn abort(mut self) {
         self.file.take();
-        let _ = self.disk.remove_file(&self.stage_abs).await;
+        let _ = self.disk.remove_file(&self.guard.abs).await;
+        self.guard.release();
         let _ = self.disk.sync_dir(&self.stage_dir).await;
     }
 }
@@ -202,6 +268,21 @@ pub(crate) struct PreparedStage {
     pub(crate) kind: EntryKind,
 }
 
+impl PreparedStage {
+    fn file(mut staged: StagedFile) -> Self {
+        staged.guard.release();
+        Self {
+            stage_name: staged.name,
+            stage_abs: std::mem::take(&mut staged.guard.abs),
+            inode: staged.inode,
+            kind: EntryKind::File {
+                hash: staged.hash,
+                exec: staged.exec,
+            },
+        }
+    }
+}
+
 pub(crate) async fn prepare_stage<D: Disk>(
     disk: &D,
     stage_dir: &Path,
@@ -209,15 +290,15 @@ pub(crate) async fn prepare_stage<D: Disk>(
     content: StagedContent,
 ) -> Result<PreparedStage, SwapError> {
     match content {
-        StagedContent::StagedFile(sf) => Ok(PreparedStage {
-            stage_name: sf.stage_name,
-            stage_abs: sf.stage_abs,
-            inode: sf.inode,
-            kind: EntryKind::File {
-                hash: sf.hash,
-                exec: sf.exec,
-            },
-        }),
+        StagedContent::StagedFile(staged) => {
+            if staged.open != alloc.open {
+                return Err(SwapError::InvalidArgument(format!(
+                    "{} was staged for another folder, or before this one opened",
+                    staged.name
+                )));
+            }
+            Ok(PreparedStage::file(staged))
+        }
         StagedContent::Bytes {
             bytes,
             hash,
@@ -232,16 +313,7 @@ pub(crate) async fn prepare_stage<D: Disk>(
             )
             .await?;
             w.write_chunk(&bytes).await?;
-            let sf = w.finish(hash, exec, mtime).await?;
-            Ok(PreparedStage {
-                stage_name: sf.stage_name,
-                stage_abs: sf.stage_abs,
-                inode: sf.inode,
-                kind: EntryKind::File {
-                    hash: sf.hash,
-                    exec: sf.exec,
-                },
-            })
+            Ok(PreparedStage::file(w.finish(hash, exec, mtime).await?))
         }
         StagedContent::Folder => {
             check_free_space(disk, stage_dir, 0).await?;
@@ -298,14 +370,21 @@ async fn create_unique_stage_file<D: Disk>(
     disk: &D,
     stage_dir: &Path,
     alloc: &StageAllocator,
-) -> Result<(String, PathBuf, D::File), SwapError> {
+) -> Result<(String, StageGuard, D::File), SwapError> {
     for _ in 0..MAX_STAGE_NAME_ATTEMPTS {
-        let name = format!("stage-{}", alloc.next_id());
-        let abs = stage_dir.join(&name);
-        match disk.create_new(&abs).await {
-            Ok(f) => return Ok((name, abs, f)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(SwapError::Io(e)),
+        let name = alloc.next_name();
+        let mut guard = StageGuard {
+            abs: stage_dir.join(&name),
+            unused: Some(alloc.unused.clone()),
+        };
+        match disk.create_new(&guard.abs).await {
+            Ok(f) => return Ok((name, guard, f)),
+            Err(e) => {
+                guard.release();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(SwapError::Io(e));
+                }
+            }
         }
     }
     Err(SwapError::Io(io::Error::new(
@@ -320,7 +399,7 @@ pub(crate) async fn find_free_stage_name<D: Disk>(
     alloc: &StageAllocator,
 ) -> Result<(String, PathBuf), SwapError> {
     for _ in 0..MAX_STAGE_NAME_ATTEMPTS {
-        let name = format!("stage-{}", alloc.next_id());
+        let name = alloc.next_name();
         let abs = stage_dir.join(&name);
         match disk.lstat(&abs).await {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((name, abs)),

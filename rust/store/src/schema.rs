@@ -40,7 +40,8 @@ CREATE TABLE meta (
     term           TEXT NOT NULL DEFAULT '',
     counter        INTEGER NOT NULL DEFAULT 0 CHECK (counter >= 0),
     agreed_term    TEXT NOT NULL DEFAULT '',
-    agreed_counter INTEGER NOT NULL DEFAULT 0 CHECK (agreed_counter >= 0)
+    agreed_counter INTEGER NOT NULL DEFAULT 0 CHECK (agreed_counter >= 0),
+    folder_id      TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE follows (

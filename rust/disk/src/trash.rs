@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use attnsync_kernel::MAX_SEGMENT_BYTES;
 use attnsync_store::NfcPath;
+use tokio_util::sync::CancellationToken;
 
 use crate::{Disk, DiskFile, FileType, is_special_file_error, is_symlink_error};
 
@@ -90,26 +91,30 @@ pub async fn prune_folder_trash<D: Disk>(
     root: &Path,
     now: SystemTime,
     max_age: Duration,
+    cancel: &CancellationToken,
 ) -> Result<usize, io::Error> {
-    let mut deleted = prune_trash(disk, trash_dir, now, max_age).await?;
+    let mut deleted = prune_trash(disk, trash_dir, now, max_age, cancel).await?;
     let fb = fallback_trash_dir(root);
     if fb != trash_dir {
-        deleted += prune_trash(disk, &fb, now, max_age).await?;
+        deleted += prune_trash(disk, &fb, now, max_age, cancel).await?;
     }
     Ok(deleted)
 }
 
 /// Removes entries from `trash_dir` whose `mtime` is older than `max_age`
 /// relative to `now`, cleaning up empty subdirectories without deleting
-/// `trash_dir` itself.
+/// `trash_dir` itself. Once cancelled, it leaves the rest for the next time.
 pub async fn prune_trash<D: Disk>(
     disk: &D,
     trash_dir: &Path,
     now: SystemTime,
     max_age: Duration,
+    cancel: &CancellationToken,
 ) -> Result<usize, io::Error> {
     match disk.lstat(trash_dir).await {
-        Ok(m) if m.file_type == FileType::Dir => prune_dir(disk, trash_dir, now, max_age).await,
+        Ok(m) if m.file_type == FileType::Dir => {
+            prune_dir(disk, trash_dir, now, max_age, cancel).await
+        }
         Ok(_) => Ok(0),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
@@ -188,6 +193,7 @@ fn prune_dir<'a, D: Disk>(
     dir: &'a Path,
     now: SystemTime,
     max_age: Duration,
+    cancel: &'a CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, io::Error>> + Send + 'a>> {
     Box::pin(async move {
         let entries = match disk.read_dir(dir).await {
@@ -199,10 +205,13 @@ fn prune_dir<'a, D: Disk>(
         let mut modified = false;
         let mut lifted = false;
         for entry in entries {
+            if cancel.is_cancelled() {
+                break;
+            }
             let child = dir.join(&entry.name);
             let is_dir = entry.file_type == FileType::Dir;
             let sub_deleted = if is_dir {
-                prune_dir(disk, &child, now, max_age).await?
+                prune_dir(disk, &child, now, max_age, cancel).await?
             } else {
                 0
             };

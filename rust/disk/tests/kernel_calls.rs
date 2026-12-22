@@ -431,6 +431,7 @@ async fn real_watch_reports_changes_barrier_subdirs_and_deduplicates() {
     // child path (so the engine rescans the subtree).
     let sub = root.join("sub");
     disk.make_dir(&sub).await.unwrap();
+    watch.follow(&sub).await;
     write_file(&disk, &sub.join("nested.txt"), b"inside").await;
     watch.barrier().await.expect("subdir barrier");
     assert!(watch.pending());

@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use attnsync_clock::Clock;
@@ -19,6 +20,8 @@ use attnsync_store::{
     AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role, Store,
 };
 use tokio_util::sync::CancellationToken;
+
+static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
 const FOLDER: &str = "/folder";
 const STAGE: &str = "/folder/.attn/stage";
@@ -120,6 +123,7 @@ impl Rig {
             stage_alloc,
             accepted_keep_last: 16,
             hook,
+            cancel: &NEVER,
         }
     }
 
@@ -152,9 +156,10 @@ impl Rig {
             fs_behavior: self.beh,
             ignores: &IgnoreList::new(vec![]),
             machine: &MachineTag::parse("mac").unwrap(),
-            stage_alloc: &StageAllocator::new(),
+            stage_alloc: &StageAllocator::new(1),
             accepted_keep_last: 16,
             hook: None,
+            cancel: &NEVER,
         };
         recover_intents(&self.disk, &self.st.clock(), &self.store, &ctx).await
     }
@@ -300,9 +305,10 @@ fn a_save_between_the_check_and_the_swap_back_is_kept() {
                 fs_behavior: rig.beh,
                 ignores: &IgnoreList::new(vec![]),
                 machine: &MachineTag::parse("mac").unwrap(),
-                stage_alloc: &StageAllocator::new(),
+                stage_alloc: &StageAllocator::new(1),
                 accepted_keep_last: 16,
                 hook: Some(&hook),
+                cancel: &NEVER,
             };
             let clock = rig.st.clock();
             let outcome = apply_replace(
@@ -363,7 +369,7 @@ fn a_file_left_under_two_names_is_one_file_again() {
             rig.write("/folder/p/doc.md", b"OLD");
             let cut = PowerCut(rig.st.clone());
             let ctx_parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             let ctx = rig.context(&ctx_parts, &alloc, Some(&cut));
             let died = apply_delete(
                 &rig.disk,
@@ -437,7 +443,7 @@ fn a_folder_made_after_its_delete_keeps_its_own_mode() {
                 IgnoreList::new(vec![IgnoreRule::new(".DS_Store", true)]),
                 MachineTag::parse("mac").unwrap(),
             );
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             let ctx = rig.context(&parts, &alloc, None);
             rig.st.arm(Fault {
                 after,

@@ -14,6 +14,8 @@ use rusqlite::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_schema};
 use crate::types::{
@@ -154,6 +156,19 @@ impl Store {
         initial_role: Role,
         cancel: CancellationToken,
     ) -> Result<Self, StoreError> {
+        let tracker = TaskTracker::new();
+        Self::open_tracked(path, backend, initial_role, cancel, &tracker).await
+    }
+
+    /// [`Self::open`], with the store's thread on `tracker`. Once the tracker is
+    /// empty the database is closed, also if this call or the store was dropped.
+    pub async fn open_tracked(
+        path: &Path,
+        backend: DbBackend,
+        initial_role: Role,
+        cancel: CancellationToken,
+        tracker: &TaskTracker,
+    ) -> Result<Self, StoreError> {
         if cancel.is_cancelled() {
             return Err(StoreError::Cancelled);
         }
@@ -162,7 +177,9 @@ impl Store {
         }
         let poisoned = Arc::new(AtomicBool::new(false));
         match backend {
-            DbBackend::Native => Self::open_native(path, initial_role, poisoned, cancel).await,
+            DbBackend::Native => {
+                Self::open_native(path, initial_role, poisoned, cancel, tracker.token()).await
+            }
             DbBackend::Vfs(vfs) => Self::open_vfs(path, vfs, initial_role, poisoned, cancel).await,
         }
     }
@@ -172,6 +189,7 @@ impl Store {
         initial_role: Role,
         poisoned: Arc<AtomicBool>,
         cancel: CancellationToken,
+        on_tracker: TaskTrackerToken,
     ) -> Result<Self, StoreError> {
         let db_path = path.to_path_buf();
         let (tx, mut rx) = mpsc::channel::<NativeCmd>(NATIVE_QUEUE_CAPACITY);
@@ -190,6 +208,8 @@ impl Store {
         let thread = std::thread::Builder::new()
             .name("attnsync-store".into())
             .spawn(move || {
+                // Dropped last, after the connection.
+                let _on_tracker = on_tracker;
                 let rolling_back = Arc::new(AtomicBool::new(false));
                 let mut state = match open_connection(&db_path, None, initial_role, rolling_back) {
                     Ok(mut st) => {
@@ -1303,6 +1323,38 @@ impl Store {
             let meta = read_meta(&tx)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(meta)
+        })
+        .await
+    }
+
+    /// The id of the folder that this table describes. A new table has none.
+    pub async fn folder_id(&self) -> Result<Option<String>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let id: String = conn
+                .query_row("SELECT folder_id FROM meta WHERE id = 1", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok(Some(id).filter(|id| !id.is_empty()))
+        })
+        .await
+    }
+
+    /// Makes this the table of the folder `id`. A table never changes its folder.
+    pub async fn set_folder_id(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_owned();
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let set = tx
+                    .execute(
+                        "UPDATE meta SET folder_id = ?1 WHERE id = 1 AND folder_id IN ('', ?1)",
+                        [&id],
+                    )
+                    .map_err(map_sqlite_err)?;
+                if set == 0 {
+                    let why = format!("the table is not of the folder {id}");
+                    return Err(StoreError::InvalidArgument(why));
+                }
+                Ok(())
+            })
         })
         .await
     }

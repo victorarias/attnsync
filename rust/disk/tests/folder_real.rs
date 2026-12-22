@@ -14,14 +14,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::task::Poll;
 
-use attnsync_clock::{Clock, RealClock};
+use attnsync_clock::{Clock, Random, RealClock};
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
+    ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
     RealDisk, StagedContent, SwapHook, SwapOutcome, TrashConfig,
 };
 use attnsync_kernel::MachineTag;
-use attnsync_store::{EntryKind, Hash, NfcPath, Role};
+use attnsync_store::{EntryKind, Hash, NfcPath, Role, Store};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -76,6 +77,14 @@ impl Machine {
     }
 
     async fn open(&self, hook: Option<Arc<dyn SwapHook>>) -> Result<Folder, FolderError> {
+        self.open_tracked(hook, &TaskTracker::new()).await
+    }
+
+    async fn open_tracked(
+        &self,
+        hook: Option<Arc<dyn SwapHook>>,
+        tracker: &TaskTracker,
+    ) -> Result<Folder, FolderError> {
         LocalFolder::open_with_hook(
             RealDisk::new(),
             RealClock,
@@ -87,9 +96,10 @@ impl Machine {
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
                 initial_role: Role::Home,
+                random: Random::system(),
             },
             hook,
-            &TaskTracker::new(),
+            tracker,
             CancellationToken::new(),
         )
         .await
@@ -457,8 +467,9 @@ async fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
 
     let new = m.base.join("new");
     std::fs::create_dir_all(new.join(".attn/stage")).unwrap();
-    std::fs::write(new.join(".attn/marker"), b"m").unwrap();
-    std::fs::write(new.join("a.md"), b"OLD").unwrap();
+    for file in [".attn/marker", ".attn/folder-id", "a.md"] {
+        std::fs::copy(m.root.join(file), new.join(file)).unwrap();
+    }
     std::fs::rename(&m.root, m.base.join("old")).unwrap();
     std::fs::rename(&new, &m.root).unwrap();
     // The move itself is reported.
@@ -479,6 +490,50 @@ async fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
         }
     }
     folder.close().await.unwrap();
+}
+
+/// Whoever gives up on opening a folder can open it again once the tracker is
+/// empty: no thread holds the table any longer. This can miss a thread that is off
+/// the tracker, which is then a race with the test. It never fails without one.
+#[tokio::test]
+async fn a_dropped_open_leaves_the_table_free() {
+    let tmp = TempDir::new().unwrap();
+    for polls in 1.. {
+        let base = tmp.path().join(polls.to_string());
+        std::fs::create_dir(&base).unwrap();
+        let m = Machine::create(&base);
+        let tracker = TaskTracker::new();
+        let opened = {
+            let mut open = std::pin::pin!(m.open_tracked(None, &tracker));
+            let mut left = polls;
+            std::future::poll_fn(|cx| {
+                // Dropped with the last step it began still under way.
+                left -= 1;
+                match open.as_mut().poll(cx).map(Some) {
+                    Poll::Pending if left == 0 => Poll::Ready(None),
+                    opened => opened,
+                }
+            })
+            .await
+        };
+        let done = opened.is_some();
+        if let Some(folder) = opened {
+            folder.unwrap().close().await.unwrap();
+        }
+        tracker.close();
+        tracker.wait().await;
+        let database = m.base.join("folder.sqlite");
+        let table = Store::open(
+            &database,
+            RealDisk::new().db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        );
+        table.await.unwrap().close().await.unwrap();
+        if done {
+            break;
+        }
+    }
 }
 
 const KILLED: &str = "ATTNSYNC_KILLED_ENGINE";

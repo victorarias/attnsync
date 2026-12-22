@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
@@ -21,6 +22,8 @@ use attnsync_store::{
     Store, StoreError,
 };
 use tokio_util::sync::CancellationToken;
+
+static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
 const FOLDER: &str = "/folder";
 const STAGE: &str = "/folder/.attn/stage";
@@ -74,6 +77,7 @@ fn make_ctx<'a>(
         stage_alloc,
         accepted_keep_last: 16,
         hook,
+        cancel: &NEVER,
     }
 }
 
@@ -258,6 +262,7 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new(FOLDER),
                 day29,
                 DEFAULT_TRASH_MAX_AGE,
+                &NEVER,
             )
             .await
             .unwrap();
@@ -279,6 +284,7 @@ fn trash_same_fs_cross_fs_symlink_retention_ancestor_collision_and_prune() {
                 Path::new(FOLDER),
                 day31,
                 DEFAULT_TRASH_MAX_AGE,
+                &NEVER,
             )
             .await
             .unwrap();
@@ -320,7 +326,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             .await
             .unwrap();
 
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
         let t_old = clock.now();
 
@@ -658,7 +664,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
         )
         .await
         .unwrap();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
         st.user_mkdir(Path::new("/folder/ro")).unwrap();
         st.user_write(Path::new("/folder/ro/a.txt"), b"orig", false)
@@ -714,7 +720,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
         // Fill 99.5% of disk so remaining space is < 1% of total.
         st.user_write(Path::new("/folder/fill.bin"), &vec![0u8; 99 * 1024], false)
             .unwrap();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let err = StageWriter::begin(disk.clone(), PathBuf::from(STAGE), &alloc, 512)
             .await
             .err()
@@ -862,6 +868,8 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     .unwrap();
                     let scan_opts = ScanOptions {
                         deletes: Deletes::AtOnce,
+                        root_id: None,
+                        follow: None,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -913,7 +921,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     let hook_ref: Option<&dyn SwapHook> =
                         matches!(scenario, SwapScenario::ReplaceUnexpectedDir)
                             .then_some(&dir_hook as &dyn SwapHook);
-                    let alloc = StageAllocator::new();
+                    let alloc = StageAllocator::new(1);
                     let ctx = make_ctx(beh, &ignores, &machine, &alloc, hook_ref);
                     let now = clock.now();
                     let meta = ApplyMeta {
@@ -1162,7 +1170,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     .unwrap_or_else(|e| {
                         panic!("reopen failed ({scenario:?}, {kind:?}, after={after}): {e:?}")
                     });
-                    let alloc2 = StageAllocator::new();
+                    let alloc2 = StageAllocator::new(1);
                     let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
                     recover_intents(&disk2, &clock2, &store2, &ctx2)
                         .await
@@ -1386,6 +1394,8 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     // Initial scan after recovery must match disk 100%.
                     let scan_opts2 = ScanOptions {
                         deletes: Deletes::AtOnce,
+                        root_id: None,
+                        follow: None,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -1469,6 +1479,8 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                 .unwrap();
                 let scan_opts = ScanOptions {
                     deletes: Deletes::AtOnce,
+                    root_id: None,
+                    follow: None,
                     root: Path::new(FOLDER),
                     marker_abs: Path::new(MARKER),
                     fs_behavior: beh,
@@ -1482,7 +1494,7 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                     kind: FaultKind::Fail,
                     under: Some(PathBuf::from(DB_DIR)),
                 });
-                let alloc = StageAllocator::new();
+                let alloc = StageAllocator::new(1);
                 let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
                 let meta = ApplyMeta {
                     agreed: None,
@@ -1762,6 +1774,8 @@ fn c421_crash_inside_recover_intents() {
                     .unwrap();
                     let scan_opts = ScanOptions {
                         deletes: Deletes::AtOnce,
+                        root_id: None,
+                        follow: None,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -1844,7 +1858,7 @@ fn c421_crash_inside_recover_intents() {
                         dir_swap: matches!(case, RecCase::ReplaceUnexpectedDir),
                         crash_at,
                     };
-                    let alloc = StageAllocator::new();
+                    let alloc = StageAllocator::new(1);
                     let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
                     let meta = ApplyMeta {
                         agreed: Some(AgreedStamp {
@@ -1999,7 +2013,7 @@ fn c421_crash_inside_recover_intents() {
                         !store2.list_intents().await.unwrap().is_empty(),
                         "expected pending intent before recovery ({case:?})"
                     );
-                    let alloc2 = StageAllocator::new();
+                    let alloc2 = StageAllocator::new(1);
                     let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
                     let prev_crashes = st.fired().crashes;
                     st.arm(Fault {
@@ -2034,7 +2048,7 @@ fn c421_crash_inside_recover_intents() {
                     )
                     .await
                     .unwrap();
-                    let alloc3 = StageAllocator::new();
+                    let alloc3 = StageAllocator::new(1);
                     let ctx3 = make_ctx(beh, &ignores, &machine, &alloc3, None);
                     recover_intents(&disk3, &clock3, &store3, &ctx3)
                         .await
@@ -2102,6 +2116,8 @@ fn c421_crash_inside_recover_intents() {
 
                     let scan_opts3 = ScanOptions {
                         deletes: Deletes::AtOnce,
+                        root_id: None,
+                        follow: None,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -2155,7 +2171,7 @@ fn recover_trash_warm_sigkill_then_power_loss_preserves_trashed_file() {
                 )
                 .await
                 .unwrap();
-                let alloc = StageAllocator::new();
+                let alloc = StageAllocator::new(1);
                 let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
 
                 // Warm-cache SIGKILL (`lose_unsynced = false`) at every write:
@@ -2268,7 +2284,7 @@ fn swap_concurrent_stage_writer_and_user_races() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let store = Store::open(
             Path::new(DB_PATH),
             disk.db_backend(),
@@ -2341,7 +2357,7 @@ fn swap_concurrent_stage_writer_and_user_races() {
             let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
             let ignores = attn_ignores();
             let machine = machine_tag();
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             let store = Store::open(
                 Path::new(DB_PATH),
                 disk.db_backend(),
@@ -2435,7 +2451,7 @@ fn swap_concurrent_stage_writer_and_user_races() {
             )
             .await
             .unwrap();
-            let alloc2 = StageAllocator::new();
+            let alloc2 = StageAllocator::new(1);
             let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
             recover_intents(&disk2, &clock2, &store2, &ctx2)
                 .await
@@ -2466,7 +2482,7 @@ fn swap_concurrent_stage_writer_and_user_races() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let store = Store::open(
             Path::new(DB_PATH),
             disk.db_backend(),
@@ -2565,7 +2581,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let cancel = CancellationToken::new();
         let store = Store::open(
             Path::new(DB_PATH),
@@ -2913,6 +2929,8 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         // 6. 0-diff `scan_full` refuses while an intent is pending!
         let scan_opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -2989,7 +3007,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let store = Store::open(
             Path::new(DB_PATH),
             disk.db_backend(),
@@ -3164,7 +3182,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let store = Store::open(
             Path::new(DB_PATH),
             disk.db_backend(),
@@ -3257,6 +3275,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
             Path::new(TRASH),
             now + Duration::from_secs(31 * 24 * 3600),
             DEFAULT_TRASH_MAX_AGE,
+            &NEVER,
         )
         .await
         .unwrap();
@@ -3291,7 +3310,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
                 let ignores = attn_ignores();
                 let machine = machine_tag();
-                let alloc = StageAllocator::new();
+                let alloc = StageAllocator::new(1);
                 st.user_write(Path::new("/folder/doc.md"), b"OLD", false)
                     .unwrap();
                 let store = Store::open(
@@ -3407,7 +3426,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                     )
                     .await
                     .unwrap();
-                    let alloc2 = StageAllocator::new();
+                    let alloc2 = StageAllocator::new(1);
                     let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
                     recover_intents(&disk2, &st.clock(), &store2, &ctx2)
                         .await
@@ -3443,7 +3462,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
             let ignores = attn_ignores();
             let machine = machine_tag();
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             st.user_write(Path::new("/folder/keep.md"), b"USER-EDITED", false)
                 .unwrap();
             let store = Store::open(
@@ -3491,7 +3510,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             )
             .await
             .unwrap();
-            let alloc2 = StageAllocator::new();
+            let alloc2 = StageAllocator::new(1);
             let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
             recover_intents(&disk2, &st.clock(), &store2, &ctx2)
                 .await
@@ -3530,7 +3549,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
                 let ignores = attn_ignores();
                 let machine = machine_tag();
-                let alloc = StageAllocator::new();
+                let alloc = StageAllocator::new(1);
                 st.user_write(Path::new("/folder/a/b/doc.md"), b"PRECIOUS-C", false)
                     .unwrap();
                 let store = Store::open(
@@ -3631,7 +3650,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 )
                 .await
                 .unwrap();
-                let alloc2 = StageAllocator::new();
+                let alloc2 = StageAllocator::new(1);
                 let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
                 recover_intents(&disk2, &st.clock(), &store2, &ctx2)
                     .await
@@ -3669,7 +3688,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
             let ignores = attn_ignores();
             let machine = machine_tag();
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             let store = Store::open(
                 Path::new(DB_PATH),
                 disk.db_backend(),
@@ -3761,7 +3780,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
             let ignores = attn_ignores();
             let machine = machine_tag();
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             st.user_write(Path::new("/folder/old.md"), b"OLD-90D", false)
                 .unwrap();
             st.user_set_mtime(
@@ -3810,7 +3829,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             )
             .await
             .unwrap();
-            let alloc2 = StageAllocator::new();
+            let alloc2 = StageAllocator::new(1);
             let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
             recover_intents(&disk2, &st.clock(), &store2, &ctx2)
                 .await
@@ -3821,6 +3840,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 Path::new(FOLDER),
                 st.clock().now(),
                 DEFAULT_TRASH_MAX_AGE,
+                &NEVER,
             )
             .await
             .unwrap();
@@ -3848,7 +3868,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         st.user_write(
             Path::new("/folder/.attnsync-trash-tmp-notes.md"),
             b"PRECIOUS-F",
@@ -3884,6 +3904,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             Path::new(FOLDER),
             clock.now(),
             DEFAULT_TRASH_MAX_AGE,
+            &NEVER,
         )
         .await
         .unwrap();
@@ -3901,7 +3922,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let cancel = CancellationToken::new();
         st.user_write(Path::new("/folder/doc.md"), b"OLD-G", false)
             .unwrap();
@@ -3920,6 +3941,8 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             .unwrap();
         let scan_opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -4011,7 +4034,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let big = vec![b'x'; 300_000];
         st.user_write(Path::new("/folder/ro/big.bin"), &big, false)
             .unwrap();
@@ -4074,7 +4097,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
             let ignores = attn_ignores();
             let machine = machine_tag();
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             st.user_mkdir(Path::new("/folder/jr")).unwrap();
             st.user_write(Path::new("/folder/jr/.DS_Store"), b"j1", false)
                 .unwrap();
@@ -4116,7 +4139,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             )
             .await
             .unwrap();
-            let alloc2 = StageAllocator::new();
+            let alloc2 = StageAllocator::new(1);
             let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
             recover_intents(&disk2, &st.clock(), &store2, &ctx2)
                 .await
@@ -4147,7 +4170,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         st.user_write(Path::new("/folder/notes.md"), b"orig", false)
             .unwrap();
         let store = Store::open(
@@ -4226,7 +4249,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         )
         .await
         .unwrap();
-        let alloc2 = StageAllocator::new();
+        let alloc2 = StageAllocator::new(1);
         let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
         let rep = recover_intents(&disk2, &st.clock(), &store2, &ctx2)
             .await
@@ -4251,7 +4274,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         st.user_write(Path::new("/folder/a.md"), b"OLD-A", false)
             .unwrap();
         st.user_write(Path::new("/folder/b.md"), b"OLD-B", false)
@@ -4347,7 +4370,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
         let ignores = attn_ignores();
         let machine = machine_tag();
-        let alloc = StageAllocator::new();
+        let alloc = StageAllocator::new(1);
         let store = Store::open(
             Path::new(DB_PATH),
             disk.db_backend(),
@@ -4537,6 +4560,8 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 .unwrap();
             let scan_opts = ScanOptions {
                 deletes: Deletes::AtOnce,
+                root_id: None,
+                follow: None,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh,
@@ -4575,7 +4600,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                     lose_unsynced: true,
                 },
             };
-            let alloc = StageAllocator::new();
+            let alloc = StageAllocator::new(1);
             let download = DownloadEnds(disk.clone());
             // Not drawn from `rng`, which would change what the corpus seeds do.
             let hook: Option<&dyn SwapHook> = Rng::new(!seed).chance(40).then_some(&download);
@@ -4880,7 +4905,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
             )
             .await
             {
-                let alloc2 = StageAllocator::new();
+                let alloc2 = StageAllocator::new(1);
                 let ctx2 = make_ctx(beh, &ignores, &machine, &alloc2, None);
                 let rec_fault = match rng.below(5) {
                     0 => FaultKind::Fail,
@@ -4917,7 +4942,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
             )
             .await
             .unwrap_or_else(|e| panic!("round {round} (seed {seed}): reopen failed: {e:?}"));
-            let alloc3 = StageAllocator::new();
+            let alloc3 = StageAllocator::new(1);
             let ctx3 = make_ctx(beh, &ignores, &machine, &alloc3, None);
             recover_intents(&disk3, &st.clock(), &store3, &ctx3)
                 .await
@@ -5008,6 +5033,8 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
             // Scan after recovery + power loss matches disk 100% (except 0o000 unreadable files).
             let scan_opts4 = ScanOptions {
                 deletes: Deletes::AtOnce,
+                root_id: None,
+                follow: None,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh,

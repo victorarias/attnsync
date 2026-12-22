@@ -547,39 +547,39 @@ fn watch_lag_requires_barrier_before_pending_and_deduplicates_writes() {
 }
 
 #[test]
-fn new_dir_and_moved_in_dir_drop_same_window_children_and_degrade_fails_barrier() {
+fn a_folder_is_heard_once_followed_until_it_moves_and_degrade_fails_barrier() {
     block_on(0, async {
         let (storage, disk) = fresh(&StorageConfig::default());
         let watch = disk.watch(Path::new("/f")).await.unwrap();
+        let heard = async || {
+            watch.barrier().await.unwrap();
+            match watch.next().await.unwrap() {
+                WatchEvent::Changed(paths) => paths,
+                WatchEvent::Overflow => panic!("unexpected overflow"),
+            }
+        };
+        let write = |path: &str| {
+            storage.user_write(Path::new(path), b"hi", false).unwrap();
+        };
 
         disk.make_dir(Path::new("/f/sub")).await.unwrap();
-        storage
-            .user_write(Path::new("/f/sub/child.txt"), b"hi", false)
-            .unwrap();
-        watch.barrier().await.unwrap();
-        match watch.next().await.unwrap() {
-            WatchEvent::Changed(paths) => {
-                assert_eq!(paths, [PathBuf::from("/f/sub")]);
-            }
-            WatchEvent::Overflow => panic!("unexpected overflow"),
-        }
+        write("/f/sub/early.txt");
+        assert_eq!(heard().await, [PathBuf::from("/f/sub")]);
+        watch.follow(Path::new("/f/sub")).await;
+        write("/f/sub/late.txt");
+        assert_eq!(heard().await, [PathBuf::from("/f/sub/late.txt")]);
 
-        // Moving an outside directory into the watched root also drops child
-        // writes in the same undrained window (`mv tree root/`).
-        storage.user_mkdir(Path::new("/outside")).unwrap();
-        disk.rename_noreplace(Path::new("/outside"), Path::new("/f/moved"))
+        // Under its new name nobody has followed it yet.
+        disk.rename_noreplace(Path::new("/f/sub"), Path::new("/f/moved"))
             .await
             .unwrap();
-        storage
-            .user_write(Path::new("/f/moved/inside.txt"), b"x", false)
-            .unwrap();
-        watch.barrier().await.unwrap();
-        match watch.next().await.unwrap() {
-            WatchEvent::Changed(paths) => {
-                assert_eq!(paths, [PathBuf::from("/f/moved")]);
-            }
-            WatchEvent::Overflow => panic!("unexpected overflow"),
-        }
+        assert_eq!(
+            heard().await,
+            [PathBuf::from("/f/moved"), PathBuf::from("/f/sub")]
+        );
+        write("/f/moved/unheard.txt");
+        write("/f/heard.txt");
+        assert_eq!(heard().await, [PathBuf::from("/f/heard.txt")]);
 
         // Lost barrier cookie hangs until caller's Clock deadline fires.
         storage.lose_next_barrier();

@@ -1,3 +1,7 @@
+use std::sync::Mutex;
+
+use attnsync_clock::Random;
+
 /// SplitMix64: small, fast and the same on every platform, so a seed replays.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
@@ -27,6 +31,15 @@ impl Rng {
     /// True with a chance of `percent` in 100.
     pub fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
+    }
+
+    /// What the engine draws from.
+    pub fn into_random(self) -> Random {
+        let rng = Mutex::new(self);
+        Random::new(move || {
+            let mut rng = rng.lock().expect("rng lock");
+            u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64())
+        })
     }
 
     /// An independent stream, so one part's draws do not shift another's.

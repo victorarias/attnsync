@@ -85,6 +85,7 @@ disallowed-methods = [
   { path = "tokio::runtime::Handle::block_on", reason = "the engine never blocks a runtime thread; the simulation alone builds runtimes", allow-invalid = true },
   { path = "tokio::runtime::Runtime::block_on", reason = "the engine never blocks a runtime thread; the simulation alone builds runtimes", allow-invalid = true },
   { path = "std::thread::Builder::spawn", reason = "work off the runtime goes behind a trait the simulation replaces" },
+  { path = "getrandom::fill", reason = "draw through attnsync_clock::Random, so a simulation seed replays", allow-invalid = true },
   { path = "std::thread::scope", reason = "work off the runtime goes behind a trait the simulation replaces" },
 ]
 

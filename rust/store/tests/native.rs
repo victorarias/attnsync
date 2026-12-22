@@ -57,6 +57,7 @@ async fn populate_fixture(db_path: &Path) {
     let store = Store::open(db_path, DbBackend::Native, Role::Home, cancel)
         .await
         .expect("open fixture store");
+    store.set_folder_id("folder-one").await.unwrap();
 
     store
         .transition_meta(
@@ -242,6 +243,12 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     )
     .await
     .expect("open schema_v1 fixture");
+
+    let id = store.folder_id().await.unwrap();
+    assert_eq!(id.as_deref(), Some("folder-one"));
+    let other = store.set_folder_id("folder-two").await.unwrap_err();
+    assert!(matches!(other, StoreError::InvalidArgument(_)), "{other}");
+    store.set_folder_id("folder-one").await.unwrap();
 
     let (meta, paths) = store.snapshot().await.unwrap();
     assert_eq!(meta.role, Role::Home);

@@ -74,10 +74,6 @@ pub struct StorageConfig {
     /// invisible to `Watch::pending()`) until the lag elapses or
     /// `Watch::barrier()` flushes them.
     pub watch_lag_us: u64,
-    /// Whether child events under a directory created in the same undrained
-    /// watch window are dropped (modeling Linux `inotify` adding a watch for a
-    /// new directory after children were already written inside it).
-    pub drop_new_dir_children: bool,
     /// Changes a watch holds before it reports an overflow.
     pub watch_capacity: usize,
     /// Recycle freed inode numbers immediately once unlinked, closed, and no
@@ -95,7 +91,6 @@ impl Default for StorageConfig {
             capacity: 1 << 30,
             max_latency_us: 2_000,
             watch_lag_us: 2_000,
-            drop_new_dir_children: true,
             watch_capacity: 1_024,
             reuse_inodes: false,
         }
@@ -165,7 +160,6 @@ struct State {
     rng: Rng,
     max_latency_us: u64,
     watch_lag_us: u64,
-    drop_new_dir_children: bool,
     swap_supported: bool,
     watch_capacity: usize,
     life: Arc<Life>,
@@ -720,67 +714,61 @@ impl State {
         self.clock.now()
     }
 
+    /// Reports a change to the watches that follow the folder that `path` is in.
     fn emit(&mut self, path: &Path) {
-        self.emit_kind(path, false);
+        self.emit_moved(path, &[]);
     }
 
-    fn emit_dir_created(&mut self, path: &Path) {
-        self.emit_kind(path, true);
-    }
-
-    fn emit_kind(&mut self, path: &Path, created_dir: bool) {
+    /// [`Self::emit`]. A watch stops following the folders `moved`, which have a
+    /// new name now, when it reports the event. notify does so too.
+    fn emit_moved(&mut self, path: &Path, moved: &[u64]) {
         let Ok((fs, comps)) = self.route(path) else {
             return;
         };
         let keys = self.fss[fs].keys(&comps);
-        let cap = self.watch_capacity;
-        let lag_us = self.watch_lag_us;
-        let drop_children = self.drop_new_dir_children;
-        let deliver_at = if lag_us > 0 {
-            let extra = self.rng.below(lag_us + 1).max(1);
-            Some(sim_instant() + Duration::from_micros(extra))
-        } else {
-            None
-        };
+        let ino_at = |comps: &[String]| self.fss[fs].walk_unchecked(comps).ok().flatten();
+        let ino = ino_at(&comps);
+        let parent = comps.split_last().and_then(|(_, parent)| ino_at(parent));
+        let deliver_at = (self.watch_lag_us > 0).then(|| {
+            let extra = self.rng.below(self.watch_lag_us + 1).max(1);
+            sim_instant() + Duration::from_micros(extra)
+        });
         self.watches.retain(|w| {
             let Some(w) = w.upgrade() else { return false };
-            if w.fs == fs && keys.starts_with(&w.root_keys) {
-                let mut q = w.queue.lock().expect("watch lock");
-                if keys == w.root_keys {
-                    let now = self.fss[fs].walk_unchecked(&comps).ok().flatten();
-                    // For good: a new folder may get the same number.
-                    q.root_replaced |= now != Some(w.root_ino);
-                } else if q.root_replaced {
-                    return true;
-                }
-                if drop_children
-                    && !created_dir
-                    && q.created_dirs
-                        .iter()
-                        .any(|d| keys.len() > d.len() && keys.starts_with(d))
-                {
-                    // Model Linux inotify adding a watch on a newly created
-                    // directory after children were already written inside it.
-                    return true;
-                }
-                if created_dir && drop_children {
-                    q.created_dirs.push(keys.clone());
-                }
-                if !q.overflow {
-                    if let Some(at) = deliver_at {
-                        q.in_flight.push((at, path.to_path_buf()));
-                    } else {
-                        q.paths.insert(path.to_path_buf());
-                        if q.paths.len() > cap {
-                            q.paths.clear();
-                            q.overflow = true;
-                        }
-                    }
-                }
+            let mut q = w.queue.lock().expect("watch lock");
+            let heard = if w.fs != fs || q.root_replaced {
+                false
+            } else if keys == w.root_keys {
+                // For good: a new folder may get the same number.
+                q.root_replaced = ino != Some(w.root_ino);
+                true
+            } else {
+                keys.starts_with(&w.root_keys) && parent.is_some_and(|p| q.follows.contains(&p))
+            };
+            let event = (path.to_path_buf(), moved.to_vec());
+            match deliver_at {
+                _ if !heard => q.follows.retain(|f| !moved.contains(f)),
+                Some(at) => q.in_flight.push((at, event)),
+                None => q.deliver(event, w.watch_capacity),
+            }
+            if heard {
                 w.notify.notify_one();
             }
             true
         });
+    }
+
+    /// The folders in the tree at `ino`.
+    fn folders_in(&self, fs: usize, ino: u64) -> Vec<u64> {
+        let mut found = Vec::new();
+        let mut left = vec![ino];
+        while let Some(ino) = left.pop() {
+            if let Body::Dir { entries, .. } = &self.fss[fs].inode(ino).body {
+                found.push(ino);
+                left.extend(entries.values().map(|(_, child)| *child));
+            }
+        }
+        found
     }
 
     fn die(&mut self, lose_unsynced: bool) {
@@ -934,16 +922,11 @@ impl State {
                 format!("{} exists", path.display()),
             ));
         }
-        let is_dir = matches!(body, Body::Dir { .. });
         let ino = f.alloc(body, now);
         let key = f.key(name);
         f.entries_mut(dir)?.insert(key, (name.to_owned(), ino));
         f.touch(dir, now);
-        if is_dir {
-            self.emit_dir_created(path);
-        } else {
-            self.emit(path);
-        }
+        self.emit(path);
         Ok((fs, ino))
     }
 
@@ -1014,18 +997,8 @@ impl State {
         f.touch_ctime(ib, now);
         f.touch(da, now);
         f.touch(db, now);
-        // A directory swapped into `a` or `b` may not be watched yet by
-        // inotify when children are written right after.
-        if b_is_dir {
-            self.emit_dir_created(a);
-        } else {
-            self.emit(a);
-        }
-        if a_is_dir {
-            self.emit_dir_created(b);
-        } else {
-            self.emit(b);
-        }
+        self.emit_moved(a, &self.folders_in(fs, ib));
+        self.emit_moved(b, &self.folders_in(fs, ia));
         Ok(())
     }
 
@@ -1071,11 +1044,7 @@ impl State {
         f.touch(df, now);
         f.touch(dt, now);
         self.emit(from);
-        if is_dir {
-            self.emit_dir_created(to);
-        } else {
-            self.emit(to);
-        }
+        self.emit_moved(to, &self.folders_in(fs, ino));
         Ok(())
     }
 
@@ -1137,7 +1106,7 @@ impl State {
         f.touch_ctime(ino, now);
         f.touch(dir, now);
         self.emit(from);
-        self.emit(to);
+        self.emit_moved(to, &self.folders_in(fs, ino));
         Ok(())
     }
 
@@ -1175,6 +1144,9 @@ impl State {
         f.touch_ctime(ino, now);
         f.touch(dir, now);
         self.emit(path);
+        for w in self.watches.iter().filter_map(Weak::upgrade) {
+            w.queue.lock().expect("watch lock").follows.remove(&ino);
+        }
         Ok(())
     }
 
@@ -1387,7 +1359,6 @@ impl Storage {
             rng,
             max_latency_us: cfg.max_latency_us,
             watch_lag_us: cfg.watch_lag_us,
-            drop_new_dir_children: cfg.drop_new_dir_children,
             swap_supported: cfg.swap_supported,
             refuse_watches: None,
             watch_capacity: cfg.watch_capacity,
@@ -2029,6 +2000,8 @@ impl Disk for MemDisk {
             st.fss[fs].entries(ino)?;
             let (_, comps) = st.route(root)?;
             let root_keys = st.fss[fs].keys(&comps);
+            let mut follows = BTreeSet::from([ino]);
+            follows.extend(st.resolve(&root.join(".attn")).ok().map(|(_, ino)| ino));
             let shared = Arc::new(WatchShared {
                 fs,
                 root_keys,
@@ -2036,11 +2009,14 @@ impl Disk for MemDisk {
                 watch_capacity: st.watch_capacity,
                 watch_lag_us: st.watch_lag_us,
                 life: self.life.clone(),
-                queue: Mutex::new(WatchQueue::default()),
+                queue: Mutex::new(WatchQueue {
+                    follows,
+                    ..WatchQueue::default()
+                }),
                 notify: Notify::new(),
             });
             st.watches.push(Arc::downgrade(&shared));
-            Ok(MemWatch(shared))
+            Ok(MemWatch(shared, self.clone()))
         })
         .await
     }
@@ -2474,8 +2450,9 @@ struct WatchShared {
 #[derive(Default)]
 struct WatchQueue {
     paths: BTreeSet<PathBuf>,
-    in_flight: Vec<(Instant, PathBuf)>,
-    created_dirs: Vec<Vec<String>>,
+    in_flight: Vec<(Instant, Event)>,
+    /// The folders whose entries it hears of, by inode as inotify does.
+    follows: BTreeSet<u64>,
     overflow: bool,
     degraded: Option<String>,
     lose_next_barrier: bool,
@@ -2484,38 +2461,60 @@ struct WatchQueue {
     root_replaced: bool,
 }
 
+/// What changed, and the folders to stop following.
+type Event = (PathBuf, Vec<u64>);
+
 impl WatchQueue {
+    fn deliver(&mut self, (path, moved): Event, cap: usize) {
+        self.follows.retain(|f| !moved.contains(f));
+        if !self.overflow {
+            self.paths.insert(path);
+            if self.paths.len() > cap {
+                self.paths.clear();
+                self.overflow = true;
+            }
+        }
+    }
+
     fn flush_ready(&mut self, now: Instant, cap: usize) -> Option<Instant> {
         if self.in_flight.is_empty() {
             return None;
         }
         let mut next_at: Option<Instant> = None;
         let pending = std::mem::take(&mut self.in_flight);
-        for (at, path) in pending {
+        for (at, event) in pending {
             if at <= now {
-                if !self.overflow {
-                    self.paths.insert(path);
-                    if self.paths.len() > cap {
-                        self.paths.clear();
-                        self.overflow = true;
-                    }
-                }
+                self.deliver(event, cap);
             } else {
                 next_at = Some(match next_at {
                     Some(prev) => prev.min(at),
                     None => at,
                 });
-                self.in_flight.push((at, path));
+                self.in_flight.push((at, event));
             }
         }
         next_at
     }
 }
 
-/// Changes under a folder, with optional delivery lag (`watch_lag_us`).
-pub struct MemWatch(Arc<WatchShared>);
+/// Changes in the folders it follows, with optional delivery lag
+/// (`watch_lag_us`).
+pub struct MemWatch(Arc<WatchShared>, MemDisk);
 
 impl Watch for MemWatch {
+    async fn follow(&self, dir: &Path) {
+        let followed = self.1.read(|st| {
+            let (fs, ino) = st.resolve(dir)?;
+            st.fss[fs].entries(ino)?;
+            if fs == self.0.fs {
+                self.0.queue.lock().expect("watch lock").follows.insert(ino);
+            }
+            Ok(())
+        });
+        // Like a folder that is gone, a dead machine is reported elsewhere.
+        let _ = followed.await;
+    }
+
     async fn next(&self) -> io::Result<WatchEvent> {
         loop {
             if self.0.life.is_dead() {
@@ -2529,11 +2528,9 @@ impl Watch for MemWatch {
                 if q.overflow {
                     q.overflow = false;
                     q.paths.clear();
-                    q.created_dirs.clear();
                     return Ok(WatchEvent::Overflow);
                 }
                 if !q.paths.is_empty() {
-                    q.created_dirs.clear();
                     let paths = std::mem::take(&mut q.paths).into_iter().collect();
                     return Ok(WatchEvent::Changed(paths));
                 }

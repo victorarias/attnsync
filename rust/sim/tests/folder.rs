@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use attnsync_clock::Clock;
+use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
     StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
@@ -51,6 +51,7 @@ fn path(s: &str) -> NfcPath {
 struct Machine {
     st: Storage,
     clock: SimClock,
+    random: Random,
     tracker: TaskTracker,
     cancel: CancellationToken,
 }
@@ -66,6 +67,7 @@ impl Machine {
         Self {
             clock: st.clock(),
             st,
+            random: Rng::new(seed).into_random(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
         }
@@ -91,6 +93,7 @@ impl Machine {
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
                 initial_role: Role::Home,
+                random: self.random.clone(),
             },
             hook,
             &self.tracker,
@@ -115,6 +118,35 @@ impl Machine {
 
     fn tree(&self) -> Tree {
         self.st.tree(Path::new(FOLDER), &[".attn"])
+    }
+
+    /// What is in `dir`, by the paths below it.
+    fn under(&self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+        let files = self.st.tree(Path::new(dir), &[]).into_iter();
+        files
+            .filter_map(|(path, item)| match item {
+                Item::File { content, .. } => Some((path, content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rows of a table that no folder has open.
+    async fn closed_table(&self) -> BTreeMap<String, EntryKind> {
+        let store = Store::open(
+            Path::new("/data/folder.sqlite"),
+            self.st.disk().db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(store.list_intents().await.unwrap().is_empty());
+        let (_, rows) = store.snapshot().await.unwrap();
+        store.close().await.unwrap();
+        rows.into_iter()
+            .map(|r| (r.path.as_str().to_owned(), r.kind))
+            .collect()
     }
 
     async fn sleep(&self, d: Duration) {
@@ -409,12 +441,20 @@ fn a_failed_table_write_stops_the_folder_with_an_error() {
 /// anything else touches the folder.
 #[test]
 fn a_failed_apply_is_settled_before_the_next_scan_or_apply() {
-    for after in 0..40 {
+    for (after, downloaded) in (0..40).flat_map(|n| [(n, false), (n, true)]) {
         block_on(5, async {
             let m = Machine::new(&StorageConfig::default(), 5);
             m.write("a.md", b"old");
             let folder = m.open().await;
             folder.wait_scan_current().await.unwrap();
+            let new = if downloaded {
+                let mut w = folder.begin_stage(3).await.unwrap();
+                w.write_chunk(b"new").await.unwrap();
+                let staged = w.finish(hash(b"new"), false, m.clock.now()).await;
+                StagedContent::StagedFile(staged.unwrap())
+            } else {
+                bytes(b"new", &m.clock)
+            };
             m.st.arm(Fault {
                 after,
                 kind: FaultKind::Fail,
@@ -424,11 +464,13 @@ fn a_failed_apply_is_settled_before_the_next_scan_or_apply() {
                 .apply_replace(
                     path("a.md"),
                     Some(file_kind(b"old")),
-                    bytes(b"new", &m.clock),
+                    new,
                     ApplyMeta::default(),
                 )
                 .await;
             m.st.disarm();
+            // Time for the folder to tidy up its stage, before anyone asks.
+            m.sleep(Duration::from_millis(10)).await;
             let done = folder
                 .apply_create(path("b.md"), bytes(b"b", &m.clock), ApplyMeta::default())
                 .await;
@@ -441,6 +483,9 @@ fn a_failed_apply_is_settled_before_the_next_scan_or_apply() {
             if first.is_ok() {
                 assert_eq!(*a, file_kind(b"new"));
             }
+            let trash = [m.under(TRASH), m.under("/folder/.attn/trash")];
+            let old = trash.iter().any(|t| t.values().any(|c| c == b"old"));
+            assert!(old || *a == file_kind(b"old"), "after={after}: lost");
             folder.close().await.unwrap();
             m.all_tasks_end().await;
         });
@@ -1034,9 +1079,11 @@ fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
                 for i in 0..5 {
                     m.write(&format!("{i}.md"), b"in the old folder only");
                 }
+                let id = m.under(FOLDER)[".attn/folder-id"].clone();
                 let (root, old) = (Path::new(FOLDER), Path::new("/old"));
                 m.st.disk().rename_noreplace(root, old).await.unwrap();
                 m.write(".attn/marker", b"m");
+                m.write(".attn/folder-id", &id);
                 m.st.user_mkdir(Path::new("/folder/.attn/stage")).unwrap();
                 m.write("a.md", b"one");
                 if asks {
@@ -1071,7 +1118,9 @@ fn a_new_folder_with_the_old_inode_is_still_watched() {
         folder.wait_scan_current().await.unwrap();
         let (disk, root) = (m.st.disk(), Path::new(FOLDER));
         let old = disk.lstat(root).await.unwrap().inode;
+        let id = m.under(FOLDER)[".attn/folder-id"].clone();
         m.remove(".attn/marker");
+        m.remove(".attn/folder-id");
         for dir in [
             "/folder/.attn/stage",
             "/folder/.attn/trash",
@@ -1084,6 +1133,7 @@ fn a_new_folder_with_the_old_inode_is_still_watched() {
         }
         m.st.user_mkdir(Path::new("/folder/.attn/stage")).unwrap();
         m.write(".attn/marker", b"m");
+        m.write(".attn/folder-id", &id);
         assert_eq!(disk.lstat(root).await.unwrap().inode, old);
         m.sleep(Duration::from_secs(1)).await;
 
@@ -1092,6 +1142,377 @@ fn a_new_folder_with_the_old_inode_is_still_watched() {
         assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         folder.close().await.unwrap();
         m.all_tasks_end().await;
+    });
+}
+
+/// Everything in the table would look deleted, and every peer would delete it.
+#[test]
+fn a_table_refuses_another_folder() {
+    block_on(24, async {
+        let m = Machine::new(&StorageConfig::default(), 24);
+        m.write("a.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        folder.close().await.unwrap();
+        let rows = m.closed_table().await;
+
+        let (disk, root) = (m.st.disk(), Path::new(FOLDER));
+        disk.rename_noreplace(root, Path::new("/away"))
+            .await
+            .unwrap();
+        m.write(".attn/marker", b"m");
+        m.write("b.md", b"another folder");
+        for id in [None, Some([b'0'; 32])] {
+            if let Some(id) = id {
+                m.write(".attn/folder-id", &id);
+            }
+            let refused = m.open_on(m.st.disk()).await.err().unwrap();
+            assert!(matches!(refused, FolderError::OtherFolder(_)), "{refused}");
+            assert_eq!(m.closed_table().await, rows);
+        }
+        // An id that cannot be read is no other folder. The error names the file.
+        let id = Path::new("/folder/.attn/folder-id");
+        m.st.user_remove(id).unwrap();
+        m.st.user_mkdir(id).unwrap();
+        let failed = m.open_on(m.st.disk()).await.err().unwrap();
+        assert!(matches!(failed, FolderError::Swap(SwapError::Io(_))));
+        assert!(
+            failed.to_string().contains(id.to_str().unwrap()),
+            "{failed}"
+        );
+        disk.remove_empty_dir(id).await.unwrap();
+
+        // Back again, under any name or as a copy with its `.attn`.
+        disk.swap(root, Path::new("/away")).await.unwrap();
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), rows);
+        folder.close().await.unwrap();
+
+        // The way out for whoever means it: a new table.
+        disk.swap(root, Path::new("/away")).await.unwrap();
+        m.st.user_remove(Path::new("/data/folder.sqlite")).unwrap();
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The folder and its table must agree on the id wherever the power fails, or the
+/// folder would never open again.
+#[test]
+fn a_first_open_cut_by_a_power_loss_does_not_lock_the_folder_out() {
+    for lose_unsynced in [true, false] {
+        for after in 0.. {
+            let died = block_on(30, async {
+                let m = Machine::new(&StorageConfig::default(), 30);
+                m.write("a.md", b"one");
+                m.st.arm(Fault {
+                    after,
+                    kind: FaultKind::CrashBefore { lose_unsynced },
+                    under: None,
+                });
+                if let Ok(folder) = m.open_on(m.st.disk()).await {
+                    let _ = folder.wait_scan_current().await;
+                    let _ = folder.close().await;
+                }
+                m.st.disarm();
+                let died = m.st.death().is_some();
+                let disk = if died { m.st.restart() } else { m.st.disk() };
+                let opened = m.open_on(disk).await;
+                let folder = opened.unwrap_or_else(|e| panic!("after {after}: {e}"));
+                folder.wait_scan_current().await.unwrap();
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+                died
+            });
+            // Until every write of the first open and scan was one of them.
+            if !died {
+                break;
+            }
+        }
+    }
+}
+
+/// Another folder takes the root's name at any moment, also during the hourly
+/// scan, which records a delete at once.
+#[test]
+fn another_folder_at_the_root_stops_the_folder_and_deletes_no_rows() {
+    // The hourly scan of 20 files takes about 60 ms.
+    for after_ms in 0..80 {
+        block_on(25, async {
+            let m = Machine::new(&StorageConfig::default(), 25);
+            for i in 0..20 {
+                m.write(&format!("{i:02}.md"), b"one");
+            }
+            m.st.user_write(Path::new("/other/.attn/marker"), b"m", false)
+                .unwrap();
+            let opened = m.clock.instant();
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let rows = table(&folder).await.unwrap();
+
+            let hour = opened + Duration::from_secs(3600);
+            m.clock
+                .sleep_until(hour + Duration::from_millis(after_ms))
+                .await;
+            m.st.disk()
+                .swap(Path::new(FOLDER), Path::new("/other"))
+                .await
+                .unwrap();
+            let stopped = folder.wait_scan_current().await.unwrap_err();
+            assert!(
+                stopped.to_string().contains("not the folder"),
+                "after {after_ms} ms: {stopped}"
+            );
+            m.all_tasks_end().await;
+            assert_eq!(m.closed_table().await, rows, "after {after_ms} ms");
+        });
+    }
+}
+
+/// `mkdir -p d/e/f` and then a file in it, at every moment of the scan that finds
+/// the folders. No watcher is there in time by itself.
+#[test]
+fn a_file_in_a_new_folder_is_never_missed() {
+    for seed in 0..4 {
+        for after_us in (0..160_000).step_by(1_000) {
+            block_on(seed, async {
+                let m = Machine::new(&StorageConfig::default(), seed);
+                let folder = m.open().await;
+                folder.wait_scan_current().await.unwrap();
+                m.st.user_mkdir(Path::new("/folder/d/e/f")).unwrap();
+                m.sleep(Duration::from_micros(after_us)).await;
+                m.write("d/e/f/a.md", b"one");
+                folder.wait_scan_current().await.unwrap();
+                assert_eq!(
+                    table(&folder).await.unwrap(),
+                    kinds(&m.tree()),
+                    "seed {seed}, after {after_us} us"
+                );
+                // And the folder is followed from then on, also by its next name.
+                m.write("d/e/f/a.md", b"two");
+                folder.wait_scan_current().await.unwrap();
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                m.st.disk()
+                    .rename_noreplace(Path::new("/folder/d/e"), Path::new("/folder/g"))
+                    .await
+                    .unwrap();
+                folder.wait_scan_current().await.unwrap();
+                m.write("g/f/a.md", b"three");
+                folder.wait_scan_current().await.unwrap();
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+            });
+        }
+    }
+}
+
+/// A connection can hold a download longer than the folder stays open. Neither
+/// finishing nor giving up may touch a download of the folder's next life, also
+/// after someone deleted the table.
+#[test]
+fn a_download_that_outlives_its_folder_touches_no_other() {
+    for (finishes, new_table) in [(true, false), (false, false), (true, true), (false, true)] {
+        block_on(26, async {
+            let m = Machine::new(&StorageConfig::default(), 26);
+            let folder = m.open().await;
+            let begin = async |folder: &Folder| {
+                let mut w = folder.begin_stage(6).await.unwrap();
+                w.write_chunk(b"new").await.unwrap();
+                w
+            };
+            let old = begin(&folder).await;
+            let staged = begin(&folder).await;
+            let staged = staged.finish(hash(b"new"), false, m.clock.now()).await;
+            folder.close().await.unwrap();
+            if new_table {
+                for (name, _) in m.under("/data") {
+                    m.st.user_remove(&Path::new("/data").join(name)).unwrap();
+                }
+            }
+
+            let folder = m.open().await;
+            let mut new = begin(&folder).await;
+            if finishes {
+                let done = old.finish(hash(b"new"), false, m.clock.now()).await;
+                assert!(done.is_err(), "{done:?}");
+            } else {
+                old.abort().await;
+            }
+            let elsewhere = Machine::new(&StorageConfig::default(), 27);
+            let other = elsewhere.open().await;
+            let of_other = begin(&other).await;
+            let of_other = of_other.finish(hash(b"new"), false, m.clock.now()).await;
+            for staged in [staged.unwrap(), of_other.unwrap()] {
+                let staged = StagedContent::StagedFile(staged);
+                let refused = folder
+                    .apply_create(path("old.md"), staged, ApplyMeta::default())
+                    .await;
+                assert!(
+                    matches!(&refused, Err(FolderError::Swap(SwapError::InvalidArgument(why)))
+                        if why.contains("was staged for another folder")),
+                    "{refused:?}"
+                );
+            }
+            other.close().await.unwrap();
+            elsewhere.all_tasks_end().await;
+
+            new.write_chunk(b"est").await.unwrap();
+            let staged = new.finish(hash(b"newest"), false, m.clock.now()).await;
+            let staged = StagedContent::StagedFile(staged.unwrap());
+            let done = folder
+                .apply_create(path("new.md"), staged, ApplyMeta::default())
+                .await
+                .unwrap();
+            assert!(matches!(done, SwapOutcome::Applied { .. }), "{done:?}");
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(
+                kinds(&m.tree()),
+                BTreeMap::from([("new.md".into(), file_kind(b"newest"))])
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A connection that keeps dropping must not fill the disk.
+#[test]
+fn a_dropped_download_leaves_nothing_in_the_stage() {
+    block_on(27, async {
+        let m = Machine::new(&StorageConfig::default(), 27);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        for finishes in [false, true] {
+            let mut w = folder.begin_stage(3).await.unwrap();
+            w.write_chunk(b"new").await.unwrap();
+            assert_eq!(m.under("/folder/.attn/stage").len(), 1);
+            if finishes {
+                drop(w.finish(hash(b"new"), false, m.clock.now()).await.unwrap());
+            } else {
+                drop(w);
+            }
+            m.sleep(Duration::from_millis(10)).await;
+            assert_eq!(m.under("/folder/.attn/stage"), BTreeMap::new());
+        }
+        assert_eq!(m.under(TRASH), BTreeMap::new());
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Emptying the trash, reading a large file and scanning can take minutes. Whoever
+/// closes the app does not wait for them.
+#[test]
+fn stopping_does_not_wait_for_long_work() {
+    #[derive(Clone, Copy, Debug)]
+    enum Long {
+        Trash,
+        Scan,
+        Read,
+    }
+    for work in [Long::Trash, Long::Scan, Long::Read] {
+        for cancels in [true, false] {
+            block_on(28, async {
+                let m = Machine::new(&StorageConfig::default(), 28);
+                m.sleep(Duration::from_secs(60 * 24 * 3600)).await;
+                let old = m.clock.now() - Duration::from_secs(50 * 24 * 3600);
+                match work {
+                    Long::Trash => {
+                        for i in 0..1_000 {
+                            let file = format!("{TRASH}/{i}");
+                            m.st.user_write(Path::new(&file), b"old", false).unwrap();
+                            m.st.user_set_mtime(Path::new(&file), old).unwrap();
+                        }
+                    }
+                    Long::Scan => (0..1_000).for_each(|i| m.write(&format!("{i}"), b"one")),
+                    Long::Read => {}
+                }
+                let folder = m.open().await;
+                if let Long::Read = work {
+                    folder.wait_scan_current().await.unwrap();
+                    m.write("a.md", &vec![1; 200 << 17]);
+                    folder.wait_scan_current().await.unwrap();
+                    let meta = ApplyMeta {
+                        accepted: Some(("outpost".into(), 1)),
+                        ..ApplyMeta::default()
+                    };
+                    let rename = folder.apply_rename_case(path("a.md"), path("A.md"), None, meta);
+                    tokio::select! {
+                        biased;
+                        done = rename => panic!("{done:?}"),
+                        () = m.sleep(Duration::from_millis(30)) => {}
+                    }
+                } else {
+                    m.sleep(Duration::from_millis(100)).await;
+                }
+
+                let asked = m.clock.instant();
+                if cancels {
+                    m.cancel.cancel();
+                    m.all_tasks_end().await;
+                } else {
+                    folder.close().await.unwrap();
+                }
+                let took = m.clock.instant() - asked;
+                assert!(
+                    took < Duration::from_millis(50),
+                    "{work:?}, cancels: {cancels}: {took:?}"
+                );
+                if let Long::Trash = work {
+                    assert!(m.under(TRASH).len() > 900);
+                }
+                assert!(!m.tree().contains_key("A.md"));
+            });
+        }
+    }
+}
+
+/// Stops the folder at one crash point, as the app closing would.
+struct StopAt(CrashPoint, CancellationToken);
+
+impl SwapHook for StopAt {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == self.0 {
+            self.1.cancel();
+        }
+        Box::pin(async {})
+    }
+}
+
+/// What it took out of the folder is in the trash, and the table is right, before
+/// the folder ends.
+#[test]
+fn an_apply_that_has_begun_its_change_finishes_when_stopped() {
+    block_on(29, async {
+        let m = Machine::new(&StorageConfig::default(), 29);
+        m.write("a.md", b"old");
+        let stop = StopAt(CrashPoint::AfterSwapBeforeDispose, m.cancel.clone());
+        let folder = m
+            .open_with(m.st.disk(), Some(Arc::new(stop)))
+            .await
+            .unwrap();
+        folder.wait_scan_current().await.unwrap();
+        let done = folder
+            .apply_replace(
+                path("a.md"),
+                Some(file_kind(b"old")),
+                bytes(b"new", &m.clock),
+                ApplyMeta::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(done, SwapOutcome::Applied { .. }), "{done:?}");
+        m.all_tasks_end().await;
+        let rows = m.closed_table().await;
+        assert_eq!(rows, BTreeMap::from([("a.md".into(), file_kind(b"new"))]));
+        assert_eq!(rows, kinds(&m.tree()));
+        assert_eq!(m.under(TRASH)["a.md"], b"old");
     });
 }
 
@@ -1298,6 +1719,21 @@ impl Run {
         for _ in 0..steps {
             self.m.sleep(Duration::from_micros(rng.below(60_000))).await;
             let rel = NAMES[rng.index(NAMES.len())];
+            let new = self.content("engine");
+            let new = if rng.chance(50) {
+                let Ok(mut w) = folder.begin_stage(new.len() as u64).await else {
+                    return;
+                };
+                if w.write_chunk(&new).await.is_err() {
+                    continue;
+                }
+                match w.finish(hash(&new), false, self.m.clock.now()).await {
+                    Ok(staged) => StagedContent::StagedFile(staged),
+                    Err(_) => continue,
+                }
+            } else {
+                bytes(&new, &self.m.clock)
+            };
             let Ok(rows) = table(folder).await else {
                 return;
             };
@@ -1305,7 +1741,6 @@ impl Run {
                 bump_counter: true,
                 ..ApplyMeta::default()
             };
-            let new = bytes(&self.content("engine"), &self.m.clock);
             let done = match rows.get(rel) {
                 Some(expected @ EntryKind::File { .. }) => {
                     // Remember the bytes the table speaks of, if they are there.

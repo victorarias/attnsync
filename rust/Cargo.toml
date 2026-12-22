@@ -15,6 +15,7 @@ attnsync-link = { path = "link" }
 attnsync-store = { path = "store" }
 blake3 = "1.8"
 caseless = "0.2"
+getrandom = "0.4"
 notify = "8.2"
 proptest = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }

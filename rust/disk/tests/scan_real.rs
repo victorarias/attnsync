@@ -73,6 +73,8 @@ async fn real_disk_scan_detects_ctime_restored_mtime_skips_fifo_and_handles_syml
         .unwrap();
     let opts = ScanOptions {
         deletes: Deletes::AtOnce,
+        root_id: None,
+        follow: None,
         root: &root,
         marker_abs: &marker,
         fs_behavior: beh,

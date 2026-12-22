@@ -1175,18 +1175,16 @@ impl Disk for RealDisk {
                 )
                 .map_err(|e| io::Error::other(e.to_string()))?;
 
-                // It fails at the first folder it cannot watch, such as past
-                // `max_user_watches`, and keeps those before it. They still
-                // report.
-                if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-                    shared.queue.lock().expect("watch queue lock").degraded = Some(e.to_string());
+                follow_dir(&shared, &mut watcher, &root);
+                if FOLLOWS_ONE_FOLDER {
+                    follow_dir(&shared, &mut watcher, &root.join(".attn"));
                 }
 
                 Ok(RealWatch {
                     root: root_for_watch,
                     pool,
                     shared,
-                    _watcher: Mutex::new(watcher),
+                    watcher: Arc::new(Mutex::new(watcher)),
                 })
             })
             .await
@@ -1291,6 +1289,36 @@ impl DiskFile for RealFile {
     }
 }
 
+/// inotify watches one folder, FSEvents a whole tree. notify can add the folders
+/// below by itself, but it does so after it reported them, and leaves out the
+/// rest of a tree when one folder in it vanishes meanwhile.
+const FOLLOWS_ONE_FOLDER: bool = cfg!(target_os = "linux");
+
+fn follow_dir(shared: &WatchShared, watcher: &mut RecommendedWatcher, dir: &Path) {
+    let mode = if FOLLOWS_ONE_FOLDER {
+        RecursiveMode::NonRecursive
+    } else {
+        RecursiveMode::Recursive
+    };
+    let Err(e) = watcher.watch(dir, mode) else {
+        return;
+    };
+    let harmless = match &e.kind {
+        notify::ErrorKind::PathNotFound => true,
+        // Nobody can read a folder without permission either.
+        notify::ErrorKind::Io(e) => matches!(
+            e.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::PermissionDenied
+        ),
+        _ => false,
+    };
+    if !harmless {
+        shared.queue.lock().expect("watch queue lock").degraded = Some(e.to_string());
+    }
+}
+
 struct WatchShared {
     queue: Mutex<WatchQueue>,
     notify: Notify,
@@ -1316,7 +1344,7 @@ pub struct RealWatch {
     root: PathBuf,
     pool: Arc<Pool>,
     shared: Arc<WatchShared>,
-    _watcher: Mutex<RecommendedWatcher>,
+    watcher: Arc<Mutex<RecommendedWatcher>>,
 }
 
 struct BarrierCleanup {
@@ -1336,6 +1364,20 @@ impl Drop for BarrierCleanup {
 }
 
 impl Watch for RealWatch {
+    async fn follow(&self, dir: &Path) {
+        if !FOLLOWS_ONE_FOLDER {
+            return;
+        }
+        let (shared, watcher) = (self.shared.clone(), self.watcher.clone());
+        let dir = dir.to_path_buf();
+        let followed = self.pool.run(move || {
+            let mut watcher = watcher.lock().expect("watcher lock");
+            follow_dir(&shared, &mut watcher, &dir);
+            Ok(())
+        });
+        let _ = followed.await;
+    }
+
     async fn next(&self) -> io::Result<WatchEvent> {
         loop {
             let notified = self.shared.notify.notified();

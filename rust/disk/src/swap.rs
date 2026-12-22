@@ -16,6 +16,7 @@ use attnsync_kernel::MachineTag;
 use attnsync_store::{
     AgreedStamp, EntryKind, Hash, Intent, IntentOp, NewIntent, NfcPath, PathRow, Store, StoreError,
 };
+use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::entry::{
@@ -111,6 +112,7 @@ impl From<ScanError> for SwapError {
         match e {
             ScanError::FolderMissing(p) => SwapError::FolderMissing(p),
             ScanError::MarkerMissing(p) => SwapError::MarkerMissing(p),
+            ScanError::RootReplaced(p) => SwapError::FolderMissing(p),
             ScanError::Store(s) => SwapError::Store(s),
             ScanError::Io(ioe) => SwapError::Io(ioe),
             ScanError::Cancelled => SwapError::Store(StoreError::Cancelled),
@@ -129,6 +131,8 @@ pub struct SwapContext<'a> {
     pub stage_alloc: &'a StageAllocator,
     pub accepted_keep_last: usize,
     pub hook: Option<&'a dyn SwapHook>,
+    /// Ends an op that has not changed anything yet.
+    pub cancel: &'a CancellationToken,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -476,7 +480,11 @@ pub async fn apply_rename_case<D: Disk, C: Clock>(
         Err(e) => return Err(SwapError::Io(e)),
     };
     let new_entry = if meta.accepted.is_some() {
-        match read_entry_kind(disk, &from_abs, &from_meta).await {
+        let read = tokio::select! {
+            read = read_entry_kind(disk, &from_abs, &from_meta) => read,
+            () = ctx.cancel.cancelled() => return Err(StoreError::Cancelled.into()),
+        };
+        match read {
             Ok(kind) => Some(kind),
             Err(SwapError::Io(e)) if is_unreadable_err(&e) => None,
             Err(e) => return Err(e),
@@ -583,7 +591,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         };
         if let StagedContent::StagedFile(staged) = &content {
             // Best effort: the sweep at the next start takes what stays.
-            let _ = self.trash(&staged.stage_abs, path).await;
+            let _ = self.trash(staged.abs(), path).await;
         }
         refusal.map(Err)
     }

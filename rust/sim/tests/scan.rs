@@ -93,6 +93,8 @@ fn scan_indexes_tree_skips_unchanged_and_detects_ctime_mtime_restoration() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -184,6 +186,8 @@ fn scan_stored_racy_flag_survives_partial_scan_and_restart_and_clears_without_bu
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -322,6 +326,8 @@ fn scan_handles_linux_nfc_normalization_collisions_and_unreadable_entries_withou
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -454,6 +460,8 @@ fn scan_health_checks_block_mass_deletion_when_marker_or_root_missing() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -480,6 +488,8 @@ fn scan_health_checks_block_mass_deletion_when_marker_or_root_missing() {
         // Missing folder root -> `FolderMissing`.
         let missing_opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new("/no-such-folder"),
             marker_abs: Path::new("/no-such-folder/.attn/marker"),
             fs_behavior: beh,
@@ -526,6 +536,8 @@ fn scan_scoped_ensures_ancestors_prunes_replaced_dirs_and_respects_apfs_spelling
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -653,6 +665,8 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                 });
                 let opts = ScanOptions {
                     deletes: Deletes::AtOnce,
+                    root_id: None,
+                    follow: None,
                     root: Path::new(FOLDER),
                     marker_abs: Path::new(MARKER),
                     fs_behavior: beh,
@@ -689,6 +703,8 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
                 let cancel2 = CancellationToken::new();
                 let opts2 = ScanOptions {
                     deletes: Deletes::AtOnce,
+                    root_id: None,
+                    follow: None,
                     root: Path::new(FOLDER),
                     marker_abs: Path::new(MARKER),
                     fs_behavior: beh,
@@ -742,6 +758,8 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -822,6 +840,8 @@ fn scan_crash_at_every_disk_write_and_db_write_failure_preserve_consistency() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -874,6 +894,8 @@ fn scan_scoped_ignores_do_not_delete_live_ancestors_and_handles_collisions_and_c
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1079,6 +1101,8 @@ fn scan_scoped_ignores_do_not_delete_live_ancestors_and_handles_collisions_and_c
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1166,6 +1190,8 @@ fn scan_full_deletions_exec_bit_symlink_dir_invalid_name_cancel_and_multibatch_p
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1338,6 +1364,8 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
         let empty = IgnoreList::empty();
         let opts_empty = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1376,6 +1404,8 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
             .unwrap();
             let opts_e = ScanOptions {
                 deletes: Deletes::AtOnce,
+                root_id: None,
+                follow: None,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh_p,
@@ -1391,6 +1421,8 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
             let ign_p = IgnoreList::new(vec![IgnoreRule::new(pattern, false)]);
             let opts_i = ScanOptions {
                 deletes: Deletes::AtOnce,
+                root_id: None,
+                follow: None,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh_p,
@@ -1435,6 +1467,8 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
         let ign = IgnoreList::new(vec![IgnoreRule::new("*.log", false)]);
         let opts_ign = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1504,6 +1538,8 @@ fn finding_2_scan_commits_large_rename_in_one_atomic_transaction() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1581,6 +1617,8 @@ fn finding_9_collision_protects_all_existing_rows_matching_fold_key() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1648,6 +1686,8 @@ fn finding_10_future_mtime_is_not_rehashed_on_subsequent_scans() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1856,6 +1896,8 @@ fn finding_11_single_file_io_error_during_hash_reports_unreadable_and_keeps_row(
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -1941,6 +1983,8 @@ fn finding_12_reappeared_file_before_commit_drops_delete() {
         .unwrap();
         let opts = ScanOptions {
             deletes: Deletes::AtOnce,
+            root_id: None,
+            follow: None,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,

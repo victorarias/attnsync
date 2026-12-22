@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use attnsync_clock::{Clock, Instant};
+use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::{MachineTag, fold_key};
 use attnsync_store::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedTermMode, EntryKind, FolderMeta, FollowsUpdate,
@@ -31,15 +31,16 @@ use attnsync_store::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use crate::{
-    ApplyMeta, Deletes, Disk, FileType, FsBehavior, IgnoreList, NameError, ScanOptions, ScanReport,
-    StageAllocator, StageWriter, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome,
-    TrashConfig, Watch, WatchEvent, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
-    apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir, prune_folder_trash,
-    recover_intents, scan_full, scan_scoped, settle_pending,
+    ApplyMeta, Deletes, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError,
+    ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
+    SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_create,
+    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
+    check_folder_health, fallback_trash_dir, prune_folder_trash, recover_intents, scan_full,
+    scan_scoped, settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
@@ -64,6 +65,9 @@ pub const ACCEPTED_KEEP_LAST: usize = 64;
 /// 60 ms was the slowest of 30 on btrfs.
 const BARRIER_DEADLINE: Duration = Duration::from_secs(5);
 
+/// In `.attn`: which folder this is, wherever it is moved or copied to.
+const ID_FILE: &str = "folder-id";
+
 #[derive(Clone, Debug)]
 pub struct FolderConfig {
     pub root: PathBuf,
@@ -76,6 +80,7 @@ pub struct FolderConfig {
     pub machine: MachineTag,
     /// The role of a new table. An existing one keeps its own.
     pub initial_role: Role,
+    pub random: Random,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +107,7 @@ pub enum FolderStatus {
 #[derive(Debug)]
 pub enum FolderError {
     Swap(SwapError),
+    OtherFolder(OtherFolder),
     /// The folder stopped, now or before the call.
     Stopped(String),
 }
@@ -110,6 +116,7 @@ impl fmt::Display for FolderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FolderError::Swap(e) => write!(f, "{e}"),
+            FolderError::OtherFolder(e) => write!(f, "{e}"),
             FolderError::Stopped(reason) => write!(f, "the folder stopped: {reason}"),
         }
     }
@@ -120,6 +127,26 @@ impl std::error::Error for FolderError {}
 impl<E: Into<SwapError>> From<E> for FolderError {
     fn from(e: E) -> Self {
         FolderError::Swap(e.into())
+    }
+}
+
+/// The folder at the root is not the one in the table: another one was put
+/// there, or its `.attn` is gone. To the table, everything in it would look
+/// deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherFolder {
+    pub root: PathBuf,
+}
+
+impl fmt::Display for OtherFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is not the folder that its table describes: .attn/{ID_FILE} is missing or \
+             names another one. Put the folder back, or delete the table: the files are then \
+             compared by content, and none is lost",
+            self.root.display()
+        )
     }
 }
 
@@ -140,8 +167,12 @@ struct Place {
     fs_behavior: FsBehavior,
     ignores: IgnoreList,
     machine: MachineTag,
+    /// What [`ID_FILE`] and the table hold.
+    id: String,
     stage_alloc: StageAllocator,
     hook: Option<Arc<dyn SwapHook>>,
+    /// Ends the task, once an apply that has begun its change is through.
+    stop: CancellationToken,
 }
 
 impl Place {
@@ -157,6 +188,7 @@ impl Place {
             stage_alloc: &self.stage_alloc,
             accepted_keep_last: ACCEPTED_KEEP_LAST,
             hook: self.hook.as_deref(),
+            cancel: &self.stop,
         }
     }
 }
@@ -164,16 +196,43 @@ impl Place {
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type Job<D, C> = Box<dyn for<'a> FnOnce(&'a mut Actor<D, C>) -> BoxFuture<'a, Step> + Send>;
 
-/// What a turn of the task means for the folder: it goes on, or stops for this
-/// reason.
+/// What a turn of the task means for the folder: it goes on, or stops.
 type Step = Result<(), Stop>;
 
-struct Stop(String);
+enum Stop {
+    /// Someone asked for it.
+    Asked,
+    Failed(String),
+}
 
 impl<E: Into<SwapError>> From<E> for Stop {
     fn from(e: E) -> Self {
-        Stop(e.into().to_string())
+        match e.into() {
+            SwapError::Store(StoreError::Cancelled) => Stop::Asked,
+            e => Stop::Failed(e.to_string()),
+        }
     }
+}
+
+impl From<OtherFolder> for Stop {
+    fn from(e: OtherFolder) -> Self {
+        Stop::Failed(e.to_string())
+    }
+}
+
+/// Awaits `work` and, when asked to stop, ends its use of the table. An apply is
+/// never awaited in here, so it can finish what it began.
+async fn stoppable<T>(
+    stop: &CancellationToken,
+    table: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        done = &mut work => return done,
+        () = stop.cancelled() => table.cancel(),
+    }
+    work.await
 }
 
 pub struct LocalFolder<D: Disk, C: Clock> {
@@ -182,11 +241,15 @@ pub struct LocalFolder<D: Disk, C: Clock> {
     jobs: mpsc::Sender<Job<D, C>>,
     status: watch::Receiver<FolderStatus>,
     task: JoinHandle<Step>,
+    stop: DropGuard,
 }
 
 impl<D: Disk, C: Clock> LocalFolder<D, C> {
     /// Recovers the folder and starts its task. The task starts the watcher and
     /// scans the whole folder before it takes the first job.
+    ///
+    /// The task ends when `cancel` is cancelled or the folder is dropped.
+    /// Everything it holds is free once `tracker` is empty.
     pub async fn open(
         disk: D,
         clock: C,
@@ -211,22 +274,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let marker_abs = root.join(&cfg.marker);
         check_folder_health(&disk, &root, &marker_abs).await?;
 
-        let attn = root.join(".attn");
-        let stage_dir = attn.join("stage");
-        make_dir_if_missing(&disk, &attn).await?;
-        // Nobody else reads what is in progress, or what came from a folder that
-        // they could not read.
-        make_private_dir(&disk, &stage_dir).await?;
-        make_private_dir(&disk, &fallback_trash_dir(&root)).await?;
-        // The stage holds the only copy of what a swap took out, so its own
-        // name must survive a power loss.
-        disk.sync_dir(&attn).await?;
-        disk.sync_dir(&root).await?;
-
         let trash = TrashConfig {
             dir: trash_dir(&disk, &cfg.trash.dir).await,
             ..cfg.trash
         };
+        let attn = root.join(".attn");
         if trash.dir.starts_with(&root) && !trash.dir.starts_with(&attn) {
             return Err(StoreError::InvalidArgument(format!(
                 "the trash {} is inside the folder and would sync",
@@ -235,28 +287,58 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             .into());
         }
 
-        let place = Arc::new(Place {
-            fs_behavior: disk.fs_behavior(&attn).await?,
-            root,
-            marker_abs,
-            stage_dir,
-            trash,
-            ignores: cfg.ignores,
-            machine: cfg.machine,
-            stage_alloc: StageAllocator::new(),
-            hook,
-        });
-        let store = Store::open(
-            &resolve_file(&disk, &cfg.database).await?,
+        let stop = cancel.child_token();
+        let table_stop = CancellationToken::new();
+        let database = resolve_file(&disk, &cfg.database).await?;
+        let store = Store::open_tracked(
+            &database,
             disk.db_backend(),
             cfg.initial_role,
-            cancel.clone(),
-        )
-        .await?;
-        recover_intents(&disk, &clock, &store, &place.swap_context()).await?;
+            table_stop.clone(),
+            tracker,
+        );
+        let store = stoppable(&stop, &table_stop, store).await?;
+        let ready = async {
+            let id = folder_id(&disk, &root, &store, &cfg.random).await?;
+
+            let stage_dir = attn.join("stage");
+            // Nobody else reads what is in progress, or what came from a folder
+            // that they could not read.
+            make_private_dir(&disk, &stage_dir).await?;
+            make_private_dir(&disk, &fallback_trash_dir(&root)).await?;
+            // The stage holds the only copy of what a swap took out, so its own
+            // name must survive a power loss.
+            disk.sync_dir(&attn).await?;
+            disk.sync_dir(&root).await?;
+            store.set_folder_id(&id).await?;
+
+            let place = Place {
+                fs_behavior: disk.fs_behavior(&attn).await?,
+                root,
+                marker_abs,
+                stage_dir,
+                trash,
+                ignores: cfg.ignores,
+                machine: cfg.machine,
+                id,
+                stage_alloc: StageAllocator::new(cfg.random.next()),
+                hook,
+                stop: stop.clone(),
+            };
+            recover_intents(&disk, &clock, &store, &place.swap_context()).await?;
+            Ok((Arc::new(place), store.meta().await?.counter))
+        };
+        let (place, counter) = match stoppable(&stop, &table_stop, ready).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                // So that whoever opens the folder again finds the table free.
+                let _ = store.close().await;
+                return Err(e);
+            }
+        };
 
         let (status_tx, status) = watch::channel(FolderStatus::Running {
-            counter: store.meta().await?.counter,
+            counter,
             scan_gen: 0,
             current: false,
             name_errors: Vec::new(),
@@ -272,10 +354,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             disk: disk.clone(),
             clock,
             store,
+            table_stop,
             watch: Err("not started".into()),
+            root: None,
             watched_root: None,
             place: place.clone(),
-            cancel,
             status: status_tx,
             changed: Changed::default(),
             missing: Missing::default(),
@@ -291,6 +374,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             jobs,
             status,
             task,
+            stop: stop.drop_guard(),
         })
     }
 
@@ -478,12 +562,13 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     }
 
     /// Stops the task and closes the table, so the folder can open again at
-    /// once.
+    /// once. A scan ends where it is. An apply that has begun its change
+    /// finishes it.
     pub async fn close(self) -> Result<(), FolderError> {
-        drop(self.jobs);
+        drop(self.stop);
         match self.task.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(Stop(reason))) => Err(FolderError::Stopped(reason)),
+            Ok(Ok(()) | Err(Stop::Asked)) => Ok(()),
+            Ok(Err(Stop::Failed(reason))) => Err(FolderError::Stopped(reason)),
             Err(e) => Err(FolderError::Stopped(e.to_string())),
         }
     }
@@ -500,7 +585,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let (tx, rx) = oneshot::channel();
         self.send(Box::new(move |a| {
             Box::pin(async move {
-                a.settle().await?;
+                a.ready().await?;
                 let place = a.place.clone();
                 let done = op(a, place.swap_context()).await;
                 a.unsettled = done.is_err();
@@ -523,7 +608,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let (tx, rx) = oneshot::channel();
         self.send(Box::new(move |a| {
             Box::pin(async move {
-                a.settle().await?;
+                a.ready().await?;
                 let done = call(&a.store).await.map_err(SwapError::Store);
                 a.answer(tx, done)
             })
@@ -553,6 +638,68 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             _ => "its task ended without a reason".into(),
         })
     }
+}
+
+/// Which folder this is, by its [`ID_FILE`]. A new table takes the id that is
+/// there, or gives the folder one. A table with an id refuses every other folder.
+async fn folder_id<D: Disk>(
+    disk: &D,
+    root: &Path,
+    store: &Store,
+    random: &Random,
+) -> Result<String, FolderError> {
+    let known = store.folder_id().await?;
+    let found = read_folder_id(disk, root).await?;
+    match (known, found) {
+        (known, Some(found)) if known.as_ref().is_none_or(|known| *known == found) => Ok(found),
+        (Some(_), _) => Err(FolderError::OtherFolder(OtherFolder {
+            root: root.to_path_buf(),
+        })),
+        (None, _) => {
+            let id = format!("{:032x}", random.next());
+            write_folder_id(disk, root, &id).await?;
+            Ok(id)
+        }
+    }
+}
+
+/// None if there is no id, or something that never was one.
+async fn read_folder_id<D: Disk>(disk: &D, root: &Path) -> io::Result<Option<String>> {
+    let abs = root.join(".attn").join(ID_FILE);
+    let read = async {
+        // One byte more than an id, to see that there is no more.
+        disk.open(&abs).await?.read_at(0, 33).await
+    };
+    let id = match read.await {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", abs.display()))),
+    };
+    Ok(id.filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Its content is durable before its name is, so it is never seen half written.
+async fn write_folder_id<D: Disk>(disk: &D, root: &Path, id: &str) -> io::Result<()> {
+    let attn = root.join(".attn");
+    make_dir_if_missing(disk, &attn).await?;
+    let (new, abs) = (attn.join("folder-id.new"), attn.join(ID_FILE));
+    for old in [&new, &abs] {
+        match disk.remove_file(old).await {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let mut file = disk.create_new(&new).await?;
+    file.write_at(0, id.as_bytes()).await?;
+    file.sync().await?;
+    disk.rename_noreplace(&new, &abs).await
 }
 
 async fn make_dir_if_missing<D: Disk>(disk: &D, dir: &Path) -> io::Result<()> {
@@ -716,13 +863,17 @@ struct Actor<D: Disk, C: Clock> {
     disk: D,
     clock: C,
     store: Store,
+    /// Ends every use of the table.
+    table_stop: CancellationToken,
     /// Or why there is none.
     watch: Result<D::Watch, String>,
-    /// The device and inode of the root when the watch began. A watch follows
-    /// that folder, also when another one takes its name.
+    /// The device and inode of the root when its id was last read. None if they
+    /// say nothing: a new folder can get the inode of one that was deleted.
+    root: Option<(u64, u64)>,
+    /// The root when the watch began. A watch follows that folder, also when
+    /// another one takes its name.
     watched_root: Option<(u64, u64)>,
     place: Arc<Place>,
-    cancel: CancellationToken,
     status: watch::Sender<FolderStatus>,
     changed: Changed,
     missing: Missing,
@@ -737,35 +888,39 @@ struct Actor<D: Disk, C: Clock> {
 
 impl<D: Disk, C: Clock> Actor<D, C> {
     async fn run(mut self, mut jobs: mpsc::Receiver<Job<D, C>>) -> Step {
+        let place = self.place.clone();
         let mut ended = self.scan().await;
-        while ended.is_ok() && !self.cancel.is_cancelled() {
+        while ended.is_ok() && !place.stop.is_cancelled() {
             let wake = [self.scan_at, self.missing.due_at()]
                 .into_iter()
                 .flatten()
                 .fold(self.rescan_at, Instant::min);
             // Not biased: a stream of jobs must not keep scans from running.
             ended = tokio::select! {
-                () = self.cancel.cancelled() => break,
+                () = place.stop.cancelled() => break,
                 job = jobs.recv() => match job {
                     Some(job) => job(&mut self).await,
                     None => break,
                 },
                 event = next_change(&self.watch) => event.map(|e| self.note(e)).map_err(Stop::from),
                 () = self.clock.sleep_until(wake) => self.scan().await,
+                abs = place.stage_alloc.next_unused() => {
+                    // Opening the folder takes what stays.
+                    let _ = self.disk.remove_file(&abs).await;
+                    Ok(())
+                }
             };
-        }
-        if self.cancel.is_cancelled() {
-            // What was running ended because of it. Opening recovers the rest.
-            ended = Ok(());
         }
         // The table closes before anyone hears of the stop, so whoever opens the
         // folder again finds it free.
         let closed = self.store.close().await.map_err(Stop::from);
-        let ended = ended.and(closed);
+        if let Ok(()) | Err(Stop::Asked) = ended {
+            ended = closed;
+        }
         self.status.send_replace(FolderStatus::Stopped {
             reason: match &ended {
-                Ok(()) => "closed".into(),
-                Err(Stop(reason)) => reason.clone(),
+                Ok(()) | Err(Stop::Asked) => "closed".into(),
+                Err(Stop::Failed(reason)) => reason.clone(),
             },
         });
         ended
@@ -779,13 +934,14 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         done: Result<T, SwapError>,
     ) -> Step {
         let stop = match &done {
+            Err(SwapError::Store(StoreError::Cancelled)) => Err(Stop::Asked),
             Err(
                 e @ (SwapError::FolderMissing(_)
                 | SwapError::MarkerMissing(_)
                 | SwapError::SwapUnsupported),
-            ) => Err(Stop(e.to_string())),
+            ) => Err(Stop::Failed(e.to_string())),
             Err(SwapError::Store(e)) if !matches!(e, StoreError::InvalidArgument(_)) => {
-                Err(Stop(e.to_string()))
+                Err(Stop::Failed(e.to_string()))
             }
             _ => Ok(()),
         };
@@ -794,9 +950,23 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         stop
     }
 
-    /// Ends what a failed apply left. Runs before every scan, apply and use of
-    /// the table. A second failure in a row stops the folder.
-    async fn settle(&mut self) -> Step {
+    /// Runs before every scan, apply and use of the table. Refuses a folder that
+    /// is not the table's, then ends what a failed apply left. A second failure
+    /// in a row stops the folder.
+    async fn ready(&mut self) -> Step {
+        // Whoever uses a missing root says so.
+        if let Ok(root) = self.disk.lstat(&self.place.root).await {
+            let root = Some((root.device, root.inode));
+            if self.root != root {
+                let id = read_folder_id(&self.disk, &self.place.root).await?;
+                if id.as_ref() != Some(&self.place.id) {
+                    return Err(Stop::from(OtherFolder {
+                        root: self.place.root.clone(),
+                    }));
+                }
+                self.root = root;
+            }
+        }
         if self.unsettled {
             let ctx = self.place.swap_context();
             settle_pending(&self.disk, &self.clock, &self.store, &ctx).await?;
@@ -808,9 +978,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     /// Scans what changed, or everything when the hour is up. Then records the
     /// deletes that are due.
     async fn scan(&mut self) -> Step {
-        self.settle().await?;
         // Missing entries that the watcher already knows of can put them off.
         self.drain().await?;
+        self.ready().await?;
         self.scan_at = None;
         let none = BTreeSet::new();
         let mut deletes = Deletes::Only(&none);
@@ -844,19 +1014,31 @@ impl<D: Disk, C: Clock> Actor<D, C> {
 
     /// One scan, and what it means for everyone who follows the folder.
     async fn look(&mut self, scanned: Changed, deletes: Deletes<'_>) -> Step {
+        let paths: Vec<NfcPath> = scanned.paths.iter().cloned().collect();
         let opts = ScanOptions {
             root: &self.place.root,
             marker_abs: &self.place.marker_abs,
             fs_behavior: self.place.fs_behavior,
             ignores: &self.place.ignores,
             deletes,
-            cancel: &self.cancel,
+            root_id: self.root,
+            follow: self.watch.as_ref().ok().map(|w| w as &dyn FollowDir),
+            cancel: &self.place.stop,
         };
-        let report = if scanned.all {
-            scan_full(&self.disk, &self.clock, &self.store, &opts).await?
-        } else {
-            let paths: Vec<NfcPath> = scanned.paths.iter().cloned().collect();
-            scan_scoped(&self.disk, &self.clock, &self.store, &opts, &paths).await?
+        let report = async {
+            if scanned.all {
+                scan_full(&self.disk, &self.clock, &self.store, &opts).await
+            } else {
+                scan_scoped(&self.disk, &self.clock, &self.store, &opts, &paths).await
+            }
+        };
+        let report = match stoppable(&self.place.stop, &self.table_stop, report).await {
+            Err(ScanError::RootReplaced(_)) => {
+                // The next scan finds out which folder it is.
+                self.mark_all();
+                return Ok(());
+            }
+            report => report?,
         };
 
         self.drain().await?;
@@ -919,8 +1101,15 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     async fn prune_trash(&self) {
         let trash = &self.place.trash;
         let now = self.clock.now();
-        let pruned =
-            prune_folder_trash(&self.disk, &trash.dir, &self.place.root, now, trash.max_age).await;
+        let pruned = prune_folder_trash(
+            &self.disk,
+            &trash.dir,
+            &self.place.root,
+            now,
+            trash.max_age,
+            &self.place.stop,
+        )
+        .await;
         self.status.send_modify(|status| {
             if let FolderStatus::Running { trash_error, .. } = status {
                 *trash_error = pruned.err().map(|e| e.to_string());
@@ -931,16 +1120,14 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     /// Starts a watch, unless one already follows the folder that has the root's
     /// name. Only before a full scan, which finds what no watch reported.
     async fn watch_root(&mut self) {
-        let root = self.disk.lstat(&self.place.root).await;
-        let root = root.ok().map(|m| (m.device, m.inode));
-        if root.is_some() && root == self.watched_root {
+        if self.root.is_some() && self.root == self.watched_root {
             return;
         }
         // The old one goes first, because both count against the system's limit.
         self.watch = Err("stopped".into());
         let watch = self.disk.watch(&self.place.root).await;
         self.watch = watch.map_err(|e| e.to_string());
-        self.watched_root = root;
+        self.watched_root = self.root;
     }
 
     fn degraded(&self) -> Option<String> {
@@ -955,14 +1142,18 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let flushed = match &self.watch {
             Ok(watch) => tokio::select! {
                 done = watch.barrier() => done.is_ok(),
-                () = self.clock.sleep_until(deadline) => false,
-                () = self.cancel.cancelled() => return Ok(()),
+                () = self.clock.sleep_until(deadline) => {
+                    // It no longer hears of `.attn`, so maybe of nothing.
+                    self.watched_root = None;
+                    false
+                }
+                () = self.place.stop.cancelled() => return Ok(()),
             },
             Err(_) => false,
         };
         self.drain().await?;
         if !flushed {
-            self.note(WatchEvent::Overflow);
+            self.mark_all();
         }
         if let FolderStatus::Running {
             counter,
@@ -997,12 +1188,20 @@ impl<D: Disk, C: Clock> Actor<D, C> {
 
     fn note(&mut self, event: WatchEvent) {
         let paths = match event {
-            WatchEvent::Overflow => return self.mark_all(),
+            WatchEvent::Overflow => {
+                // It may have lost that a folder moved, and would later stop
+                // following the folder under its new name.
+                if self.degraded().is_none() {
+                    self.watched_root = None;
+                }
+                return self.mark_all();
+            }
             WatchEvent::Changed(paths) => paths,
         };
         for abs in paths {
             if abs == self.place.root {
-                // It was moved or deleted. A new one can get the same inode.
+                // It was moved or deleted.
+                self.root = None;
                 self.watched_root = None;
             }
             if abs == self.place.marker_abs {

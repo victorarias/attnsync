@@ -1,10 +1,14 @@
-//! The engine's only way to read time or wait for it (D8). `rust/clippy.toml`
-//! forbids every other clock and sleep, so the simulation can move time.
+//! The engine's only way to read time or wait for it, and to draw random numbers
+//! (D8). `rust/clippy.toml` forbids every other, so the simulation can move time
+//! and replay a seed.
 
 use std::future::Future;
 use std::time::SystemTime;
 
 pub use tokio::time::Instant;
+
+mod random;
+pub use random::Random;
 
 pub trait Clock: Clone + Send + Sync + 'static {
     /// Wall time, for modification times and the trash's age. It can jump,

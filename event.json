@@ -1,0 +1,7 @@
+{
+  "kind": "repair",
+  "state": "pass",
+  "title": "Fixed: rust/store passed O_NOFOLLOW | O_NOFOLLOW_ANY together causing EINVAL on macOS",
+  "at": "2026-12-22T00:39:22.208Z",
+  "fixesBug": "787886271fc6d766834050ed1840ab506f234de0"
+}

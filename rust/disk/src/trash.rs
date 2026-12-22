@@ -278,6 +278,8 @@ async fn ensure_trash_ancestors<D: Disk>(
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             disk.make_dir(trash_dir).await?;
+            // What is in it may come from a folder that nobody else could read.
+            disk.set_mode(trash_dir, 0o700).await?;
             sync_trash_root_parent(disk, trash_dir).await?;
         }
         Err(e) => return Err(e),

@@ -1175,9 +1175,12 @@ impl Disk for RealDisk {
                 )
                 .map_err(|e| io::Error::other(e.to_string()))?;
 
-                watcher
-                    .watch(&root, RecursiveMode::Recursive)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                // It fails at the first folder it cannot watch, such as past
+                // `max_user_watches`, and keeps those before it. They still
+                // report.
+                if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
+                    shared.queue.lock().expect("watch queue lock").degraded = Some(e.to_string());
+                }
 
                 Ok(RealWatch {
                     root: root_for_watch,

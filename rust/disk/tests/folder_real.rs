@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use attnsync_clock::{Clock, RealClock};
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, FolderConfig, FolderError, IgnoreList, LocalFolder, RealDisk,
-    StagedContent, SwapHook, SwapOutcome, TrashConfig,
+    ApplyMeta, CrashPoint, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
+    RealDisk, StagedContent, SwapHook, SwapOutcome, TrashConfig,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_store::{EntryKind, Hash, NfcPath, Role};
@@ -411,6 +411,73 @@ async fn new_entries_get_the_permissions_that_any_new_entry_gets() {
     std::fs::create_dir(m.base.join("any")).unwrap();
     assert_eq!(mode(&m.root.join("b.md")), mode(&m.root.join("a.md")));
     assert_eq!(mode(&m.root.join("d")), mode(&m.base.join("any")));
+    folder.close().await.unwrap();
+}
+
+/// A note that only its owner could read stays that way once it is deleted.
+#[tokio::test]
+async fn nobody_else_can_look_into_the_trash() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let trashes = [m.base.join("trash"), m.root.join(".attn/trash")];
+    for trash in &trashes {
+        std::fs::create_dir(trash).unwrap();
+        set_mode(trash, 0o755);
+    }
+    let folder = m.open(None).await.unwrap();
+    for trash in &trashes {
+        assert_eq!(mode(trash), 0o700, "{}", trash.display());
+    }
+    // Someone empties the trash by deleting it.
+    std::fs::remove_dir(&trashes[0]).unwrap();
+    folder
+        .apply_delete(path("a.md"), file_kind(b"OLD"), ApplyMeta::default())
+        .await
+        .unwrap();
+    assert!(m.holds("trash", b"OLD"));
+    assert_eq!(mode(&trashes[0]), 0o700);
+    folder.close().await.unwrap();
+}
+
+/// `mv folder old && cp -a old folder`, or a restore from a backup. What happens
+/// in the new folder is still reported.
+#[tokio::test]
+async fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = m.open(None).await.unwrap();
+    folder.wait_scan_current().await.unwrap();
+    let mut status = folder.status();
+    let FolderStatus::Running {
+        scan_gen: before, ..
+    } = *status.borrow_and_update()
+    else {
+        panic!("stopped")
+    };
+
+    let new = m.base.join("new");
+    std::fs::create_dir_all(new.join(".attn/stage")).unwrap();
+    std::fs::write(new.join(".attn/marker"), b"m").unwrap();
+    std::fs::write(new.join("a.md"), b"OLD").unwrap();
+    std::fs::rename(&m.root, m.base.join("old")).unwrap();
+    std::fs::rename(&new, &m.root).unwrap();
+    // The move itself is reported.
+    status
+        .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen, .. } if *scan_gen > before))
+        .await
+        .unwrap();
+
+    std::fs::write(m.root.join("b.md"), b"in the new folder").unwrap();
+    folder.wait_scan_current().await.unwrap();
+    // The hourly scan is far away, so only the watcher can report this one.
+    std::fs::write(m.root.join("c.md"), b"later").unwrap();
+    loop {
+        status.changed().await.unwrap();
+        let (_, rows, _) = folder.snapshot().await.unwrap();
+        if rows.iter().any(|r| r.path.as_str() == "c.md") {
+            break;
+        }
+    }
     folder.close().await.unwrap();
 }
 

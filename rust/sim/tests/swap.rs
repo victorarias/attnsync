@@ -6,11 +6,11 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RACY_WINDOW,
-    ScanError, ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
-    SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
-    apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash, prune_folder_trash,
-    prune_trash, recover_intents, scan_full, settle_pending,
+    ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Deletes, Disk, IgnoreList, IgnoreRule,
+    RACY_WINDOW, ScanError, ScanOptions, StageAllocator, StageWriter, StagedContent, SwapContext,
+    SwapError, SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete,
+    apply_delete_dir, apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash,
+    prune_folder_trash, prune_trash, recover_intents, scan_full, settle_pending,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
@@ -861,6 +861,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     .await
                     .unwrap();
                     let scan_opts = ScanOptions {
+                        deletes: Deletes::AtOnce,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -1384,6 +1385,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
 
                     // Initial scan after recovery must match disk 100%.
                     let scan_opts2 = ScanOptions {
+                        deletes: Deletes::AtOnce,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -1466,6 +1468,7 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                 .await
                 .unwrap();
                 let scan_opts = ScanOptions {
+                    deletes: Deletes::AtOnce,
                     root: Path::new(FOLDER),
                     marker_abs: Path::new(MARKER),
                     fs_behavior: beh,
@@ -1758,6 +1761,7 @@ fn c421_crash_inside_recover_intents() {
                     .await
                     .unwrap();
                     let scan_opts = ScanOptions {
+                        deletes: Deletes::AtOnce,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -2097,6 +2101,7 @@ fn c421_crash_inside_recover_intents() {
                     }
 
                     let scan_opts3 = ScanOptions {
+                        deletes: Deletes::AtOnce,
                         root: Path::new(FOLDER),
                         marker_abs: Path::new(MARKER),
                         fs_behavior: beh,
@@ -2907,6 +2912,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
 
         // 6. 0-diff `scan_full` refuses while an intent is pending!
         let scan_opts = ScanOptions {
+            deletes: Deletes::AtOnce,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -3913,6 +3919,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             .await
             .unwrap();
         let scan_opts = ScanOptions {
+            deletes: Deletes::AtOnce,
             root: Path::new(FOLDER),
             marker_abs: Path::new(MARKER),
             fs_behavior: beh,
@@ -4529,6 +4536,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 .await
                 .unwrap();
             let scan_opts = ScanOptions {
+                deletes: Deletes::AtOnce,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh,
@@ -4999,6 +5007,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
 
             // Scan after recovery + power loss matches disk 100% (except 0o000 unreadable files).
             let scan_opts4 = ScanOptions {
+                deletes: Deletes::AtOnce,
                 root: Path::new(FOLDER),
                 marker_abs: Path::new(MARKER),
                 fs_behavior: beh,

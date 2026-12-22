@@ -6,10 +6,15 @@
 //! running beside the next one. Only staging runs outside the task.
 //!
 //! The task scans when the watcher reports a change, after every apply, and
-//! once an hour. It announces a counter only when nothing has changed since
-//! the scan began ([`FolderStatus::Running::current`]).
+//! once an hour. It announces every scan. A file that never rests holds back
+//! only the claim that the table is up to date
+//! ([`FolderStatus::Running::current`]).
+//!
+//! A row whose entry is gone is the one thing a scan does not record at once
+//! ([`Missing`]): the entry may be about to come back, and a delete reaches
+//! every other machine.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -30,24 +35,23 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::{
-    ApplyMeta, Disk, FsBehavior, IgnoreList, NameError, ScanOptions, ScanReport, StageAllocator,
-    StageWriter, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, TrashConfig, Watch,
-    WatchEvent, apply_create, apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case,
-    apply_replace, check_folder_health, prune_folder_trash, recover_intents, scan_full,
-    scan_scoped, settle_pending,
+    ApplyMeta, Deletes, Disk, FileType, FsBehavior, IgnoreList, NameError, ScanOptions, ScanReport,
+    StageAllocator, StageWriter, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome,
+    TrashConfig, Watch, WatchEvent, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
+    apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir, prune_folder_trash,
+    recover_intents, scan_full, scan_scoped, settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
 /// finds what a watcher missed (design v6, kept from the Go engine).
 const RESCAN_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// How long changes gather before a scan looks at them, so that no scan sees
-/// half a save. An editor that moves the old file away and writes the new one
-/// leaves the name free in between, and a scan there would announce a delete.
-/// That took 0.9 ms (p50), 3.2 ms (p99) and 70 ms at most in 2,000 saves with an
-/// fsync on btrfs under load 30. The price is that a save shows 100 ms later:
-/// 150 to 230 ms after it, instead of 40 to 120. [`LocalFolder::wait_scan_current`]
-/// does not wait for it.
+/// How long changes gather before a scan looks at them, and how long a row's
+/// entry must be gone before the table says so ([`Missing`]). An editor that
+/// moves the old file away and writes the new one leaves the name free in
+/// between: 0.9 ms (p50), 3.2 ms (p99) and 70 ms at most in 2,000 saves with an
+/// fsync on btrfs under load 30. The price is that others hear of a save 100 ms
+/// later, and of a delete 200 ms later.
 const WATCH_DELAY: Duration = Duration::from_millis(100);
 
 /// Accepted changes remembered for each outpost, so that one whose answer got
@@ -77,11 +81,12 @@ pub struct FolderConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FolderStatus {
     Running {
-        /// The table's counter at the last announcement.
+        /// The table's counter after the last scan.
         counter: u64,
-        /// Rises with every announcement.
+        /// Rises with every scan.
         scan_gen: u64,
-        /// Nothing is known to have changed since that announcement.
+        /// Nothing is known to have changed since that scan, and no delete waits
+        /// to be recorded.
         current: bool,
         name_errors: Vec<NameError>,
         unreadable_paths: Vec<NfcPath>,
@@ -118,8 +123,8 @@ impl<E: Into<SwapError>> From<E> for FolderError {
     }
 }
 
-/// The table at an announcement: every change made before the call that
-/// returned it is in there.
+/// The table after a scan: every change made before the call that returned it is
+/// in there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanCurrent {
     pub counter: u64,
@@ -180,8 +185,8 @@ pub struct LocalFolder<D: Disk, C: Clock> {
 }
 
 impl<D: Disk, C: Clock> LocalFolder<D, C> {
-    /// Recovers the folder, starts its watcher and its task. The task scans the
-    /// whole folder before it takes the first job.
+    /// Recovers the folder and starts its task. The task starts the watcher and
+    /// scans the whole folder before it takes the first job.
     pub async fn open(
         disk: D,
         clock: C,
@@ -208,17 +213,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
 
         let attn = root.join(".attn");
         let stage_dir = attn.join("stage");
-        for dir in [&attn, &stage_dir] {
-            match disk.make_dir(dir).await {
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-                _ => {}
-            }
-        }
-        // Nobody else reads what is in progress. The files in it already have the
-        // permissions they get in the folder.
-        if disk.lstat(&stage_dir).await?.mode != 0o700 {
-            disk.set_mode(&stage_dir, 0o700).await?;
-        }
+        make_dir_if_missing(&disk, &attn).await?;
+        // Nobody else reads what is in progress, or what came from a folder that
+        // they could not read.
+        make_private_dir(&disk, &stage_dir).await?;
+        make_private_dir(&disk, &fallback_trash_dir(&root)).await?;
         // The stage holds the only copy of what a swap took out, so its own
         // name must survive a power loss.
         disk.sync_dir(&attn).await?;
@@ -255,7 +254,6 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         )
         .await?;
         recover_intents(&disk, &clock, &store, &place.swap_context()).await?;
-        let watcher = disk.watch(&place.root).await?;
 
         let (status_tx, status) = watch::channel(FolderStatus::Running {
             counter: store.meta().await?.counter,
@@ -274,11 +272,13 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             disk: disk.clone(),
             clock,
             store,
-            watcher,
+            watch: Err("not started".into()),
+            watched_root: None,
             place: place.clone(),
             cancel,
             status: status_tx,
             changed: Changed::default(),
+            missing: Missing::default(),
             scan_at: None,
             rescan_at: now,
             unsettled: false,
@@ -319,8 +319,9 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         .await?)
     }
 
-    /// Waits until the table holds every change made before this call. A file
-    /// that never stops changing keeps it waiting.
+    /// Waits until the table holds every change made before this call, deletes
+    /// included. Later changes do not keep it waiting. A file that changes every
+    /// time it is read does.
     pub async fn wait_scan_current(&self) -> Result<ScanCurrent, FolderError> {
         let (tx, rx) = oneshot::channel();
         self.send(Box::new(move |a| Box::pin(a.wait_current(tx))))
@@ -554,13 +555,33 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     }
 }
 
+async fn make_dir_if_missing<D: Disk>(disk: &D, dir: &Path) -> io::Result<()> {
+    match disk.make_dir(dir).await {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A folder that only its owner can look into, whatever it was before.
+async fn make_private_dir<D: Disk>(disk: &D, dir: &Path) -> io::Result<()> {
+    make_dir_if_missing(disk, dir).await?;
+    let found = disk.lstat(dir).await?;
+    if found.file_type == FileType::Dir && found.mode != 0o700 {
+        disk.set_mode(dir, 0o700).await?;
+    }
+    Ok(())
+}
+
 /// The trash with symlinks resolved, created if its parent exists. One that
 /// cannot be used stays as given: entries then go to the folder's own trash.
 async fn trash_dir<D: Disk>(disk: &D, dir: &Path) -> PathBuf {
     let _ = disk.make_dir(dir).await;
-    disk.resolve_root(dir)
-        .await
-        .unwrap_or_else(|_| dir.to_path_buf())
+    let Ok(dir) = disk.resolve_root(dir).await else {
+        return dir.to_path_buf();
+    };
+    // Only its owner may change it, and only its owner's entries can go there.
+    let _ = make_private_dir(disk, &dir).await;
+    dir
 }
 
 async fn resolve_file<D: Disk>(disk: &D, file: &Path) -> Result<PathBuf, SwapError> {
@@ -574,7 +595,7 @@ async fn resolve_file<D: Disk>(disk: &D, file: &Path) -> Result<PathBuf, SwapErr
 }
 
 /// What may differ from the table.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Changed {
     all: bool,
     paths: BTreeSet<NfcPath>,
@@ -584,33 +605,144 @@ impl Changed {
     fn is_empty(&self) -> bool {
         !self.all && self.paths.is_empty()
     }
+
+    fn reach(&self) -> Reach {
+        Reach {
+            all: self.all,
+            keys: self.paths.iter().map(|p| fold_key(p.as_str())).collect(),
+        }
+    }
+}
+
+/// Everything a scan of some [`Changed`] looks at: what is below the paths too,
+/// and names that differ from them only by case or form.
+struct Reach {
+    all: bool,
+    keys: BTreeSet<String>,
+}
+
+impl Reach {
+    fn covers(&self, path: &str) -> bool {
+        let path = fold_key(path);
+        let ends = path.match_indices('/').map(|(at, _)| at);
+        self.all
+            || ends
+                .chain([path.len()])
+                .any(|end| self.keys.contains(&path[..end]))
+    }
+}
+
+/// Rows whose entry is gone. The entry of one may be back in a moment, because an
+/// editor is saving it. Those of many may be the start of the whole folder going
+/// away, and the marker with it, which is no delete at all. So a row is deleted
+/// once its entry has been gone for [`WATCH_DELAY`], and only while no other entry
+/// goes missing.
+///
+/// Each row can put the deletes off once, and one that is new since they began to
+/// wait cannot. Otherwise a program that keeps making and removing files would put
+/// them off for ever.
+#[derive(Default)]
+struct Missing {
+    /// Since when each row's entry has been gone.
+    since: BTreeMap<NfcPath, Instant>,
+    /// Rows that do not put the deletes off, or not again.
+    counted: BTreeSet<NfcPath>,
+    /// When a row last put them off.
+    last: Option<Instant>,
+}
+
+impl Missing {
+    /// Takes in what a scan saw.
+    fn note(&mut self, scanned: &Reach, report: &ScanReport, now: Instant) {
+        let still: BTreeSet<&NfcPath> = report.missing.iter().collect();
+        self.since
+            .retain(|path, _| still.contains(path) || !scanned.covers(path.as_str()));
+        if self.since.is_empty() {
+            self.counted.clear();
+        } else {
+            self.counted.extend(report.added.iter().cloned());
+        }
+        for path in still {
+            if self.since.contains_key(path) {
+                continue;
+            }
+            self.since.insert(path.clone(), now);
+            if self.counted.insert(path.clone()) {
+                self.last = Some(now);
+            }
+        }
+    }
+
+    /// When the next deletes are due.
+    fn due_at(&self) -> Option<Instant> {
+        let first = self.since.values().min()?;
+        Some(self.last.map_or(*first, |last| last.max(*first)) + WATCH_DELAY)
+    }
+
+    /// The rows to delete now.
+    fn due(&mut self, now: Instant) -> BTreeSet<NfcPath> {
+        if self.due_at().is_none_or(|at| at > now) {
+            return BTreeSet::new();
+        }
+        // Nothing puts these off any more. What goes missing next counts again.
+        self.counted = self.since.keys().cloned().collect();
+        self.since
+            .iter()
+            .filter(|(_, since)| **since + WATCH_DELAY <= now)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+}
+
+/// A caller of [`LocalFolder::wait_scan_current`].
+struct Waiter {
+    /// What a scan must still look at before the answer.
+    needs: Changed,
+    reply: oneshot::Sender<ScanCurrent>,
+}
+
+impl Waiter {
+    /// Takes in a scan that could not finish with the paths in `left`.
+    fn note(&mut self, scanned: &Reach, left: &[&NfcPath]) {
+        let asked = self.needs.reach();
+        self.needs.all &= !scanned.all;
+        self.needs.paths.retain(|p| !scanned.covers(p.as_str()));
+        let left = left.iter().filter(|p| asked.covers(p.as_str()));
+        self.needs.paths.extend(left.map(|p| (*p).clone()));
+    }
 }
 
 struct Actor<D: Disk, C: Clock> {
     disk: D,
     clock: C,
     store: Store,
-    watcher: D::Watch,
+    /// Or why there is none.
+    watch: Result<D::Watch, String>,
+    /// The device and inode of the root when the watch began. A watch follows
+    /// that folder, also when another one takes its name.
+    watched_root: Option<(u64, u64)>,
     place: Arc<Place>,
     cancel: CancellationToken,
     status: watch::Sender<FolderStatus>,
     changed: Changed,
+    missing: Missing,
     /// When to scan what changed.
     scan_at: Option<Instant>,
     /// When to scan everything.
     rescan_at: Instant,
     /// An apply failed and may have left its intent.
     unsettled: bool,
-    waiting: Vec<oneshot::Sender<ScanCurrent>>,
+    waiting: Vec<Waiter>,
 }
 
 impl<D: Disk, C: Clock> Actor<D, C> {
     async fn run(mut self, mut jobs: mpsc::Receiver<Job<D, C>>) -> Step {
         let mut ended = self.scan().await;
         while ended.is_ok() && !self.cancel.is_cancelled() {
-            let wake = self
-                .scan_at
-                .map_or(self.rescan_at, |at| at.min(self.rescan_at));
+            let wake = [self.scan_at, self.missing.due_at()]
+                .into_iter()
+                .flatten()
+                .fold(self.rescan_at, Instant::min);
             // Not biased: a stream of jobs must not keep scans from running.
             ended = tokio::select! {
                 () = self.cancel.cancelled() => break,
@@ -618,7 +750,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                     Some(job) => job(&mut self).await,
                     None => break,
                 },
-                event = self.watcher.next() => event.map(|e| self.note(e)).map_err(Stop::from),
+                event = next_change(&self.watch) => event.map(|e| self.note(e)).map_err(Stop::from),
                 () = self.clock.sleep_until(wake) => self.scan().await,
             };
         }
@@ -673,36 +805,51 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         Ok(())
     }
 
-    /// Scans what changed, or everything when the hour is up.
+    /// Scans what changed, or everything when the hour is up. Then records the
+    /// deletes that are due.
     async fn scan(&mut self) -> Step {
-        let now = self.clock.instant();
-        self.scan_at = None;
         self.settle().await?;
-        let mut trash_error = None;
+        // Missing entries that the watcher already knows of can put them off.
+        self.drain().await?;
+        self.scan_at = None;
+        let none = BTreeSet::new();
+        let mut deletes = Deletes::Only(&none);
+        let now = self.clock.instant();
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
             self.changed.all = true;
-            let trash = &self.place.trash;
-            trash_error = Some(
-                prune_folder_trash(
-                    &self.disk,
-                    &trash.dir,
-                    &self.place.root,
-                    self.clock.now(),
-                    trash.max_age,
-                )
-                .await
-                .err()
-                .map(|e| e.to_string()),
-            );
+            deletes = Deletes::AtOnce;
+            self.prune_trash().await;
+            if self.degraded().is_some() {
+                self.watched_root = None;
+            }
         }
+        if !self.changed.is_empty() {
+            let scanned = std::mem::take(&mut self.changed);
+            if scanned.all {
+                self.watch_root().await;
+            }
+            self.look(scanned, deletes).await?;
+        }
+        let due = self.missing.due(self.clock.instant());
+        if !due.is_empty() {
+            let gone = Changed {
+                all: false,
+                paths: due.clone(),
+            };
+            self.look(gone, Deletes::Only(&due)).await?;
+        }
+        Ok(())
+    }
 
-        let scanned = std::mem::take(&mut self.changed);
+    /// One scan, and what it means for everyone who follows the folder.
+    async fn look(&mut self, scanned: Changed, deletes: Deletes<'_>) -> Step {
         let opts = ScanOptions {
             root: &self.place.root,
             marker_abs: &self.place.marker_abs,
             fs_behavior: self.place.fs_behavior,
             ignores: &self.place.ignores,
+            deletes,
             cancel: &self.cancel,
         };
         let report = if scanned.all {
@@ -716,21 +863,25 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         for path in &report.unstable_paths {
             self.mark(path.clone());
         }
-        self.announce(&scanned, report, trash_error);
+        let scanned = scanned.reach();
+        self.missing.note(&scanned, &report, self.clock.instant());
+        self.announce(&scanned, report);
         Ok(())
     }
 
-    /// Records what the scan found. The counter and the generation move only if
-    /// nothing changed since the scan began.
-    fn announce(
-        &mut self,
-        scanned: &Changed,
-        report: ScanReport,
-        new_trash_error: Option<Option<String>>,
-    ) {
-        let settled = self.changed.is_empty();
-        let degraded = self.watcher.degraded();
-        let mut announced = None;
+    fn announce(&mut self, scanned: &Reach, report: ScanReport) {
+        let left: Vec<&NfcPath> = report
+            .unstable_paths
+            .iter()
+            .chain(&report.missing)
+            .collect();
+        for waiter in &mut self.waiting {
+            waiter.note(scanned, &left);
+        }
+
+        let up_to_date = self.changed.is_empty() && self.missing.since.is_empty();
+        let degraded = self.degraded();
+        let mut now_current = None;
         self.status.send_modify(|status| {
             let FolderStatus::Running {
                 counter,
@@ -739,42 +890,75 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 name_errors,
                 unreadable_paths,
                 watch_degraded,
-                trash_error,
+                trash_error: _,
             } = status
             else {
                 return;
             };
-            name_errors.retain(|e| !covers(scanned, &e.path));
+            *counter = report.counter;
+            *scan_gen += 1;
+            *current = up_to_date;
+            name_errors.retain(|e| !scanned.covers(&e.path));
             name_errors.extend(report.name_errors);
-            unreadable_paths.retain(|p| !covers(scanned, p.as_str()));
+            unreadable_paths.retain(|p| !scanned.covers(p.as_str()));
             unreadable_paths.extend(report.unreadable_paths);
             *watch_degraded = degraded;
-            if let Some(e) = new_trash_error {
-                *trash_error = e;
+            now_current = Some(ScanCurrent {
+                counter: *counter,
+                scan_gen: *scan_gen,
+            });
+        });
+        if let Some(now_current) = now_current {
+            let ready = self.waiting.extract_if(.., |w| w.needs.is_empty());
+            for waiter in ready {
+                let _ = waiter.reply.send(now_current);
             }
-            if settled {
-                *counter = report.counter;
-                *scan_gen += 1;
-                *current = true;
-                announced = Some(ScanCurrent {
-                    counter: *counter,
-                    scan_gen: *scan_gen,
-                });
+        }
+    }
+
+    async fn prune_trash(&self) {
+        let trash = &self.place.trash;
+        let now = self.clock.now();
+        let pruned =
+            prune_folder_trash(&self.disk, &trash.dir, &self.place.root, now, trash.max_age).await;
+        self.status.send_modify(|status| {
+            if let FolderStatus::Running { trash_error, .. } = status {
+                *trash_error = pruned.err().map(|e| e.to_string());
             }
         });
-        if let Some(now_current) = announced {
-            for waiter in self.waiting.drain(..) {
-                let _ = waiter.send(now_current);
-            }
+    }
+
+    /// Starts a watch, unless one already follows the folder that has the root's
+    /// name. Only before a full scan, which finds what no watch reported.
+    async fn watch_root(&mut self) {
+        let root = self.disk.lstat(&self.place.root).await;
+        let root = root.ok().map(|m| (m.device, m.inode));
+        if root.is_some() && root == self.watched_root {
+            return;
+        }
+        // The old one goes first, because both count against the system's limit.
+        self.watch = Err("stopped".into());
+        let watch = self.disk.watch(&self.place.root).await;
+        self.watch = watch.map_err(|e| e.to_string());
+        self.watched_root = root;
+    }
+
+    fn degraded(&self) -> Option<String> {
+        match &self.watch {
+            Ok(watch) => watch.degraded(),
+            Err(reason) => Some(reason.clone()),
         }
     }
 
     async fn wait_current(&mut self, reply: oneshot::Sender<ScanCurrent>) -> Step {
         let deadline = self.clock.instant() + BARRIER_DEADLINE;
-        let flushed = tokio::select! {
-            done = self.watcher.barrier() => done.is_ok(),
-            () = self.clock.sleep_until(deadline) => false,
-            () = self.cancel.cancelled() => return Ok(()),
+        let flushed = match &self.watch {
+            Ok(watch) => tokio::select! {
+                done = watch.barrier() => done.is_ok(),
+                () = self.clock.sleep_until(deadline) => false,
+                () = self.cancel.cancelled() => return Ok(()),
+            },
+            Err(_) => false,
         };
         self.drain().await?;
         if !flushed {
@@ -793,7 +977,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             });
             return Ok(());
         }
-        self.waiting.push(reply);
+        let mut needs = self.changed.clone();
+        needs.paths.extend(self.missing.since.keys().cloned());
+        self.waiting.push(Waiter { needs, reply });
         // Someone is waiting, so changes gather no longer.
         self.scan_at = Some(self.clock.instant());
         Ok(())
@@ -802,8 +988,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     /// Takes in what the watcher already holds. `pending` alone cannot say
     /// whether the folder changed: staging under `.attn` wakes the watcher too.
     async fn drain(&mut self) -> Step {
-        while self.watcher.pending() {
-            let event = self.watcher.next().await?;
+        while self.watch.as_ref().is_ok_and(Watch::pending) {
+            let event = next_change(&self.watch).await?;
             self.note(event);
         }
         Ok(())
@@ -815,6 +1001,10 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             WatchEvent::Changed(paths) => paths,
         };
         for abs in paths {
+            if abs == self.place.root {
+                // It was moved or deleted. A new one can get the same inode.
+                self.watched_root = None;
+            }
             if abs == self.place.marker_abs {
                 // Every scan checks it first.
                 self.mark_all();
@@ -863,13 +1053,10 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     }
 }
 
-/// Whether a scan of `scanned` looked at `path`. A scan also looks at names
-/// that differ from the scanned one only by case or form.
-fn covers(scanned: &Changed, path: &str) -> bool {
-    let path = fold_key(path);
-    scanned.all
-        || scanned.paths.iter().any(|scope| {
-            path.strip_prefix(&fold_key(scope.as_str()))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+/// Without a watch nothing ever comes.
+async fn next_change<W: Watch>(watch: &Result<W, String>) -> io::Result<WatchEvent> {
+    match watch {
+        Ok(watch) => watch.next().await,
+        Err(_) => std::future::pending().await,
+    }
 }

@@ -1,5 +1,8 @@
 //! One folder on one machine, through [`LocalFolder`]: what it promises to the
 //! rest of the engine while people edit, downloads stage and applies run.
+//!
+//! The simulation runs on one thread. Work that goes on after its caller is
+//! dropped, and calls that overlap inside the disk, are tested on the real disk.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,6 +109,10 @@ impl Machine {
             .unwrap();
     }
 
+    fn remove(&self, rel: &str) {
+        self.st.user_remove(&Path::new(FOLDER).join(rel)).unwrap();
+    }
+
     fn tree(&self) -> Tree {
         self.st.tree(Path::new(FOLDER), &[".attn"])
     }
@@ -200,10 +207,10 @@ fn a_change_is_announced_without_being_asked_for() {
     });
 }
 
-/// The first announcement after the folder opens, with one edit at some moment
-/// of the first scan. The scan may have read the file already.
+/// The folder opens, with one edit at some moment of the first scan. The scan may
+/// have read the file already. Then its table is not called current.
 #[test]
-fn an_edit_during_a_scan_holds_back_the_announcement() {
+fn a_table_that_missed_an_edit_is_not_current() {
     // The first scan takes about 680 ms of simulated time.
     for edit_after_ms in (0..700).step_by(10) {
         block_on(7, async {
@@ -222,7 +229,7 @@ fn an_edit_during_a_scan_holds_back_the_announcement() {
             };
             tokio::select! {
                 () = edit => unreachable!(),
-                s = status.wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1.., .. })) => {
+                s = status.wait_for(|s| matches!(s, FolderStatus::Running { current: true, .. })) => {
                     s.unwrap();
                 }
             }
@@ -240,7 +247,7 @@ fn an_edit_during_a_scan_holds_back_the_announcement() {
 
 /// The scan saw the file change under it, and the watcher has not said so yet.
 #[test]
-fn a_file_that_changes_while_it_is_read_holds_back_the_announcement() {
+fn a_table_is_not_current_while_a_file_changes_under_the_scan() {
     for from_ms in 0..40 {
         block_on(8, async {
             let cfg = StorageConfig {
@@ -304,7 +311,7 @@ fn a_disk_without_swap_stops_the_folder() {
 
 /// Downloads write under `.attn` all the time, and the watcher reports it.
 #[test]
-fn staging_does_not_hold_back_the_announcement() {
+fn staging_does_not_keep_the_table_from_being_current() {
     block_on(2, async {
         let m = Machine::new(&StorageConfig::default(), 2);
         let folder = m.open().await;
@@ -767,6 +774,435 @@ fn a_folder_that_vanishes_during_a_scan_deletes_no_rows() {
     }
 }
 
+/// Passes the table to `check` after every scan. Ends when the folder stops.
+async fn after_every_scan(folder: &Folder, mut check: impl FnMut(&BTreeMap<String, EntryKind>)) {
+    let mut status = folder.status();
+    loop {
+        if matches!(&*status.borrow_and_update(), FolderStatus::Stopped { .. }) {
+            return;
+        }
+        if let Ok(rows) = table(folder).await {
+            check(&rows);
+        }
+        if status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Every folder above a row is a row, and no two names differ only by case.
+fn assert_makes_sense(rows: &BTreeMap<String, EntryKind>) {
+    let mut folded = BTreeSet::new();
+    for name in rows.keys() {
+        assert!(folded.insert(name.to_lowercase()), "{name} twice: {rows:?}");
+        if let Some(dir) = path(name).parent() {
+            let above = rows.get(dir.as_str());
+            assert_eq!(above, Some(&EntryKind::Folder), "above {name}: {rows:?}");
+        }
+    }
+}
+
+/// An editor takes the old file away and writes the new one a moment later, at
+/// any time after an edit elsewhere has started the clock for a scan. A delete in
+/// the table would reach the other machines.
+#[test]
+fn a_save_with_a_gap_is_never_a_delete() {
+    for gap_ms in [25, 60] {
+        for offset_ms in (40..=100).step_by(3) {
+            block_on(16, async {
+                let m = Machine::new(&StorageConfig::default(), 16);
+                m.write("b.md", b"one");
+                let folder = m.open().await;
+                folder.wait_scan_current().await.unwrap();
+                let save = async {
+                    m.write("a.md", b"elsewhere");
+                    m.sleep(Duration::from_millis(offset_ms)).await;
+                    m.remove("b.md");
+                    m.sleep(Duration::from_millis(gap_ms)).await;
+                    m.write("b.md", b"two");
+                    m.sleep(Duration::from_secs(1)).await;
+                };
+                let watched = after_every_scan(&folder, |rows| {
+                    let there = rows.contains_key("b.md");
+                    assert!(there, "gap {gap_ms} ms, {offset_ms} ms after the edit");
+                });
+                tokio::select! {
+                    () = save => {}
+                    () = watched => panic!("the folder stopped"),
+                }
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+            });
+        }
+    }
+}
+
+/// A program that keeps a few files, and always replaces the oldest by a new one.
+/// So every scan finds some that are new and some that are gone.
+async fn keep_making_new_files(m: &Machine) {
+    let mut made = 0_u64;
+    loop {
+        m.write(&format!("save-{made}.tmp"), b"new state");
+        m.sleep(Duration::from_millis(30)).await;
+        if made >= 5 {
+            m.remove(&format!("save-{}.tmp", made - 5));
+        }
+        made += 1;
+    }
+}
+
+/// `rm -rf` of the whole folder takes a while and may reach the marker last.
+/// What it deletes until then must not reach the other machines, also when another
+/// program made and removed files all along.
+#[test]
+fn deleting_the_whole_folder_deletes_no_rows() {
+    for (every_us, busy) in [(200, false), (3_000, false), (20_000, false), (3_000, true)] {
+        block_on(17, async {
+            let m = Machine::new(&StorageConfig::default(), 17);
+            let folder = m.open().await;
+            let saves = async {
+                if busy {
+                    keep_making_new_files(&m).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let names: Vec<String> = (0..300).map(|i| format!("d{}/{i}.md", i % 7)).collect();
+            let delete = async {
+                m.sleep(Duration::from_secs(1)).await;
+                for name in &names {
+                    m.write(name, b"one");
+                }
+                m.sleep(Duration::from_secs(1)).await;
+                folder.wait_scan_current().await.unwrap();
+                let watched = after_every_scan(&folder, |now| {
+                    let kept = names.iter().filter(|n| now.contains_key(*n)).count();
+                    assert_eq!(kept, names.len(), "one every {every_us} us, busy: {busy}");
+                });
+                let delete = async {
+                    for name in &names {
+                        m.remove(name);
+                        m.sleep(Duration::from_micros(every_us)).await;
+                    }
+                    m.remove(".attn/marker");
+                };
+                tokio::join!(delete, watched);
+            };
+            tokio::select! {
+                () = saves => unreachable!(),
+                () = delete => {}
+            }
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// One program appends to a log and another keeps making and removing files. They
+/// hold up nothing that a person does to other files,
+/// for the other machines or for a caller that waits.
+#[test]
+fn busy_programs_hold_up_nothing_else() {
+    // At 2 ms no scan ever reads the log at rest, so a caller would wait for it.
+    for (log_every_ms, asks) in [(2, false), (30, false), (30, true)] {
+        block_on(18, async {
+            let m = Machine::new(&StorageConfig::default(), 18);
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let log = async {
+                let mut line = 0_u64;
+                loop {
+                    m.write("app.log", format!("line {line}").as_bytes());
+                    m.sleep(Duration::from_millis(log_every_ms)).await;
+                    line += 1;
+                }
+            };
+            let saves = keep_making_new_files(&m);
+            let shown = async |content: Option<&[u8]>| {
+                if asks {
+                    folder.wait_scan_current().await.unwrap();
+                    let rows = table(&folder).await.unwrap();
+                    assert_eq!(rows.get("a.md"), content.map(file_kind).as_ref());
+                }
+                let mut status = folder.status();
+                while table(&folder).await.unwrap().get("a.md") != content.map(file_kind).as_ref() {
+                    status.changed().await.unwrap();
+                }
+            };
+            let person = async {
+                for round in 0..20 {
+                    let edit = format!("edit {round}").into_bytes();
+                    for content in [Some(edit.as_slice()), None] {
+                        match content {
+                            Some(content) => m.write("a.md", content),
+                            None => m.remove("a.md"),
+                        }
+                        let late = m.clock.instant() + Duration::from_secs(1);
+                        tokio::select! {
+                            () = shown(content) => {}
+                            () = m.clock.sleep_until(late) => {
+                                panic!("{content:?} not shown; log every {log_every_ms} ms, asks: {asks}")
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                () = log => unreachable!(),
+                () = saves => unreachable!(),
+                () = person => {}
+            }
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A move is a new name and a missing one. The other machines never see a moment
+/// with neither. A new spelling of the same name, or a file in place of a folder,
+/// changes the table at once, or it would hold what no disk can.
+#[test]
+fn a_move_shows_the_new_name_first_and_the_table_always_makes_sense() {
+    for case_insensitive in [false, true] {
+        block_on(19, async {
+            let cfg = StorageConfig {
+                case_insensitive,
+                ..StorageConfig::default()
+            };
+            let m = Machine::new(&cfg, 19);
+            for name in ["a.md", "Note.md", "Dir/x.md", "d/x.md", "d/e/y.md"] {
+                m.write(name, b"one");
+            }
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let disk = m.st.disk();
+            let moved = async |from: &str, to: &str| {
+                let root = Path::new(FOLDER);
+                let (from, to) = (root.join(from), root.join(to));
+                if case_insensitive {
+                    disk.rename_case(&from, &to).await.unwrap();
+                } else {
+                    disk.rename_noreplace(&from, &to).await.unwrap();
+                }
+            };
+            let person = async {
+                let to = Path::new("/folder/moved.md");
+                let from = Path::new("/folder/a.md");
+                disk.rename_noreplace(from, to).await.unwrap();
+                m.sleep(Duration::from_secs(1)).await;
+                moved("Note.md", "note.md").await;
+                m.sleep(Duration::from_secs(1)).await;
+                moved("Dir", "dir").await;
+                m.sleep(Duration::from_secs(1)).await;
+                let (dir, away) = (Path::new("/folder/d"), Path::new("/away"));
+                disk.rename_noreplace(dir, away).await.unwrap();
+                m.write("d", b"a file now");
+                m.sleep(Duration::from_secs(1)).await;
+            };
+            let watched = after_every_scan(&folder, |rows| {
+                assert_makes_sense(rows);
+                let named = rows.contains_key("a.md") || rows.contains_key("moved.md");
+                assert!(named, "{rows:?}");
+            });
+            tokio::select! {
+                () = person => {}
+                () = watched => panic!("the folder stopped"),
+            }
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// `mv folder old && cp -a old folder`. The watch follows the old folder, and a
+/// burst of changes may hide that the root moved. The new folder is watched all
+/// the same.
+#[test]
+fn a_folder_that_is_replaced_by_a_copy_is_still_watched() {
+    for watch_capacity in [1_024, 2] {
+        for asks in [false, true] {
+            block_on(20, async {
+                let cfg = StorageConfig {
+                    watch_capacity,
+                    ..StorageConfig::default()
+                };
+                let m = Machine::new(&cfg, 20);
+                m.write("a.md", b"one");
+                let folder = m.open().await;
+                folder.wait_scan_current().await.unwrap();
+
+                for i in 0..5 {
+                    m.write(&format!("{i}.md"), b"in the old folder only");
+                }
+                let (root, old) = (Path::new(FOLDER), Path::new("/old"));
+                m.st.disk().rename_noreplace(root, old).await.unwrap();
+                m.write(".attn/marker", b"m");
+                m.st.user_mkdir(Path::new("/folder/.attn/stage")).unwrap();
+                m.write("a.md", b"one");
+                if asks {
+                    folder.wait_scan_current().await.unwrap();
+                    assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                } else {
+                    m.sleep(Duration::from_secs(1)).await;
+                }
+
+                m.write("a.md", b"in the new folder");
+                m.sleep(Duration::from_secs(1)).await;
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+                assert!(generation(&folder).2);
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+            });
+        }
+    }
+}
+
+/// `rm -rf folder` and a copy from a backup at once. The new folder has the inode
+/// of the old one, and still the watch does not follow it.
+#[test]
+fn a_new_folder_with_the_old_inode_is_still_watched() {
+    block_on(22, async {
+        let cfg = StorageConfig {
+            reuse_inodes: true,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 22);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let (disk, root) = (m.st.disk(), Path::new(FOLDER));
+        let old = disk.lstat(root).await.unwrap().inode;
+        m.remove(".attn/marker");
+        for dir in [
+            "/folder/.attn/stage",
+            "/folder/.attn/trash",
+            "/folder/.attn",
+            FOLDER,
+        ] {
+            let dir = Path::new(dir);
+            disk.remove_empty_dir(dir).await.unwrap();
+            disk.sync_dir(dir.parent().unwrap()).await.unwrap();
+        }
+        m.st.user_mkdir(Path::new("/folder/.attn/stage")).unwrap();
+        m.write(".attn/marker", b"m");
+        assert_eq!(disk.lstat(root).await.unwrap().inode, old);
+        m.sleep(Duration::from_secs(1)).await;
+
+        m.write("a.md", b"in the new folder");
+        m.sleep(Duration::from_secs(1)).await;
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A delete waits a moment before it is in the table. Until then the table is not
+/// current, and a caller that asks at any point of that wait gets the delete.
+#[test]
+fn a_wait_includes_a_delete_that_is_held_back() {
+    for asked_after_ms in (0..300).step_by(10) {
+        block_on(23, async {
+            let m = Machine::new(&StorageConfig::default(), 23);
+            m.write("a.md", b"one");
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            m.remove("a.md");
+            // The watcher has reported it.
+            m.sleep(Duration::from_millis(5 + asked_after_ms)).await;
+            let current = generation(&folder).2;
+            let rows = table(&folder).await.unwrap();
+            assert!(!current || rows.is_empty(), "after {asked_after_ms} ms");
+            // The scan for this one comes before the delete is due.
+            m.write("b.md", b"elsewhere");
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(
+                table(&folder).await.unwrap(),
+                kinds(&m.tree()),
+                "after {asked_after_ms} ms"
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A delete is due, but an apply keeps the folder busy, and meanwhile the whole
+/// folder starts to go away.
+#[test]
+fn deletes_during_an_apply_put_off_the_one_that_was_due() {
+    for seed in 0..20 {
+        block_on(seed, async {
+            let m = Machine::new(&StorageConfig::default(), seed);
+            let names: Vec<String> = (0..20).map(|i| format!("{i}.md")).collect();
+            for name in &names {
+                m.write(name, b"one");
+            }
+            m.write("replaced.md", b"old");
+            let hold = Arc::new(Hold::default());
+            let folder = m.open_with(m.st.disk(), Some(hold.clone())).await.unwrap();
+            folder.wait_scan_current().await.unwrap();
+            let gen_before = generation(&folder).1;
+            m.remove(&names[0]);
+            let mut status = folder.status();
+            status
+                .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen, .. } if *scan_gen > gen_before))
+                .await
+                .unwrap();
+            let apply = folder.apply_replace(
+                path("replaced.md"),
+                Some(file_kind(b"old")),
+                bytes(b"new", &m.clock),
+                ApplyMeta::default(),
+            );
+            let person = async {
+                hold.reached.notified().await;
+                m.sleep(Duration::from_secs(1)).await;
+                for name in &names[1..] {
+                    m.remove(name);
+                }
+                m.sleep(Duration::from_millis(5)).await;
+                hold.go_on.notify_one();
+            };
+            let (applied, ()) = tokio::join!(apply, person);
+            applied.unwrap();
+            // Before the marker goes, too soon for any of these deletes.
+            m.sleep(Duration::from_millis(60)).await;
+            let rows = table(&folder).await.unwrap();
+            assert_eq!(rows.len(), names.len() + 1, "seed {seed}: {rows:?}");
+            m.remove(".attn/marker");
+            assert!(folder.wait_scan_current().await.is_err());
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// The system has no watch to give when the folder opens. The folder works
+/// without, says so, and gets one within the hour once there is one.
+#[test]
+fn a_folder_opens_without_a_watch_and_gets_one_later() {
+    block_on(21, async {
+        let m = Machine::new(&StorageConfig::default(), 21);
+        m.st.refuse_watches(Some("too many open files"));
+        let folder = m.open().await;
+        m.write("a.md", b"one");
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        let degraded = |folder: &Folder| match &*folder.status().borrow() {
+            FolderStatus::Running { watch_degraded, .. } => watch_degraded.clone(),
+            FolderStatus::Stopped { reason } => panic!("{reason}"),
+        };
+        assert_eq!(degraded(&folder).as_deref(), Some("too many open files"));
+
+        m.st.refuse_watches(None);
+        m.sleep(Duration::from_secs(3_601)).await;
+        assert_eq!(degraded(&folder), None);
+        m.write("a.md", b"two");
+        m.sleep(Duration::from_secs(1)).await;
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// Neither has a byte that a download could tell from an empty stage.
 #[test]
 fn an_empty_file_and_one_of_zeros_arrive_whole() {
@@ -916,6 +1352,10 @@ impl Run {
             let Ok(rows) = table(folder).await else {
                 return;
             };
+            if self.m.st.death().is_some() {
+                // The scan read a disk that was gone. No caller hears from it.
+                return;
+            }
             let after = kinds(&self.m.tree());
             for (p, kind) in &before {
                 if after.get(p) == Some(kind) {

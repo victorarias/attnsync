@@ -42,8 +42,8 @@ pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
 pub use recover::{RecoveryReport, recover_intents, settle_pending};
 pub use scan::{
-    NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport, check_folder_health,
-    scan_full, scan_scoped,
+    Deletes, NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport,
+    check_folder_health, scan_full, scan_scoped,
 };
 pub use stage::{StageAllocator, StageWriter, StagedContent, StagedFile, check_free_space};
 pub use swap::{
@@ -294,7 +294,8 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// Makes the names in a folder durable.
     fn sync_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
-    /// Reports changes under `root`.
+    /// Reports changes under `root`. If only a part of it can be watched, the
+    /// watch is [`Watch::degraded`] from the start.
     fn watch(&self, root: &Path) -> impl Future<Output = io::Result<Self::Watch>> + Send;
 
     /// Returns the SQLite storage backend matching this disk (`Native` on

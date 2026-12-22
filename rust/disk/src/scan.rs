@@ -119,6 +119,21 @@ pub struct ScanReport {
     /// existing DB row, if any, was preserved; callers should rescan before
     /// reporting "in sync").
     pub unstable_paths: Vec<NfcPath>,
+    /// Rows whose entry is gone and that [`Deletes::Only`] kept.
+    pub missing: Vec<NfcPath>,
+    /// Rows the table did not have before.
+    pub added: Vec<NfcPath>,
+}
+
+/// Which rows a scan may delete when their entries are gone.
+#[derive(Clone, Copy)]
+pub enum Deletes<'a> {
+    AtOnce,
+    /// Only these. The others stay, and are in [`ScanReport::missing`]. A row
+    /// goes all the same if the table would not make sense with it: its entry has
+    /// only changed the case or form of its name, or the folder above it is no
+    /// longer one.
+    Only(&'a BTreeSet<NfcPath>),
 }
 
 pub struct ScanOptions<'a> {
@@ -126,6 +141,7 @@ pub struct ScanOptions<'a> {
     pub marker_abs: &'a Path,
     pub fs_behavior: FsBehavior,
     pub ignores: &'a IgnoreList,
+    pub deletes: Deletes<'a>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -217,6 +233,8 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
             unstable_paths: Vec::new(),
+            missing: Vec::new(),
+            added: Vec::new(),
         });
     }
 
@@ -1099,6 +1117,17 @@ async fn commit_scan<D: Disk>(
         }
     }
 
+    let missing = match opts.deletes {
+        Deletes::Only(only) if !deletes.is_empty() => keep_missing(&mut deletes, only, &acc),
+        _ => Vec::new(),
+    };
+    let added: Vec<NfcPath> = acc
+        .content_upserts
+        .keys()
+        .filter(|p| !acc.existing.contains_key(*p))
+        .cloned()
+        .collect();
+
     let has_content_changes = !acc.content_upserts.is_empty() || !deletes.is_empty();
     let total_upserts = acc.content_upserts.len() + acc.meta_only_upserts.len();
     let total_deletes = deletes.len();
@@ -1113,6 +1142,8 @@ async fn commit_scan<D: Disk>(
             name_errors: acc.name_errors,
             unreadable_paths: acc.unreadable_paths,
             unstable_paths: acc.unstable_paths,
+            missing,
+            added,
         });
     }
 
@@ -1147,7 +1178,41 @@ async fn commit_scan<D: Disk>(
         name_errors: acc.name_errors,
         unreadable_paths: acc.unreadable_paths,
         unstable_paths: acc.unstable_paths,
+        missing,
+        added,
     })
+}
+
+/// Takes out of `deletes` what [`Deletes::Only`] keeps. `deletes` is sorted, so a
+/// folder comes before what was in it.
+fn keep_missing(
+    deletes: &mut Vec<NfcPath>,
+    only: &BTreeSet<NfcPath>,
+    acc: &ScanAcc,
+) -> Vec<NfcPath> {
+    let there: BTreeSet<String> = acc
+        .present_on_disk
+        .iter()
+        .map(|p| fold_key(p.as_str()))
+        .collect();
+    let mut gone: BTreeSet<NfcPath> = BTreeSet::new();
+    let mut missing = Vec::new();
+    for path in std::mem::take(deletes) {
+        let folder_gone = path.parent().is_some_and(|dir| {
+            gone.contains(&dir)
+                || acc
+                    .content_upserts
+                    .get(&dir)
+                    .is_some_and(|row| row.kind != EntryKind::Folder)
+        });
+        if only.contains(&path) || folder_gone || there.contains(&fold_key(path.as_str())) {
+            gone.insert(path);
+        } else {
+            missing.push(path);
+        }
+    }
+    *deletes = gone.into_iter().collect();
+    missing
 }
 
 pub(crate) fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: SystemTime) -> bool {

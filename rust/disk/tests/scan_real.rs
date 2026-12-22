@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_clock::RealClock;
 #[cfg(target_os = "linux")]
 use attnsync_disk::NameErrorKind;
-use attnsync_disk::{Disk, IgnoreList, RealDisk, ScanOptions, scan_full, scan_scoped};
+use attnsync_disk::{Deletes, Disk, IgnoreList, RealDisk, ScanOptions, scan_full, scan_scoped};
 use attnsync_store::{DbBackend, EntryKind, NfcPath, Role, Store};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -72,6 +72,7 @@ async fn real_disk_scan_detects_ctime_restored_mtime_skips_fifo_and_handles_syml
         .await
         .unwrap();
     let opts = ScanOptions {
+        deletes: Deletes::AtOnce,
         root: &root,
         marker_abs: &marker,
         fs_behavior: beh,

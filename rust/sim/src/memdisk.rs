@@ -172,6 +172,7 @@ struct State {
     death: Option<Death>,
     fault: Option<Armed>,
     watches: Vec<Weak<WatchShared>>,
+    refuse_watches: Option<String>,
     trace: Fnv,
     fired: Fired,
     init_seq: u64,
@@ -745,6 +746,13 @@ impl State {
             let Some(w) = w.upgrade() else { return false };
             if w.fs == fs && keys.starts_with(&w.root_keys) {
                 let mut q = w.queue.lock().expect("watch lock");
+                if keys == w.root_keys {
+                    let now = self.fss[fs].walk_unchecked(&comps).ok().flatten();
+                    // For good: a new folder may get the same number.
+                    q.root_replaced |= now != Some(w.root_ino);
+                } else if q.root_replaced {
+                    return true;
+                }
                 if drop_children
                     && !created_dir
                     && q.created_dirs
@@ -1381,6 +1389,7 @@ impl Storage {
             watch_lag_us: cfg.watch_lag_us,
             drop_new_dir_children: cfg.drop_new_dir_children,
             swap_supported: cfg.swap_supported,
+            refuse_watches: None,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -1491,6 +1500,11 @@ impl Storage {
         for w in st.watches.iter().filter_map(Weak::upgrade) {
             w.queue.lock().expect("watch lock").lose_next_barrier = true;
         }
+    }
+
+    /// While set, no watch can start, as past Linux's `max_user_instances`.
+    pub fn refuse_watches(&self, reason: Option<&str>) {
+        self.lock().refuse_watches = reason.map(str::to_owned);
     }
 
     /// Marks active watches on this machine degraded (modeling Linux
@@ -2008,6 +2022,9 @@ impl Disk for MemDisk {
 
     async fn watch(&self, root: &Path) -> io::Result<MemWatch> {
         self.read(|st| {
+            if let Some(reason) = &st.refuse_watches {
+                return Err(io::Error::other(reason.clone()));
+            }
             let (fs, ino) = st.resolve(root)?;
             st.fss[fs].entries(ino)?;
             let (_, comps) = st.route(root)?;
@@ -2015,6 +2032,7 @@ impl Disk for MemDisk {
             let shared = Arc::new(WatchShared {
                 fs,
                 root_keys,
+                root_ino: ino,
                 watch_capacity: st.watch_capacity,
                 watch_lag_us: st.watch_lag_us,
                 life: self.life.clone(),
@@ -2445,6 +2463,7 @@ impl VfsDisk for MemDisk {
 struct WatchShared {
     fs: usize,
     root_keys: Vec<String>,
+    root_ino: u64,
     watch_capacity: usize,
     watch_lag_us: u64,
     life: Arc<Life>,
@@ -2460,6 +2479,9 @@ struct WatchQueue {
     overflow: bool,
     degraded: Option<String>,
     lose_next_barrier: bool,
+    /// Another folder took the root's name. A watch follows the folder, so it
+    /// hears nothing from the new one, its own barriers included.
+    root_replaced: bool,
 }
 
 impl WatchQueue {
@@ -2546,12 +2568,7 @@ impl Watch for MemWatch {
             if let Some(reason) = &q.degraded {
                 return Err(io::Error::other(format!("watch degraded: {reason}")));
             }
-            if q.lose_next_barrier {
-                q.lose_next_barrier = false;
-                true
-            } else {
-                false
-            }
+            std::mem::take(&mut q.lose_next_barrier) || q.root_replaced
         };
         if lose_cookie {
             // Simulate a lost barrier cookie (e.g. replaced root): wait until

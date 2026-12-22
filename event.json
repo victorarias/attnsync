@@ -1,0 +1,13 @@
+{
+  "kind": "bug",
+  "state": "fail",
+  "title": "Missing -wal fsync after wal_checkpoint(TRUNCATE) corrupts DB on power loss",
+  "at": "2026-12-22T02:27:37.258Z",
+  "severity": "p0",
+  "source": "agent",
+  "location": {
+    "path": "rust/store/src/store.rs",
+    "line": 1882
+  },
+  "culprit": "44df3457e46ace0aa2d96f8330d6b1f74056456c"
+}

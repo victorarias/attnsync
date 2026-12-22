@@ -1,9 +1,15 @@
 //! Two-pass folder scanner: walks disk (never following symlinks), normalizes
 //! NFD names to NFC on normalization-sensitive filesystems, detects case/form
-//! collisions and unreadable entries without deleting live rows, skips
-//! re-hashing unchanged files via stored `(inode, device, size, mtime, ctime,
-//! exec, racy)`, and commits diffs in prefix-closed bounded batches with health
-//! checks before every batch.
+//! collisions and unreadable entries without deleting live rows, leaves rows at
+//! and under ignored paths untouched, skips re-hashing unchanged files via
+//! stored `(inode, device, size, mtime, ctime, exec, racy)`, re-checks topmost
+//! deleted subtrees before committing, and commits the entire scan diff in ONE
+//! atomic SQLite transaction after a final health check.
+//!
+//! **Concurrency contract:** scans (`scan_full`, `scan_scoped`) and swap/apply
+//! intents must NEVER overlap. [`Store::apply_scan_batch`] enforces this by
+//! refusing commits while any intent is pending, and `LocalFolder` serializes
+//! all scans and applies on a single actor.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,23 +31,13 @@ use crate::{
     Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, is_special_file_error, is_symlink_error,
 };
 
-/// Number of `PathRow` mutations committed per SQLite transaction.
+/// Timestamp racy window: any file whose `ctime` is within 1 second of
+/// `min(scan_start, now)` (or in the future relative to `now`) is recorded with
+/// `PathRow.racy = true` so the next scan re-hashes it once timestamps settle.
 ///
-/// Receipt (2026-12-22, ai-sandbox btrfs, `synchronous = FULL`, WAL, 4,096
-/// `PathRow`s):
-/// - `batch =   64`: total 198.1 ms (p50  2.6 ms, max 13.5 ms)
-/// - `batch =  256`: total  72.6 ms (p50  4.0 ms, max  8.2 ms)
-/// - `batch =  512`: total  29.9 ms (p50  3.4 ms, max  5.3 ms)  <-- knee
-/// - `batch = 1024`: total  44.2 ms (p50 13.0 ms, max 16.5 ms)
-///
-/// 512 rows is the throughput/latency knee (~255 ms for a 35,000-file Notebook)
-/// while keeping per-commit cancellation latency <= ~5 ms.
-pub const SCAN_BATCH_ROWS: usize = 512;
-
-/// Timestamp racy window: any file whose `mtime` or `ctime` is within 1 second
-/// of `min(scan_start, now)` (or in the future relative to `now`) is recorded
-/// with `PathRow.racy = true` so the next scan re-hashes it once timestamps
-/// settle.
+/// Depends on `ctime` alone (never `mtime`): users and tools (`tar`, `touch`,
+/// cameras) legitimately set future `mtime` values, whereas POSIX `ctime` is
+/// kernel-controlled and always advances on any content, mode, or `mtime` edit.
 ///
 /// Reason: covers 1-second timestamp resolution on legacy/network/container
 /// filesystems and coarse kernel timer ticks (standard racy-git 1 s margin).
@@ -159,6 +155,10 @@ pub async fn check_folder_health<D: Disk>(
 }
 
 /// Scans the entire folder root against `store`.
+///
+/// **Concurrency contract:** must never overlap with any swap/apply intent on
+/// `store` (enforced by [`Store::apply_scan_batch`] refusing while any intent
+/// is pending, and by `LocalFolder`'s serialized actor).
 pub async fn scan_full<D: Disk, C: Clock>(
     disk: &D,
     clock: &C,
@@ -181,6 +181,10 @@ pub async fn scan_full<D: Disk, C: Clock>(
 }
 
 /// Scans only the specified relative subtrees/paths against `store`.
+///
+/// **Concurrency contract:** must never overlap with any swap/apply intent on
+/// `store` (enforced by [`Store::apply_scan_batch`] refusing while any intent
+/// is pending, and by `LocalFolder`'s serialized actor).
 ///
 /// Ignored paths are filtered out before loading any store rows so ignored
 /// watcher events (such as `.DS_Store` or temp files) never touch SQLite or
@@ -386,6 +390,11 @@ struct ScanAcc {
     existing: BTreeMap<NfcPath, PathRow>,
     present_on_disk: BTreeSet<NfcPath>,
     protected_prefixes: Vec<NfcPath>,
+    /// Case/Unicode-folded keys of colliding entries (`CaseOrNormCollision`,
+    /// `NfcCollision`, `.ATTN`) so Pass 2 protects EVERY existing store row in
+    /// the same fold group — even spellings no longer on disk (e.g. `Notes`
+    /// renamed to `notes` beside a new `NOTES`).
+    protected_fold_keys: BTreeSet<String>,
     /// Keyed by `NfcPath` to guarantee zero duplicate upserts across scopes.
     content_upserts: BTreeMap<NfcPath, PathRow>,
     meta_only_upserts: BTreeMap<NfcPath, PathRow>,
@@ -407,6 +416,7 @@ impl ScanAcc {
             existing,
             present_on_disk: BTreeSet::new(),
             protected_prefixes: Vec::new(),
+            protected_fold_keys: BTreeSet::new(),
             content_upserts: BTreeMap::new(),
             meta_only_upserts: BTreeMap::new(),
             hashed_files: 0,
@@ -421,6 +431,10 @@ impl ScanAcc {
         if file_type == FileType::Dir {
             self.protected_prefixes.push(path);
         }
+    }
+
+    fn protect_collision_fold(&mut self, rel_nfc: &NfcPath) {
+        self.protected_fold_keys.insert(fold_key(rel_nfc.as_str()));
     }
 }
 
@@ -485,6 +499,7 @@ async fn prepare_dir_entries<D: Disk>(
                     reason: NameErrorKind::CaseOrNormCollision,
                 });
                 if let Ok(rel) = NfcPath::parse(name_str) {
+                    acc.protect_collision_fold(&rel);
                     acc.protect_entry(rel, entry.file_type);
                 }
             }
@@ -543,6 +558,7 @@ async fn prepare_dir_entries<D: Disk>(
                         path: rel_nfc.as_str().to_owned(),
                         reason: NameErrorKind::NfcCollision,
                     });
+                    acc.protect_collision_fold(&rel_nfc);
                     acc.protect_entry(rel_nfc.clone(), entry.file_type);
                     nfc_collided.insert(rel_nfc);
                     continue;
@@ -591,6 +607,7 @@ async fn prepare_dir_entries<D: Disk>(
                         path: item.rel_nfc.as_str().to_owned(),
                         reason: NameErrorKind::CaseOrNormCollision,
                     });
+                    acc.protect_collision_fold(&item.rel_nfc);
                     acc.protect_entry(item.rel_nfc, item.file_type);
                 }
             }
@@ -676,12 +693,11 @@ async fn scan_prepared_entry<D: Disk, C: Clock>(
         {
             return Ok(());
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(_) => {
             acc.protect_entry(item.rel_nfc.clone(), item.file_type);
             acc.unreadable_paths.push(item.rel_nfc);
             return Ok(());
         }
-        Err(e) => return Err(ScanError::Io(e)),
     };
 
     scan_single_entry(
@@ -751,10 +767,9 @@ async fn scan_single_entry<D: Disk, C: Clock>(
             {
                 acc.present_on_disk.remove(rel_nfc);
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(_) => {
                 acc.unreadable_paths.push(rel_nfc.clone());
             }
-            Err(e) => return Err(ScanError::Io(e)),
         },
         FileType::File => {
             // Fast-path skip: skip hashing ONLY when all 6 stat facts match AND
@@ -776,7 +791,7 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                 HashOutcome::Hashed { hash, meta: m } => {
                     acc.hashed_files += 1;
                     let now = clock.now();
-                    let racy = is_racy_times(m.mtime, m.ctime, acc.scan_start, now);
+                    let racy = is_racy_ctime(m.ctime, acc.scan_start, now);
                     let (is_conflict, original) = conflict_fields(rel_nfc);
                     let row = PathRow {
                         path: rel_nfc.clone(),
@@ -835,9 +850,6 @@ async fn hash_file_stable<D: Disk>(
             {
                 return Ok(HashOutcome::Vanished);
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(HashOutcome::Unreadable);
-            }
             Err(e)
                 if is_symlink_error(&e)
                     || is_special_file_error(&e)
@@ -845,13 +857,13 @@ async fn hash_file_stable<D: Disk>(
             {
                 return Ok(HashOutcome::Unstable);
             }
-            Err(e) => return Err(ScanError::Io(e)),
+            Err(_) => return Ok(HashOutcome::Unreadable),
         };
 
         let m1 = match file.meta().await {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashOutcome::Vanished),
-            Err(e) => return Err(ScanError::Io(e)),
+            Err(_) => return Ok(HashOutcome::Unreadable),
         };
 
         let mut hasher = blake3::Hasher::new();
@@ -860,10 +872,7 @@ async fn hash_file_stable<D: Disk>(
             check_cancel(cancel)?;
             let chunk = match file.read_at(offset, HASH_BUF_BYTES).await {
                 Ok(c) => c,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Ok(HashOutcome::Unreadable);
-                }
-                Err(e) => return Err(ScanError::Io(e)),
+                Err(_) => return Ok(HashOutcome::Unreadable),
             };
             if chunk.is_empty() {
                 break;
@@ -875,7 +884,7 @@ async fn hash_file_stable<D: Disk>(
         let m2 = match file.meta().await {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashOutcome::Vanished),
-            Err(e) => return Err(ScanError::Io(e)),
+            Err(_) => return Ok(HashOutcome::Unreadable),
         };
         let path_meta = match disk.lstat(abs_path).await {
             Ok(m) => m,
@@ -887,13 +896,10 @@ async fn hash_file_stable<D: Disk>(
             {
                 return Ok(HashOutcome::Vanished);
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(HashOutcome::Unreadable);
-            }
             Err(e) if is_symlink_error(&e) || is_special_file_error(&e) => {
                 return Ok(HashOutcome::Unstable);
             }
-            Err(e) => return Err(ScanError::Io(e)),
+            Err(_) => return Ok(HashOutcome::Unreadable),
         };
 
         let stable = m1.inode == m2.inode
@@ -999,11 +1005,21 @@ async fn commit_scan<D: Disk>(
     opts: &ScanOptions<'_>,
     acc: ScanAcc,
 ) -> Result<ScanReport, ScanError> {
-    // Pass 2: compute deletes for rows in `existing` not present on disk and
-    // not covered by any protected (unreadable or colliding) prefix.
+    // Pass 2: compute candidate deletes for rows in `existing` not present on
+    // disk. Never delete rows that are:
+    // - at or under an ignored path (ignoring stops syncing, never deletes),
+    // - under a protected (unreadable or colliding) prefix, or
+    // - in any colliding fold-key group (protects old spellings like `Notes`
+    //   renamed to `notes` beside a new `NOTES`).
     let mut deletes = Vec::new();
     for path in acc.existing.keys() {
         if acc.present_on_disk.contains(path) {
+            continue;
+        }
+        if opts
+            .ignores
+            .is_ignored_path_prefix(path.as_str(), opts.fs_behavior)
+        {
             continue;
         }
         if acc
@@ -1013,7 +1029,73 @@ async fn commit_scan<D: Disk>(
         {
             continue;
         }
+        if !acc.protected_fold_keys.is_empty() {
+            let fk = fold_key(path.as_str());
+            if acc.protected_fold_keys.iter().any(|pfk| {
+                fk == *pfk
+                    || (fk.len() > pfk.len()
+                        && fk.starts_with(pfk.as_str())
+                        && fk.as_bytes()[pfk.len()] == b'/')
+            }) {
+                continue;
+            }
+        }
         deletes.push(path.clone());
+    }
+
+    // Re-check the topmost path of each deleted subtree right before commit and
+    // drop the delete (and its descendants) if the path is back on disk. Covers
+    // editors that save by delete+rewrite and folders that vanished briefly.
+    if !deletes.is_empty() {
+        let delete_set: BTreeSet<&str> = deletes.iter().map(NfcPath::as_str).collect();
+        let topmost: Vec<NfcPath> = deletes
+            .iter()
+            .filter(|p| {
+                let mut cur = p.parent();
+                while let Some(anc) = cur {
+                    if delete_set.contains(anc.as_str()) {
+                        return false;
+                    }
+                    cur = anc.parent();
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        let mut reappeared: Vec<NfcPath> = Vec::new();
+        for top in topmost {
+            check_cancel(opts.cancel)?;
+            let abs = join_rel_to_root(opts.root, &top);
+            let back = match disk.lstat(&abs).await {
+                Ok(_) => {
+                    if opts.fs_behavior.case_sensitive && opts.fs_behavior.normalization_sensitive {
+                        true
+                    } else {
+                        match exact_chain_matches(disk, opts.root, &top, opts.fs_behavior).await? {
+                            ChainMatch::Matches | ChainMatch::PermissionDenied => true,
+                            ChainMatch::Mismatch => false,
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) || is_symlink_error(&e) =>
+                {
+                    false
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
+                Err(e) => return Err(ScanError::Io(e)),
+            };
+            if back {
+                reappeared.push(top);
+            }
+        }
+        if !reappeared.is_empty() {
+            deletes.retain(|p| !reappeared.iter().any(|r| p == r || p.starts_with_dir(r)));
+        }
     }
 
     let has_content_changes = !acc.content_upserts.is_empty() || !deletes.is_empty();
@@ -1032,68 +1114,26 @@ async fn commit_scan<D: Disk>(
         });
     }
 
-    let mut counter = acc.initial_counter;
-
-    if !has_content_changes {
-        // Metadata-only updates (e.g. clearing `racy: true -> false` on
-        // unchanged files): commit without bumping `meta.counter`.
-        let mut meta_rows: Vec<PathRow> = acc.meta_only_upserts.into_values().collect();
-        while !meta_rows.is_empty() {
-            let take = meta_rows.len().min(SCAN_BATCH_ROWS);
-            let batch: Vec<PathRow> = meta_rows.drain(..take).collect();
-            check_cancel(opts.cancel)?;
-            check_folder_health(disk, opts.root, opts.marker_abs).await?;
-            counter = store.apply_scan_batch(batch, vec![], false).await?;
-        }
-    } else {
-        // Fold any meta-only upserts into the content-changing stream so a
-        // single scan commits atomically with minimal SQLite fsyncs.
-        let mut upserts: Vec<PathRow> = acc
-            .content_upserts
-            .into_values()
-            .chain(acc.meta_only_upserts.into_values())
-            .collect();
-
-        // Preserve `attnsync_kernel::Tree` prefix-closure and avoid phantom
-        // case-collisions at every transaction boundary:
-        // - Deletes run bottom-up (children before parent folder).
-        // - Upserts run top-down (parent folder before children).
-        // - When everything fits in one batch, commit atomically together;
-        //   otherwise commit bottom-up delete batches BEFORE top-down upsert
-        //   batches so a dir->file replacement or case-rename never leaves a
-        //   child under a non-folder or both case spellings across batches.
-        deletes.sort_by(|a, b| {
-            path_depth(b)
-                .cmp(&path_depth(a))
-                .then_with(|| b.as_str().cmp(a.as_str()))
-        });
-        upserts.sort_by(|a, b| {
-            path_depth(&a.path)
-                .cmp(&path_depth(&b.path))
-                .then_with(|| a.path.as_str().cmp(b.path.as_str()))
-        });
-
-        if upserts.len() + deletes.len() <= SCAN_BATCH_ROWS {
-            check_cancel(opts.cancel)?;
-            check_folder_health(disk, opts.root, opts.marker_abs).await?;
-            counter = store.apply_scan_batch(upserts, deletes, true).await?;
-        } else {
-            while !deletes.is_empty() {
-                let take = deletes.len().min(SCAN_BATCH_ROWS);
-                let batch: Vec<NfcPath> = deletes.drain(..take).collect();
-                check_cancel(opts.cancel)?;
-                check_folder_health(disk, opts.root, opts.marker_abs).await?;
-                counter = store.apply_scan_batch(vec![], batch, true).await?;
-            }
-            while !upserts.is_empty() {
-                let take = upserts.len().min(SCAN_BATCH_ROWS);
-                let batch: Vec<PathRow> = upserts.drain(..take).collect();
-                check_cancel(opts.cancel)?;
-                check_folder_health(disk, opts.root, opts.marker_abs).await?;
-                counter = store.apply_scan_batch(batch, vec![], true).await?;
-            }
-        }
-    }
+    // Commit the entire scan in ONE atomic SQLite transaction (after a single
+    // health check) so concurrent readers never observe partial trees or
+    // intermediate counters, and a cancellation never leaves half a rename
+    // committed.
+    //
+    // Receipt (2026-12-22, ai-sandbox btrfs, `synchronous = FULL`, WAL, release
+    // build, including post-commit `wal_checkpoint(TRUNCATE)` + `-wal` fsync):
+    // - 35,000-row initial insert: 3.06 s
+    // - 35,000-row full update:    3.48 s
+    // - 35,000 delete + 35,000 insert (full rename): 6.71 s
+    let upserts: Vec<PathRow> = acc
+        .content_upserts
+        .into_values()
+        .chain(acc.meta_only_upserts.into_values())
+        .collect();
+    check_cancel(opts.cancel)?;
+    check_folder_health(disk, opts.root, opts.marker_abs).await?;
+    let counter = store
+        .apply_scan_batch(upserts, deletes, has_content_changes)
+        .await?;
 
     Ok(ScanReport {
         counter,
@@ -1106,21 +1146,12 @@ async fn commit_scan<D: Disk>(
     })
 }
 
-fn path_depth(p: &NfcPath) -> usize {
-    p.as_str().bytes().filter(|&b| b == b'/').count()
-}
-
-fn is_racy_times(
-    mtime: SystemTime,
-    ctime: SystemTime,
-    scan_start: SystemTime,
-    now: SystemTime,
-) -> bool {
+fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: SystemTime) -> bool {
     let cutoff = scan_start
         .min(now)
         .checked_sub(RACY_WINDOW)
         .unwrap_or(UNIX_EPOCH);
-    mtime >= cutoff || ctime >= cutoff || mtime > now || ctime > now
+    ctime >= cutoff || ctime > now
 }
 
 fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {

@@ -31,8 +31,8 @@ use std::time::SystemTime;
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
 pub use scan::{
-    NameError, NameErrorKind, RACY_WINDOW, SCAN_BATCH_ROWS, ScanError, ScanOptions, ScanReport,
-    check_folder_health, scan_full, scan_scoped,
+    NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport, check_folder_health,
+    scan_full, scan_scoped,
 };
 
 /// Returns the standardized `ELOOP` error used by [`Disk`] implementations

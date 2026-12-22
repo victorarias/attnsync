@@ -236,15 +236,22 @@ pub struct AgreedBatch {
 }
 
 /// Atomic completion payload applied by [`crate::Store::complete_intent`].
+///
+/// Metadata recorded on the intent itself (`agreed_stamp`, `accepted`,
+/// `bump_counter`, `path`, `new_entry`) is read directly from the stored
+/// `intents` row so the caller and the persisted intent can never disagree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntentCompletion {
     pub path_upserts: Vec<PathRow>,
     pub path_deletes: Vec<NfcPath>,
-    /// Present iff this completion updates `agreed` (Outpost pull). Conflict
-    /// copies belong only in `path_upserts`, never in `agreed`.
-    pub agreed: Option<AgreedBatch>,
-    pub accepted: Option<(AcceptedOp, usize)>,
-    pub bump_counter: bool,
+    /// Row mutations to apply to `agreed` under the stored intent's
+    /// `agreed_stamp`. Conflict copies belong only in `path_upserts`, never in
+    /// `agreed`. Must be empty when the stored intent has `agreed_stamp == None`.
+    pub agreed_upserts: Vec<AgreedRow>,
+    pub agreed_deletes: Vec<NfcPath>,
+    /// Per-outpost retention limit when recording the stored intent's
+    /// `accepted` op (ignored when the stored intent has `accepted == None`).
+    pub accepted_keep_last: usize,
 }
 
 /// How [`crate::Store::transition_meta`] updates the `follows` chain.

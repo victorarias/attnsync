@@ -8,9 +8,8 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_store::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind,
-    FollowsUpdate, Hash, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store,
-    StoreError,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
+    IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store, StoreError,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -175,18 +174,7 @@ async fn populate_fixture(db_path: &Path) {
         .complete_intent(
             done_id,
             IntentCompletion {
-                accepted: Some((
-                    AcceptedOp {
-                        outpost: "outpost-a".into(),
-                        op_id: 7,
-                        path: NfcPath::parse("notes/added.txt").unwrap(),
-                        kind: Some(EntryKind::File {
-                            hash: hash_byte(0x33),
-                            exec: false,
-                        }),
-                    },
-                    10,
-                )),
+                accepted_keep_last: 10,
                 ..IntentCompletion::default()
             },
         )
@@ -845,7 +833,8 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     );
 
     // Three-way remote case rename (`paths`: `Café -> CAFÉ`, `agreed`: `café -> CAFÉ`)
-    // via `complete_rename_intent` renames both `paths` and `agreed` atomically.
+    // via `complete_rename_intent` takes `from`, `to`, `agreed_from`, `agreed_stamp`,
+    // `accepted`, and `bump_counter` directly from the stored intent.
     let rename_id = store
         .insert_intent(NewIntent {
             op: IntentOp::Rename,
@@ -856,7 +845,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             stage_inode: 1,
             parent_was_ro: false,
             expected: None,
-            new_entry: None,
+            new_entry: Some(EntryKind::Folder),
             agreed_stamp: Some(AgreedStamp {
                 term: "term-r".into(),
                 counter: 2,
@@ -866,41 +855,21 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         })
         .await
         .unwrap();
-    // Complete rename back to `café` fails because intent is for `Café -> CAFÉ`.
+    // Completing a rename intent via `complete_intent` fails cleanly.
     assert!(matches!(
         store
-            .complete_rename_intent(rename_id, &to, &from, None, None, true)
+            .complete_intent(rename_id, IntentCompletion::default())
             .await,
         Err(StoreError::InvalidArgument(_))
     ));
-    let c2 = store
-        .complete_rename_intent(
-            rename_id,
-            &to,
-            &NfcPath::parse("CAFÉ").unwrap(),
-            Some((
-                from.clone(),
-                AgreedStamp {
-                    term: "term-r".into(),
-                    counter: 2,
-                },
-            )),
-            Some((
-                AcceptedOp {
-                    outpost: "o-ren".into(),
-                    op_id: 9,
-                    path: NfcPath::parse("CAFÉ").unwrap(),
-                    kind: Some(EntryKind::Folder),
-                },
-                10,
-            )),
-            true,
-        )
-        .await
-        .unwrap();
+    let c2 = store.complete_rename_intent(rename_id, 10).await.unwrap();
     assert_eq!(c2, 2);
     assert!(store.list_intents().await.unwrap().is_empty());
     assert_eq!(store.meta().await.unwrap().agreed_counter, 2);
+    let acc_ren = store.list_accepted("o-ren", &[9]).await.unwrap();
+    assert_eq!(acc_ren.len(), 1);
+    assert_eq!(acc_ren[0].path.as_str(), "CAFÉ");
+    assert_eq!(acc_ren[0].kind, Some(EntryKind::Folder));
     assert_eq!(
         store.list_agreed().await.unwrap()[0].path.as_str(),
         "CAFÉ/sub/note.md",
@@ -1029,22 +998,15 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             IntentCompletion {
                 path_upserts: vec![sample_file("ghost.txt", 1, false, 5, t)],
                 path_deletes: vec![],
-                agreed: Some(AgreedBatch {
-                    upserts: vec![AgreedRow {
-                        path: NfcPath::parse("ghost.txt").unwrap(),
-                        kind: EntryKind::File {
-                            hash: hash_byte(1),
-                            exec: false,
-                        },
-                    }],
-                    deletes: vec![],
-                    stamp: AgreedStamp {
-                        term: "term-remote".into(),
-                        counter: 1,
+                agreed_upserts: vec![AgreedRow {
+                    path: NfcPath::parse("ghost.txt").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(1),
+                        exec: false,
                     },
-                }),
-                accepted: None,
-                bump_counter: true,
+                }],
+                agreed_deletes: vec![],
+                accepted_keep_last: 10,
             },
         )
         .await
@@ -1118,33 +1080,15 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
                 IntentCompletion {
                     path_upserts: upserts,
                     path_deletes: vec![],
-                    agreed: Some(AgreedBatch {
-                        upserts: vec![AgreedRow {
-                            path: NfcPath::parse("doc.md").unwrap(),
-                            kind: EntryKind::File {
-                                hash: hash_byte(op_id as u8),
-                                exec: false,
-                            },
-                        }],
-                        deletes: vec![],
-                        stamp: AgreedStamp {
-                            term: "term-remote".into(),
-                            counter: (idx + 1) as u64,
+                    agreed_upserts: vec![AgreedRow {
+                        path: NfcPath::parse("doc.md").unwrap(),
+                        kind: EntryKind::File {
+                            hash: hash_byte(op_id as u8),
+                            exec: false,
                         },
-                    }),
-                    accepted: Some((
-                        AcceptedOp {
-                            outpost: "outpost-1".into(),
-                            op_id,
-                            path: NfcPath::parse("doc.md").unwrap(),
-                            kind: Some(EntryKind::File {
-                                hash: hash_byte(op_id as u8),
-                                exec: false,
-                            }),
-                        },
-                        3,
-                    )),
-                    bump_counter: true,
+                    }],
+                    agreed_deletes: vec![],
+                    accepted_keep_last: 3,
                 },
             )
             .await
@@ -1596,4 +1540,244 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
     assert!(reopened.list_agreed().await.unwrap().is_empty());
     assert!(!reopened.is_poisoned());
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
+    let (_tmp, root) = temp_root();
+    let db = root.join("guards.db");
+    let store = Store::open(
+        &db,
+        DbBackend::Native,
+        Role::Outpost,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    // Setup initial rows and agreed term.
+    store
+        .apply_scan_batch(
+            vec![
+                PathRow {
+                    path: NfcPath::parse("a").unwrap(),
+                    kind: EntryKind::Folder,
+                    size: 0,
+                    mtime: t,
+                    ctime: t,
+                    racy: false,
+                    inode: 1,
+                    device: 1,
+                    is_conflict: false,
+                    original: None,
+                },
+                sample_file("a/f", 1, false, 10, t),
+                sample_file("x.md", 2, false, 10, t),
+            ],
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+    store
+        .switch_agreed_term("T1".into(), 50, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+
+    // Finding #6: `apply_scan_batch` and `record_agreed_batch` must refuse a
+    // path that appears in BOTH `upserts` and `deletes` without poisoning.
+    let dup_scan = store
+        .apply_scan_batch(
+            vec![sample_file("x.md", 3, false, 10, t)],
+            vec![NfcPath::parse("x.md").unwrap()],
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dup_scan, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for duplicate path in apply_scan_batch, got {dup_scan:?}"
+    );
+    let dup_agreed = store
+        .record_agreed_batch(AgreedBatch {
+            upserts: vec![AgreedRow {
+                path: NfcPath::parse("x.md").unwrap(),
+                kind: EntryKind::File {
+                    hash: hash_byte(3),
+                    exec: false,
+                },
+            }],
+            deletes: vec![NfcPath::parse("x.md").unwrap()],
+            stamp: AgreedStamp {
+                term: "T1".into(),
+                counter: 50,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dup_agreed, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for duplicate path in record_agreed_batch, got {dup_agreed:?}"
+    );
+    assert!(!store.is_poisoned());
+
+    // Insert a pending rename intent on `a -> A`.
+    let id1 = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Rename,
+            path: NfcPath::parse("a").unwrap(),
+            to_path: Some(NfcPath::parse("A").unwrap()),
+            agreed_from: None,
+            stage_path: String::new(),
+            stage_inode: 1,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: Some(EntryKind::Folder),
+            agreed_stamp: Some(AgreedStamp {
+                term: "T1".into(),
+                counter: 50,
+            }),
+            accepted: None,
+            bump_counter: true,
+        })
+        .await
+        .unwrap();
+
+    // Finding #7: `insert_intent` refuses any intent overlapping a pending one
+    // (`a/f -> a/F` overlaps `a -> A`).
+    let overlap = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Rename,
+            path: NfcPath::parse("a/f").unwrap(),
+            to_path: Some(NfcPath::parse("a/F").unwrap()),
+            agreed_from: None,
+            stage_path: String::new(),
+            stage_inode: 2,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: None,
+            agreed_stamp: None,
+            accepted: None,
+            bump_counter: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(overlap, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for overlapping pending intent, got {overlap:?}"
+    );
+
+    // Finding #3: `switch_agreed_term` refuses in BOTH modes while any intent is pending.
+    let sw_discard = store
+        .switch_agreed_term("T1".into(), 10, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sw_discard, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for DiscardRows with pending intent, got {sw_discard:?}"
+    );
+    let sw_keep = store
+        .switch_agreed_term("T2".into(), 51, AgreedTermMode::KeepRows)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sw_keep, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for KeepRows with pending intent, got {sw_keep:?}"
+    );
+
+    // Finding #4: `apply_scan_batch` refuses while any intent is pending.
+    let scan_busy = store
+        .apply_scan_batch(vec![sample_file("y.md", 4, false, 10, t)], vec![], true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(scan_busy, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for apply_scan_batch with pending intent, got {scan_busy:?}"
+    );
+
+    assert!(!store.is_poisoned());
+    store.clear_intent(id1).await.unwrap();
+
+    // Finding #6 + #8 on `complete_intent`: refuses overlap between upserts &
+    // deletes, refuses agreed mutations when intent has `agreed_stamp = None`,
+    // and applies `bump_counter` strictly from the stored intent.
+    let no_stamp_id = store
+        .insert_intent(NewIntent {
+            op: IntentOp::Replace,
+            path: NfcPath::parse("x.md").unwrap(),
+            to_path: None,
+            agreed_from: None,
+            stage_path: "st-x".into(),
+            stage_inode: 5,
+            parent_was_ro: false,
+            expected: None,
+            new_entry: Some(EntryKind::File {
+                hash: hash_byte(9),
+                exec: false,
+            }),
+            agreed_stamp: None,
+            accepted: Some(("o-check".into(), 42)),
+            bump_counter: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .complete_intent(
+                no_stamp_id,
+                IntentCompletion {
+                    path_upserts: vec![sample_file("x.md", 9, false, 10, t)],
+                    path_deletes: vec![NfcPath::parse("x.md").unwrap()],
+                    ..IntentCompletion::default()
+                },
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store
+            .complete_intent(
+                no_stamp_id,
+                IntentCompletion {
+                    path_upserts: vec![sample_file("x.md", 9, false, 10, t)],
+                    agreed_upserts: vec![AgreedRow {
+                        path: NfcPath::parse("x.md").unwrap(),
+                        kind: EntryKind::File {
+                            hash: hash_byte(9),
+                            exec: false,
+                        },
+                    }],
+                    ..IntentCompletion::default()
+                },
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    let c_before = store.meta().await.unwrap().counter;
+    let c_after = store
+        .complete_intent(
+            no_stamp_id,
+            IntentCompletion {
+                path_upserts: vec![sample_file("x.md", 9, false, 10, t)],
+                accepted_keep_last: 10,
+                ..IntentCompletion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_after, c_before + 1);
+    let acc = store.list_accepted("o-check", &[42]).await.unwrap();
+    assert_eq!(acc.len(), 1);
+    assert_eq!(acc[0].path.as_str(), "x.md");
+    assert_eq!(
+        acc[0].kind,
+        Some(EntryKind::File {
+            hash: hash_byte(9),
+            exec: false,
+        })
+    );
+
+    assert!(!store.is_poisoned());
+    store.close().await.unwrap();
 }

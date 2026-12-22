@@ -1296,3 +1296,589 @@ fn scan_full_deletions_exec_bit_symlink_dir_invalid_name_cancel_and_multibatch_p
         store.close().await.unwrap();
     });
 }
+
+#[test]
+fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
+    block_on(401, async {
+        let st = Storage::new(&StorageConfig::default(), 401);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let cancel = CancellationToken::new();
+
+        st.user_mkdir(Path::new("/folder/logs")).unwrap();
+        st.user_write(Path::new("/folder/logs/run.log"), b"precious", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/logs/keep.txt"), b"keep", false)
+            .unwrap();
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let empty = IgnoreList::empty();
+        let opts_empty = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &empty,
+            cancel: &cancel,
+        };
+        let r1 = scan_full(&disk, &clock, &store, &opts_empty).await.unwrap();
+        assert_eq!(r1.upserts, 3);
+
+        // Now add `*.log` to ignores: neither `scan_full` nor `scan_scoped`
+        // may delete `logs/run.log` from `paths` or bump `counter`.
+        let ign = IgnoreList::new(vec![IgnoreRule::new("*.log", false)]);
+        let opts_ign = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ign,
+            cancel: &cancel,
+        };
+        let r_full = scan_full(&disk, &clock, &store, &opts_ign).await.unwrap();
+        assert_eq!(r_full.deletes, 0, "newly ignored file must not be deleted");
+        assert_eq!(r_full.counter, r1.counter);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("logs/run.log").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let r_scoped = scan_scoped(
+            &disk,
+            &clock,
+            &store,
+            &opts_ign,
+            &[NfcPath::parse("logs").unwrap()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r_scoped.deletes, 0,
+            "scoped scan must not delete ignored child"
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("logs/run.log").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn finding_2_scan_commits_large_rename_in_one_atomic_transaction() {
+    block_on(402, async {
+        let st = Storage::new(&StorageConfig::default(), 402);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_mkdir(Path::new("/folder/many")).unwrap();
+        for i in 0..800usize {
+            st.user_write(&PathBuf::from(format!("/folder/many/f{i:04}")), b"x", false)
+                .unwrap();
+        }
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        let r0 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        let full_count = store.list_paths(None).await.unwrap().len();
+        assert_eq!(full_count, 801);
+
+        disk.rename_noreplace(Path::new("/folder/many"), Path::new("/folder/moved"))
+            .await
+            .unwrap();
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let done = std::cell::Cell::new(false);
+        let mut saw_partial = false;
+        let scan_fut = async {
+            let r = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+            done.set(true);
+            r
+        };
+        let reader_fut = async {
+            while !done.get() {
+                let (m, rows) = store.snapshot().await.unwrap();
+                if rows.len() != full_count {
+                    saw_partial = true;
+                }
+                assert!(
+                    m.counter == r0.counter || m.counter == r0.counter + 1,
+                    "counter jumped by more than 1 during single scan: {} -> {}",
+                    r0.counter,
+                    m.counter
+                );
+                tokio::task::yield_now().await;
+            }
+        };
+        let (r1, ()) = tokio::join!(scan_fut, reader_fut);
+        assert!(
+            !saw_partial,
+            "reader observed partial intermediate state during one scan commit"
+        );
+        assert_eq!(
+            r1.counter,
+            r0.counter + 1,
+            "single scan commit must advance counter by exactly 1"
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn finding_9_collision_protects_all_existing_rows_matching_fold_key() {
+    block_on(409, async {
+        let st = Storage::new(&StorageConfig::default(), 409);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_mkdir(Path::new("/folder/Notes")).unwrap();
+        st.user_write(Path::new("/folder/Notes/a.md"), b"important", false)
+            .unwrap();
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        scan_full(&disk, &clock, &store, &opts).await.unwrap();
+
+        // Rename `Notes` -> `notes` AND create `NOTES` on Linux:
+        // `notes` and `NOTES` collide on fold_key `"notes"`. Existing rows
+        // `Notes` and `Notes/a.md` share that fold key and MUST be protected!
+        disk.rename_noreplace(Path::new("/folder/Notes"), Path::new("/folder/notes"))
+            .await
+            .unwrap();
+        st.user_mkdir(Path::new("/folder/NOTES")).unwrap();
+
+        let r2 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(
+            r2.deletes, 0,
+            "existing rows matching colliding fold_key must not be deleted"
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("Notes").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("Notes/a.md").unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn finding_10_future_mtime_is_not_rehashed_on_subsequent_scans() {
+    block_on(410, async {
+        let st = Storage::new(&StorageConfig::default(), 410);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_write(Path::new("/folder/future.bin"), b"future-data", false)
+            .unwrap();
+        let future = clock.now() + Duration::from_secs(3600 * 24 * 365);
+        st.user_set_mtime(Path::new("/folder/future.bin"), future)
+            .unwrap();
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(5)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        let r1 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(r1.hashed_files, 1);
+        let row = store
+            .get_path(&NfcPath::parse("future.bin").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !row.racy,
+            "future mtime with settled ctime must not be racy"
+        );
+
+        advance_clock(&clock, Duration::from_secs(60)).await;
+        let r2 = scan_full(&disk, &clock, &store, &opts).await.unwrap();
+        assert_eq!(
+            r2.hashed_files, 0,
+            "future mtime must not force re-hash on every scan"
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn finding_11_single_file_io_error_during_hash_reports_unreadable_and_keeps_row() {
+    use attnsync_disk::{DiskFile, Meta, Space};
+    use std::io;
+
+    #[derive(Clone)]
+    struct FailOneFileDisk {
+        inner: attnsync_sim::MemDisk,
+        bad_path: PathBuf,
+    }
+
+    struct FailReadFile;
+    impl DiskFile for FailReadFile {
+        async fn read_at(&mut self, _offset: u64, _len: usize) -> io::Result<Vec<u8>> {
+            Err(io::Error::other("simulated EIO on bad sector"))
+        }
+        async fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        async fn set_len(&mut self, _len: u64) -> io::Result<()> {
+            unreachable!()
+        }
+        async fn sync(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+        async fn meta(&mut self) -> io::Result<Meta> {
+            Ok(Meta {
+                file_type: attnsync_disk::FileType::File,
+                len: 10,
+                mtime: UNIX_EPOCH,
+                ctime: UNIX_EPOCH,
+                inode: 1,
+                device: 1,
+                exec: false,
+                owner_writable: true,
+            })
+        }
+    }
+
+    enum MaybeFailFile {
+        Ok(attnsync_sim::MemFile),
+        Fail(FailReadFile),
+    }
+    impl DiskFile for MaybeFailFile {
+        async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            match self {
+                Self::Ok(f) => f.read_at(offset, len).await,
+                Self::Fail(f) => f.read_at(offset, len).await,
+            }
+        }
+        async fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            match self {
+                Self::Ok(f) => f.write_at(offset, buf).await,
+                Self::Fail(f) => f.write_at(offset, buf).await,
+            }
+        }
+        async fn set_len(&mut self, len: u64) -> io::Result<()> {
+            match self {
+                Self::Ok(f) => f.set_len(len).await,
+                Self::Fail(f) => f.set_len(len).await,
+            }
+        }
+        async fn sync(&mut self) -> io::Result<()> {
+            match self {
+                Self::Ok(f) => f.sync().await,
+                Self::Fail(f) => f.sync().await,
+            }
+        }
+        async fn meta(&mut self) -> io::Result<Meta> {
+            match self {
+                Self::Ok(f) => f.meta().await,
+                Self::Fail(f) => f.meta().await,
+            }
+        }
+    }
+
+    impl Disk for FailOneFileDisk {
+        type File = MaybeFailFile;
+        type Watch = attnsync_sim::MemWatch;
+        async fn resolve_root(&self, path: &Path) -> io::Result<PathBuf> {
+            self.inner.resolve_root(path).await
+        }
+        async fn open(&self, path: &Path) -> io::Result<Self::File> {
+            if path == self.bad_path {
+                Ok(MaybeFailFile::Fail(FailReadFile))
+            } else {
+                self.inner.open(path).await.map(MaybeFailFile::Ok)
+            }
+        }
+        async fn open_rw(&self, path: &Path) -> io::Result<Self::File> {
+            self.inner.open_rw(path).await.map(MaybeFailFile::Ok)
+        }
+        async fn create_new(&self, path: &Path) -> io::Result<Self::File> {
+            self.inner.create_new(path).await.map(MaybeFailFile::Ok)
+        }
+        async fn lstat(&self, path: &Path) -> io::Result<Meta> {
+            self.inner.lstat(path).await
+        }
+        async fn read_dir(&self, path: &Path) -> io::Result<Vec<attnsync_disk::DirEntry>> {
+            self.inner.read_dir(path).await
+        }
+        async fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+            self.inner.read_link(path).await
+        }
+        async fn make_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.make_dir(path).await
+        }
+        async fn make_symlink(&self, target: &Path, path: &Path) -> io::Result<()> {
+            self.inner.make_symlink(target, path).await
+        }
+        async fn set_exec(&self, path: &Path, exec: bool) -> io::Result<()> {
+            self.inner.set_exec(path, exec).await
+        }
+        async fn set_mtime(&self, path: &Path, mtime: std::time::SystemTime) -> io::Result<()> {
+            self.inner.set_mtime(path, mtime).await
+        }
+        async fn set_writable(&self, path: &Path, writable: bool) -> io::Result<()> {
+            self.inner.set_writable(path, writable).await
+        }
+        async fn swap(&self, a: &Path, b: &Path) -> io::Result<()> {
+            self.inner.swap(a, b).await
+        }
+        async fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename_noreplace(from, to).await
+        }
+        async fn rename_case(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename_case(from, to).await
+        }
+        async fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove_file(path).await
+        }
+        async fn remove_empty_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.remove_empty_dir(path).await
+        }
+        async fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            self.inner.sync_dir(path).await
+        }
+        async fn free_space(&self, path: &Path) -> io::Result<Space> {
+            self.inner.free_space(path).await
+        }
+        async fn fs_behavior(&self, probe_dir: &Path) -> io::Result<FsBehavior> {
+            self.inner.fs_behavior(probe_dir).await
+        }
+        async fn exact_name(&self, path: &Path) -> io::Result<std::ffi::OsString> {
+            self.inner.exact_name(path).await
+        }
+        async fn watch(&self, root: &Path) -> io::Result<Self::Watch> {
+            self.inner.watch(root).await
+        }
+        fn db_backend(&self) -> attnsync_store::DbBackend {
+            self.inner.db_backend()
+        }
+    }
+
+    block_on(411, async {
+        let st = Storage::new(&StorageConfig::default(), 411);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_write(Path::new("/folder/bad.txt"), b"v1", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/good.txt"), b"ok1", false)
+            .unwrap();
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        scan_full(&disk, &clock, &store, &opts).await.unwrap();
+
+        // Modify both files, and inject EIO when hashing `bad.txt`.
+        st.user_write(Path::new("/folder/bad.txt"), b"v2-bad", false)
+            .unwrap();
+        st.user_write(Path::new("/folder/good.txt"), b"ok2-updated", false)
+            .unwrap();
+        let flaky_disk = FailOneFileDisk {
+            inner: disk.clone(),
+            bad_path: PathBuf::from("/folder/bad.txt"),
+        };
+        let r2 = scan_full(&flaky_disk, &clock, &store, &opts)
+            .await
+            .expect("single-file EIO during hash must not abort scan");
+        assert!(
+            r2.unreadable_paths.iter().any(|p| p.as_str() == "bad.txt"),
+            "expected bad.txt in unreadable_paths: {:?}",
+            r2.unreadable_paths
+        );
+        assert_eq!(r2.deletes, 0);
+        assert!(
+            store
+                .get_path(&NfcPath::parse("bad.txt").unwrap())
+                .await
+                .unwrap()
+                .is_some(),
+            "existing row for EIO file must be preserved"
+        );
+        assert_eq!(
+            store
+                .get_path(&NfcPath::parse("good.txt").unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .size,
+            b"ok2-updated".len() as u64,
+            "sibling file must still be indexed"
+        );
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn finding_12_reappeared_file_before_commit_drops_delete() {
+    // Editor deletes `z.md` before Pass 1 reaches it, then rewrites `z.md`
+    // while Pass 1 is still busy hashing other files (before commit). Because
+    // commit_scan re-checks the topmost path of each deleted subtree via lstat,
+    // the transient delete MUST be dropped.
+    block_on(412, async {
+        let st = Storage::new(&StorageConfig::default(), 412);
+        setup_folder(&st);
+        let clock = st.clock();
+        let disk = st.disk();
+        let beh = disk.fs_behavior(Path::new("/folder/.attn")).await.unwrap();
+        let ignores = IgnoreList::empty();
+        let cancel = CancellationToken::new();
+
+        st.user_write(Path::new("/folder/z.md"), b"orig", false)
+            .unwrap();
+        for i in 0..40usize {
+            st.user_write(
+                &PathBuf::from(format!("/folder/a{i:02}.txt")),
+                b"payload",
+                false,
+            )
+            .unwrap();
+        }
+        advance_clock(&clock, RACY_WINDOW + Duration::from_secs(2)).await;
+
+        let store = Store::open(
+            Path::new(DB_PATH),
+            disk.db_backend(),
+            Role::Home,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let opts = ScanOptions {
+            root: Path::new(FOLDER),
+            marker_abs: Path::new(MARKER),
+            fs_behavior: beh,
+            ignores: &ignores,
+            cancel: &cancel,
+        };
+        scan_full(&disk, &clock, &store, &opts).await.unwrap();
+
+        // Remove `z.md` and modify `a00..a39` so Pass 1 hashes them.
+        st.user_remove(Path::new("/folder/z.md")).unwrap();
+        for i in 0..40usize {
+            st.user_write(
+                &PathBuf::from(format!("/folder/a{i:02}.txt")),
+                b"changed-payload",
+                false,
+            )
+            .unwrap();
+        }
+
+        // Recreate `z.md` shortly after scan starts (after root `read_dir` has
+        // already omitted `z.md`, before commit_scan runs).
+        let st2 = st.clone();
+        let c2 = clock.clone();
+        let rewriter = async move {
+            advance_clock(&c2, Duration::from_millis(5)).await;
+            st2.user_write(Path::new("/folder/z.md"), b"rewritten", false)
+                .unwrap();
+        };
+        let (r, ()) = tokio::join!(scan_full(&disk, &clock, &store, &opts), rewriter);
+        let r = r.unwrap();
+        assert_eq!(
+            r.deletes, 0,
+            "reappeared file must not be committed as deleted"
+        );
+        assert!(
+            store
+                .get_path(&NfcPath::parse("z.md").unwrap())
+                .await
+                .unwrap()
+                .is_some(),
+            "z.md row must stay in store when recreated before commit"
+        );
+        store.close().await.unwrap();
+    });
+}

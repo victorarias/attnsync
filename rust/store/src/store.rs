@@ -681,31 +681,47 @@ impl Store {
         .await
     }
 
-    /// Applies a scan diff in one transaction.
+    /// Applies a scan diff in one transaction (deletes first, then upserts).
     ///
-    /// When `upserts` and `deletes` are both empty, performs ZERO SQLite writes
-    /// and returns the current `meta.counter`.
+    /// Refuses (`StoreError::InvalidArgument`, without poisoning) if any path
+    /// appears in both `upserts` and `deletes`, or if any intent is pending
+    /// (scans and swap intents must never overlap). When `upserts` and
+    /// `deletes` are both empty, performs ZERO SQLite writes and returns the
+    /// current `meta.counter`.
     pub async fn apply_scan_batch(
         &self,
         upserts: Vec<PathRow>,
         deletes: Vec<NfcPath>,
         bump_counter: bool,
     ) -> Result<u64, StoreError> {
+        self.check_ready()?;
+        check_no_batch_overlap(upserts.iter().map(|r| &r.path), &deletes, "paths")?;
         if upserts.is_empty() && deletes.is_empty() {
             return self
-                .exec(false, |conn, _stop, _rb| read_counter(conn))
+                .exec(false, |conn, _stop, _rb| {
+                    check_no_pending_intents(conn, "apply scan batch")?;
+                    read_counter(conn)
+                })
                 .await;
         }
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                for row in &upserts {
-                    stop.check()?;
-                    upsert_path(tx, row)?;
-                }
-                for path in &deletes {
-                    stop.check()?;
-                    tx.execute("DELETE FROM paths WHERE path = ?1", [path.as_str()])
+                check_no_pending_intents(tx, "apply scan batch")?;
+                if !deletes.is_empty() {
+                    let mut del_stmt = tx
+                        .prepare("DELETE FROM paths WHERE path = ?1")
                         .map_err(map_sqlite_err)?;
+                    for path in &deletes {
+                        stop.check()?;
+                        del_stmt.execute([path.as_str()]).map_err(map_sqlite_err)?;
+                    }
+                }
+                if !upserts.is_empty() {
+                    let mut up_stmt = prepare_upsert_path(tx)?;
+                    for row in &upserts {
+                        stop.check()?;
+                        exec_upsert_path(&mut up_stmt, row)?;
+                    }
                 }
                 stop.check()?;
                 if bump_counter {
@@ -763,7 +779,7 @@ impl Store {
                         with_write_tx(conn, stop, rb, |tx| {
                             apply_agreed_stamp(tx, &stamp, stamp_counter_i64)?;
                             if af != to_owned {
-                                check_no_overlapping_intents(tx, None, &af, &to_owned, None)?;
+                                check_no_overlapping_intents(tx, &af, Some(&to_owned), None)?;
                                 rename_agreed_in_tx(tx, &af, &to_owned)?;
                             }
                             read_counter(tx)
@@ -796,7 +812,7 @@ impl Store {
             // Check outside a write transaction when there is no agreed rename
             // so a zero-match call performs zero SQLite writes.
             if agreed_rename.is_none() {
-                check_no_overlapping_intents(conn, None, &from_owned, &to_owned, None)?;
+                check_no_overlapping_intents(conn, &from_owned, Some(&to_owned), None)?;
                 let matched: i64 = conn
                     .query_row(
                         "SELECT EXISTS(
@@ -815,7 +831,7 @@ impl Store {
 
             with_write_tx(conn, stop, rb, |tx| {
                 let af_ref = agreed_rename.as_ref().map(|(af, _)| af);
-                check_no_overlapping_intents(tx, None, &from_owned, &to_owned, af_ref)?;
+                check_no_overlapping_intents(tx, &from_owned, Some(&to_owned), af_ref)?;
                 let changed = rename_paths_in_tx(tx, &from_owned, &to_owned)?;
                 if let Some((af, stamp)) = &agreed_rename {
                     let c_i64 = stamp_counter_i64.expect("validated above");
@@ -917,6 +933,12 @@ impl Store {
             let to_path = intent.to_path.as_ref().map(NfcPath::as_str);
 
             with_write_tx(conn, stop, rb, |tx| {
+                check_no_overlapping_intents(
+                    tx,
+                    &intent.path,
+                    intent.to_path.as_ref(),
+                    intent.agreed_from.as_ref(),
+                )?;
                 tx.execute(
                     "INSERT INTO intents (
                         op, path, to_path, stage_path, stage_inode, parent_was_ro,
@@ -980,70 +1002,93 @@ impl Store {
     }
 
     /// Atomically deletes non-rename intent `id` (verifying 1 row existed) and
-    /// applies `completion` (path upserts/deletes, optional `agreed` batch with
-    /// same-term + `MAX(agreed_counter, stamp)` enforcement, optional `accepted`
-    /// op pruned by insertion order, and optional counter bump) in one SQLite
-    /// transaction.
+    /// applies `completion` (deletes before upserts) in one SQLite transaction.
+    ///
+    /// The `agreed_stamp`, `accepted` op (`outpost`, `op_id`, `path`,
+    /// `new_entry`), and `bump_counter` are taken directly from the stored
+    /// intent row so caller and persisted intent can never disagree.
     pub async fn complete_intent(
         &self,
         id: i64,
         completion: IntentCompletion,
     ) -> Result<u64, StoreError> {
         self.check_ready()?;
-        let agreed_stamp_i64 = completion
-            .agreed
-            .as_ref()
-            .map(|b| u64_to_ordered_i64(b.stamp.counter, "agreed_counter"))
-            .transpose()?;
+        check_no_batch_overlap(
+            completion.path_upserts.iter().map(|r| &r.path),
+            &completion.path_deletes,
+            "paths",
+        )?;
+        check_no_batch_overlap(
+            completion.agreed_upserts.iter().map(|r| &r.path),
+            &completion.agreed_deletes,
+            "agreed",
+        )?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                let op_s: Option<String> = tx
-                    .query_row("SELECT op FROM intents WHERE id = ?1", [id], |r| r.get(0))
-                    .optional()
-                    .map_err(map_sqlite_err)?;
-                match op_s.as_deref() {
-                    None => {
-                        return Err(StoreError::InvalidArgument(format!(
-                            "intent {id} not found"
-                        )));
-                    }
-                    Some("rename") => {
-                        return Err(StoreError::InvalidArgument(format!(
-                            "intent {id} is a rename intent; use complete_rename_intent"
-                        )));
-                    }
-                    Some(_) => {}
+                let intent = read_intent_by_id(tx, id)?;
+                if intent.op == IntentOp::Rename {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "intent {id} is a rename intent; use complete_rename_intent"
+                    )));
+                }
+                if intent.agreed_stamp.is_none()
+                    && (!completion.agreed_upserts.is_empty()
+                        || !completion.agreed_deletes.is_empty())
+                {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "intent {id} has no agreed_stamp; cannot mutate agreed"
+                    )));
                 }
                 tx.execute("DELETE FROM intents WHERE id = ?1", [id])
                     .map_err(map_sqlite_err)?;
 
-                for row in &completion.path_upserts {
-                    stop.check()?;
-                    upsert_path(tx, row)?;
-                }
-                for p in &completion.path_deletes {
-                    stop.check()?;
-                    tx.execute("DELETE FROM paths WHERE path = ?1", [p.as_str()])
+                if !completion.path_deletes.is_empty() {
+                    let mut del_stmt = tx
+                        .prepare("DELETE FROM paths WHERE path = ?1")
                         .map_err(map_sqlite_err)?;
-                }
-                if let Some(batch) = &completion.agreed {
-                    let counter_i64 = agreed_stamp_i64.expect("validated above");
-                    apply_agreed_stamp(tx, &batch.stamp, counter_i64)?;
-                    for row in &batch.upserts {
+                    for p in &completion.path_deletes {
                         stop.check()?;
-                        upsert_agreed(tx, row)?;
+                        del_stmt.execute([p.as_str()]).map_err(map_sqlite_err)?;
                     }
-                    for p in &batch.deletes {
+                }
+                if !completion.path_upserts.is_empty() {
+                    let mut up_stmt = prepare_upsert_path(tx)?;
+                    for row in &completion.path_upserts {
                         stop.check()?;
-                        tx.execute("DELETE FROM agreed WHERE path = ?1", [p.as_str()])
+                        exec_upsert_path(&mut up_stmt, row)?;
+                    }
+                }
+                if let Some(ref stamp) = intent.agreed_stamp {
+                    let counter_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
+                    apply_agreed_stamp(tx, stamp, counter_i64)?;
+                    if !completion.agreed_deletes.is_empty() {
+                        let mut del_stmt = tx
+                            .prepare("DELETE FROM agreed WHERE path = ?1")
                             .map_err(map_sqlite_err)?;
+                        for p in &completion.agreed_deletes {
+                            stop.check()?;
+                            del_stmt.execute([p.as_str()]).map_err(map_sqlite_err)?;
+                        }
+                    }
+                    if !completion.agreed_upserts.is_empty() {
+                        let mut up_stmt = prepare_upsert_agreed(tx)?;
+                        for row in &completion.agreed_upserts {
+                            stop.check()?;
+                            exec_upsert_agreed(&mut up_stmt, row)?;
+                        }
                     }
                 }
-                if let Some((op, keep_last)) = &completion.accepted {
-                    upsert_accepted(tx, op, *keep_last)?;
+                if let Some((outpost, op_id)) = intent.accepted {
+                    let accepted_op = AcceptedOp {
+                        outpost,
+                        op_id,
+                        path: intent.path,
+                        kind: intent.new_entry,
+                    };
+                    upsert_accepted(tx, &accepted_op, completion.accepted_keep_last)?;
                 }
                 stop.check()?;
-                if completion.bump_counter {
+                if intent.bump_counter {
                     bump_meta_counter(tx)
                 } else {
                     read_counter(tx)
@@ -1054,90 +1099,68 @@ impl Store {
     }
 
     /// Atomically verifies and deletes a `Rename` intent `id`, renames
-    /// `from -> to` across `paths` (and conflict `original` pointers),
-    /// optionally renames `agreed_from -> to` in `agreed` + stamps
-    /// `agreed_counter` (`MAX`), records optional `accepted`, and optionally
-    /// bumps `counter`.
+    /// `intent.path -> intent.to_path` across `paths` (and conflict `original`
+    /// pointers), renames `agreed_from -> to_path` in `agreed` + stamps
+    /// `agreed_counter` (`MAX`) when the stored intent carries `agreed_stamp`,
+    /// records `accepted` when the stored intent carries `accepted`, and bumps
+    /// `counter` iff `intent.bump_counter` is true.
+    ///
+    /// Every field (`from`, `to`, `agreed_from`, `agreed_stamp`, `accepted`,
+    /// `bump_counter`) comes directly from the stored intent row; non-overlap
+    /// with other pending intents is enforced at [`Store::insert_intent`].
     pub async fn complete_rename_intent(
         &self,
         id: i64,
-        from: &NfcPath,
-        to: &NfcPath,
-        agreed_rename: Option<(NfcPath, AgreedStamp)>,
-        accepted: Option<(AcceptedOp, usize)>,
-        bump_counter: bool,
+        accepted_keep_last: usize,
     ) -> Result<u64, StoreError> {
         self.check_ready()?;
-        if from == to || to.starts_with_dir(from) || from.starts_with_dir(to) {
-            return Err(StoreError::InvalidArgument(format!(
-                "invalid rename intent prefix {from} -> {to}"
-            )));
-        }
-        if let Some((ref af, ref stamp)) = agreed_rename {
-            if stamp.term.is_empty() {
-                return Err(StoreError::InvalidArgument(
-                    "agreed_term must not be empty".into(),
-                ));
-            }
-            if af != to && (to.starts_with_dir(af) || af.starts_with_dir(to)) {
-                return Err(StoreError::InvalidArgument(format!(
-                    "invalid agreed rename prefix {af} -> {to}"
-                )));
-            }
-        }
-        let stamp_counter_i64 = agreed_rename
-            .as_ref()
-            .map(|(_, s)| u64_to_ordered_i64(s.counter, "agreed_counter"))
-            .transpose()?;
-        let from_owned = from.clone();
-        let to_owned = to.clone();
-
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                let row: Option<(String, String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT op, path, to_path FROM intents WHERE id = ?1",
-                        [id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(map_sqlite_err)?;
-                match row {
-                    None => {
-                        return Err(StoreError::InvalidArgument(format!(
-                            "intent {id} not found"
-                        )));
-                    }
-                    Some((op_s, p_s, to_opt))
-                        if op_s != "rename"
-                            || p_s != from_owned.as_str()
-                            || to_opt.as_deref() != Some(to_owned.as_str()) =>
-                    {
-                        return Err(StoreError::InvalidArgument(format!(
-                            "intent {id} does not match rename {from_owned} -> {to_owned}"
-                        )));
-                    }
-                    Some(_) => {}
+                let intent = read_intent_by_id(tx, id)?;
+                if intent.op != IntentOp::Rename {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "intent {id} is {:?}, not Rename",
+                        intent.op
+                    )));
+                }
+                let from = intent.path;
+                let to = intent.to_path.ok_or_else(|| {
+                    StoreError::Sqlite(format!("rename intent {id} missing to_path"))
+                })?;
+                if from == to || to.starts_with_dir(&from) || from.starts_with_dir(&to) {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "invalid rename intent prefix {from} -> {to}"
+                    )));
                 }
 
-                let af_ref = agreed_rename.as_ref().map(|(af, _)| af);
-                check_no_overlapping_intents(tx, Some(id), &from_owned, &to_owned, af_ref)?;
                 tx.execute("DELETE FROM intents WHERE id = ?1", [id])
                     .map_err(map_sqlite_err)?;
 
-                rename_paths_in_tx(tx, &from_owned, &to_owned)?;
-                if let Some((af, stamp)) = &agreed_rename {
-                    let c_i64 = stamp_counter_i64.expect("validated above");
+                rename_paths_in_tx(tx, &from, &to)?;
+                if let Some(ref stamp) = intent.agreed_stamp {
+                    let c_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
                     apply_agreed_stamp(tx, stamp, c_i64)?;
-                    if af != &to_owned {
-                        rename_agreed_in_tx(tx, af, &to_owned)?;
+                    let af = intent.agreed_from.as_ref().unwrap_or(&from);
+                    if af != &to {
+                        if to.starts_with_dir(af) || af.starts_with_dir(&to) {
+                            return Err(StoreError::InvalidArgument(format!(
+                                "invalid agreed rename prefix {af} -> {to}"
+                            )));
+                        }
+                        rename_agreed_in_tx(tx, af, &to)?;
                     }
                 }
-                if let Some((op, keep_last)) = &accepted {
-                    upsert_accepted(tx, op, *keep_last)?;
+                if let Some((outpost, op_id)) = intent.accepted {
+                    let accepted_op = AcceptedOp {
+                        outpost,
+                        op_id,
+                        path: to,
+                        kind: intent.new_entry,
+                    };
+                    upsert_accepted(tx, &accepted_op, accepted_keep_last)?;
                 }
                 stop.check()?;
-                if bump_counter {
+                if intent.bump_counter {
                     bump_meta_counter(tx)
                 } else {
                     read_counter(tx)
@@ -1193,6 +1216,7 @@ impl Store {
         let initial_i64 = u64_to_ordered_i64(initial_counter, "agreed_counter")?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
+                check_no_pending_intents(tx, "switch agreed term")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row(
                         "SELECT agreed_term, agreed_counter FROM meta WHERE id = 1",
@@ -1231,18 +1255,30 @@ impl Store {
     /// [`Store::switch_agreed_term`] first).
     pub async fn record_agreed_batch(&self, batch: AgreedBatch) -> Result<(), StoreError> {
         self.check_ready()?;
+        check_no_batch_overlap(
+            batch.upserts.iter().map(|r| &r.path),
+            &batch.deletes,
+            "agreed",
+        )?;
         let agreed_counter_i64 = u64_to_ordered_i64(batch.stamp.counter, "agreed_counter")?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
                 apply_agreed_stamp(tx, &batch.stamp, agreed_counter_i64)?;
-                for row in &batch.upserts {
-                    stop.check()?;
-                    upsert_agreed(tx, row)?;
-                }
-                for p in &batch.deletes {
-                    stop.check()?;
-                    tx.execute("DELETE FROM agreed WHERE path = ?1", [p.as_str()])
+                if !batch.deletes.is_empty() {
+                    let mut del_stmt = tx
+                        .prepare("DELETE FROM agreed WHERE path = ?1")
                         .map_err(map_sqlite_err)?;
+                    for p in &batch.deletes {
+                        stop.check()?;
+                        del_stmt.execute([p.as_str()]).map_err(map_sqlite_err)?;
+                    }
+                }
+                if !batch.upserts.is_empty() {
+                    let mut up_stmt = prepare_upsert_agreed(tx)?;
+                    for row in &batch.upserts {
+                        stop.check()?;
+                        exec_upsert_agreed(&mut up_stmt, row)?;
+                    }
                 }
                 Ok(())
             })
@@ -1295,6 +1331,7 @@ impl Store {
         };
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
+                check_no_pending_intents(tx, "switch agreed term")?;
                 let (cur_term, cur_counter): (String, i64) = tx
                     .query_row("SELECT term, counter FROM meta WHERE id = 1", [], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -2412,12 +2449,64 @@ fn paths_overlap(a: &NfcPath, b: &NfcPath) -> bool {
     a == b || a.starts_with_dir(b) || b.starts_with_dir(a)
 }
 
+fn check_no_batch_overlap<'a>(
+    upserts: impl Iterator<Item = &'a NfcPath>,
+    deletes: &[NfcPath],
+    table: &str,
+) -> Result<(), StoreError> {
+    if deletes.is_empty() {
+        return Ok(());
+    }
+    let del_set: std::collections::BTreeSet<&str> = deletes.iter().map(NfcPath::as_str).collect();
+    for p in upserts {
+        if del_set.contains(p.as_str()) {
+            return Err(StoreError::InvalidArgument(format!(
+                "path {p} appears in both upserts and deletes for {table}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_pending_intents(conn: &Connection, action: &str) -> Result<(), StoreError> {
+    let has_pending: i64 = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM intents)", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    if has_pending != 0 {
+        return Err(StoreError::InvalidArgument(format!(
+            "cannot {action} while intents are pending"
+        )));
+    }
+    Ok(())
+}
+
+fn read_intent_by_id(conn: &Connection, id: i64) -> Result<Intent, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT id, op, path, to_path, stage_path, stage_inode, parent_was_ro,
+                    expected_kind, expected_hash, expected_target, expected_exec,
+                    new_kind, new_hash, new_target, new_exec,
+                    agreed_from, agreed_term, agreed_counter,
+                    accepted_outpost, accepted_op_id, bump_counter
+             FROM intents WHERE id = ?1",
+            [id],
+            row_to_intent,
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    match row {
+        Some(parsed) => parsed,
+        None => Err(StoreError::InvalidArgument(format!(
+            "intent {id} not found"
+        ))),
+    }
+}
+
 fn check_no_overlapping_intents(
     conn: &Connection,
-    exclude_id: Option<i64>,
-    from: &NfcPath,
-    to: &NfcPath,
-    agreed_from: Option<&NfcPath>,
+    first: &NfcPath,
+    second: Option<&NfcPath>,
+    third: Option<&NfcPath>,
 ) -> Result<(), StoreError> {
     let mut stmt = conn
         .prepare("SELECT id, path, to_path, agreed_from FROM intents")
@@ -2433,15 +2522,12 @@ fn check_no_overlapping_intents(
         })
         .map_err(map_sqlite_err)?;
     let check_against = |candidate: &NfcPath| {
-        paths_overlap(candidate, from)
-            || paths_overlap(candidate, to)
-            || agreed_from.is_some_and(|af| paths_overlap(candidate, af))
+        paths_overlap(candidate, first)
+            || second.is_some_and(|s| paths_overlap(candidate, s))
+            || third.is_some_and(|t| paths_overlap(candidate, t))
     };
     for item in rows {
         let (intent_id, p_s, to_opt, af_opt) = item.map_err(map_sqlite_err)?;
-        if exclude_id == Some(intent_id) {
-            continue;
-        }
         let p = parse_db_path(p_s)?;
         let tp = to_opt.map(parse_db_path).transpose()?;
         let afp = af_opt.map(parse_db_path).transpose()?;
@@ -2450,7 +2536,7 @@ fn check_no_overlapping_intents(
             || afp.as_ref().is_some_and(check_against)
         {
             return Err(StoreError::InvalidArgument(format!(
-                "pending intent {intent_id} overlaps rename {from} -> {to}"
+                "pending intent {intent_id} overlaps {first}"
             )));
         }
     }
@@ -2557,18 +2643,8 @@ fn rename_agreed_in_tx(
     Ok(())
 }
 
-fn upsert_path(conn: &Connection, row: &PathRow) -> Result<(), StoreError> {
-    let (kind, hash, target, exec) = split_entry(&row.kind);
-    let size = u64_to_ordered_i64(row.size, "size")?;
-    let (mtime_sec, mtime_nsec) = system_time_to_parts(row.mtime, "mtime")?;
-    let (ctime_sec, ctime_nsec) = system_time_to_parts(row.ctime, "ctime")?;
-    let racy = i64::from(row.racy);
-    let inode = row.inode as i64;
-    let device = row.device as i64;
-    let is_conflict = i64::from(row.is_conflict);
-    let original = row.original.as_ref().map(NfcPath::as_str);
-
-    conn.execute(
+fn prepare_upsert_path(conn: &Connection) -> Result<rusqlite::Statement<'_>, StoreError> {
+    conn.prepare(
         "INSERT INTO paths (
             path, kind, hash, target, exec, size, mtime_sec, mtime_nsec,
             ctime_sec, ctime_nsec, racy, inode, device, is_conflict, original
@@ -2588,31 +2664,50 @@ fn upsert_path(conn: &Connection, row: &PathRow) -> Result<(), StoreError> {
             device = excluded.device,
             is_conflict = excluded.is_conflict,
             original = excluded.original",
-        params![
-            row.path.as_str(),
-            kind,
-            hash,
-            target,
-            exec,
-            size,
-            mtime_sec,
-            mtime_nsec,
-            ctime_sec,
-            ctime_nsec,
-            racy,
-            inode,
-            device,
-            is_conflict,
-            original,
-        ],
     )
+    .map_err(map_sqlite_err)
+}
+
+fn exec_upsert_path(stmt: &mut rusqlite::Statement<'_>, row: &PathRow) -> Result<(), StoreError> {
+    let (kind, hash, target, exec) = split_entry(&row.kind);
+    let size = u64_to_ordered_i64(row.size, "size")?;
+    let (mtime_sec, mtime_nsec) = system_time_to_parts(row.mtime, "mtime")?;
+    let (ctime_sec, ctime_nsec) = system_time_to_parts(row.ctime, "ctime")?;
+    let racy = i64::from(row.racy);
+    let inode = row.inode as i64;
+    let device = row.device as i64;
+    let is_conflict = i64::from(row.is_conflict);
+    let original = row.original.as_ref().map(NfcPath::as_str);
+
+    stmt.execute(params![
+        row.path.as_str(),
+        kind,
+        hash,
+        target,
+        exec,
+        size,
+        mtime_sec,
+        mtime_nsec,
+        ctime_sec,
+        ctime_nsec,
+        racy,
+        inode,
+        device,
+        is_conflict,
+        original,
+    ])
     .map_err(map_sqlite_err)?;
     Ok(())
 }
 
-fn upsert_agreed(conn: &Connection, row: &AgreedRow) -> Result<(), StoreError> {
-    let (kind, hash, target, exec) = split_entry(&row.kind);
-    conn.execute(
+#[cfg(test)]
+fn upsert_path(conn: &Connection, row: &PathRow) -> Result<(), StoreError> {
+    let mut stmt = prepare_upsert_path(conn)?;
+    exec_upsert_path(&mut stmt, row)
+}
+
+fn prepare_upsert_agreed(conn: &Connection) -> Result<rusqlite::Statement<'_>, StoreError> {
+    conn.prepare(
         "INSERT INTO agreed (path, kind, hash, target, exec)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET
@@ -2620,9 +2715,17 @@ fn upsert_agreed(conn: &Connection, row: &AgreedRow) -> Result<(), StoreError> {
             hash = excluded.hash,
             target = excluded.target,
             exec = excluded.exec",
-        params![row.path.as_str(), kind, hash, target, exec],
     )
-    .map_err(map_sqlite_err)?;
+    .map_err(map_sqlite_err)
+}
+
+fn exec_upsert_agreed(
+    stmt: &mut rusqlite::Statement<'_>,
+    row: &AgreedRow,
+) -> Result<(), StoreError> {
+    let (kind, hash, target, exec) = split_entry(&row.kind);
+    stmt.execute(params![row.path.as_str(), kind, hash, target, exec])
+        .map_err(map_sqlite_err)?;
     Ok(())
 }
 

@@ -7,9 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_disk::Disk;
 use attnsync_sim::{Fault, FaultKind, Item, Storage, StorageConfig, block_on};
 use attnsync_store::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind,
-    FollowsUpdate, Hash, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store,
-    StoreError,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
+    IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store, StoreError,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -127,33 +126,15 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                             },
                         ],
                         path_deletes: vec![],
-                        agreed: Some(AgreedBatch {
-                            upserts: vec![AgreedRow {
-                                path: NfcPath::parse("café/a.txt").unwrap(),
-                                kind: EntryKind::File {
-                                    hash: hash_byte(3),
-                                    exec: false,
-                                },
-                            }],
-                            deletes: vec![],
-                            stamp: AgreedStamp {
-                                term: "term-0".into(),
-                                counter: 2,
+                        agreed_upserts: vec![AgreedRow {
+                            path: NfcPath::parse("café/a.txt").unwrap(),
+                            kind: EntryKind::File {
+                                hash: hash_byte(3),
+                                exec: false,
                             },
-                        }),
-                        accepted: Some((
-                            AcceptedOp {
-                                outpost: "o1".into(),
-                                op_id: 1,
-                                path: NfcPath::parse("café/a.txt").unwrap(),
-                                kind: Some(EntryKind::File {
-                                    hash: hash_byte(3),
-                                    exec: false,
-                                }),
-                            },
-                            5,
-                        )),
-                        bump_counter: true,
+                        }],
+                        agreed_deletes: vec![],
+                        accepted_keep_last: 5,
                     },
                 )
                 .await
@@ -392,33 +373,15 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
                     IntentCompletion {
                         path_upserts: vec![file_row("a.txt", 2, 20)],
                         path_deletes: vec![],
-                        agreed: Some(AgreedBatch {
-                            upserts: vec![AgreedRow {
-                                path: NfcPath::parse("a.txt").unwrap(),
-                                kind: EntryKind::File {
-                                    hash: hash_byte(2),
-                                    exec: true,
-                                },
-                            }],
-                            deletes: vec![],
-                            stamp: AgreedStamp {
-                                term: "t1".into(),
-                                counter: 2,
+                        agreed_upserts: vec![AgreedRow {
+                            path: NfcPath::parse("a.txt").unwrap(),
+                            kind: EntryKind::File {
+                                hash: hash_byte(2),
+                                exec: true,
                             },
-                        }),
-                        accepted: Some((
-                            AcceptedOp {
-                                outpost: "o1".into(),
-                                op_id: 1,
-                                path: NfcPath::parse("a.txt").unwrap(),
-                                kind: Some(EntryKind::File {
-                                    hash: hash_byte(2),
-                                    exec: true,
-                                }),
-                            },
-                            10,
-                        )),
-                        bump_counter: true,
+                        }],
+                        agreed_deletes: vec![],
+                        accepted_keep_last: 10,
                     },
                 )
                 .await?;

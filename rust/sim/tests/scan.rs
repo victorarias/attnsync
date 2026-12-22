@@ -1334,7 +1334,88 @@ fn finding_1_newly_ignored_path_is_never_deleted_in_full_or_scoped_scan() {
         assert_eq!(r1.upserts, 3);
 
         // Now add `*.log` to ignores: neither `scan_full` nor `scan_scoped`
-        // may delete `logs/run.log` from `paths` or bump `counter`.
+        // may delete `logs/run.log` from `paths` or bump `counter`, even when
+        // the ignored file is removed from disk (tested for plain `*.log`,
+        // rooted `/logs`, and slash `logs/run.log` patterns).
+        for pattern in ["*.log", "/logs", "logs/run.log"] {
+            let st_p = Storage::new(&StorageConfig::default(), 401);
+            setup_folder(&st_p);
+            let clock_p = st_p.clock();
+            let disk_p = st_p.disk();
+            let beh_p = disk_p
+                .fs_behavior(Path::new("/folder/.attn"))
+                .await
+                .unwrap();
+            st_p.user_mkdir(Path::new("/folder/logs")).unwrap();
+            st_p.user_write(Path::new("/folder/logs/run.log"), b"precious", false)
+                .unwrap();
+            st_p.user_write(Path::new("/folder/logs/keep.txt"), b"keep", false)
+                .unwrap();
+            advance_clock(&clock_p, RACY_WINDOW + Duration::from_secs(2)).await;
+            let store_p = Store::open(
+                Path::new(DB_PATH),
+                disk_p.db_backend(),
+                Role::Home,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+            let opts_e = ScanOptions {
+                root: Path::new(FOLDER),
+                marker_abs: Path::new(MARKER),
+                fs_behavior: beh_p,
+                ignores: &empty,
+                cancel: &cancel,
+            };
+            let r_init = scan_full(&disk_p, &clock_p, &store_p, &opts_e)
+                .await
+                .unwrap();
+
+            // Remove the ignored file from disk, then scan with the ignore rule.
+            st_p.user_remove(Path::new("/folder/logs/run.log")).unwrap();
+            let ign_p = IgnoreList::new(vec![IgnoreRule::new(pattern, false)]);
+            let opts_i = ScanOptions {
+                root: Path::new(FOLDER),
+                marker_abs: Path::new(MARKER),
+                fs_behavior: beh_p,
+                ignores: &ign_p,
+                cancel: &cancel,
+            };
+            let r_full = scan_full(&disk_p, &clock_p, &store_p, &opts_i)
+                .await
+                .unwrap();
+            assert_eq!(
+                r_full.deletes, 0,
+                "removed ignored file must not be deleted for pattern {pattern:?}"
+            );
+            assert_eq!(
+                r_full.counter, r_init.counter,
+                "counter must not bump for removed ignored file ({pattern:?})"
+            );
+            assert!(
+                store_p
+                    .get_path(&NfcPath::parse("logs/run.log").unwrap())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "row for ignored file must remain for pattern {pattern:?}"
+            );
+            let r_sc = scan_scoped(
+                &disk_p,
+                &clock_p,
+                &store_p,
+                &opts_i,
+                &[NfcPath::parse("logs").unwrap()],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r_sc.deletes, 0,
+                "scoped scan must not delete removed ignored child ({pattern:?})"
+            );
+            store_p.close().await.unwrap();
+        }
+
         let ign = IgnoreList::new(vec![IgnoreRule::new("*.log", false)]);
         let opts_ign = ScanOptions {
             root: Path::new(FOLDER),

@@ -1003,7 +1003,7 @@ async fn commit_scan<D: Disk>(
     disk: &D,
     store: &Store,
     opts: &ScanOptions<'_>,
-    acc: ScanAcc,
+    mut acc: ScanAcc,
 ) -> Result<ScanReport, ScanError> {
     // Pass 2: compute candidate deletes for rows in `existing` not present on
     // disk. Never delete rows that are:
@@ -1018,7 +1018,7 @@ async fn commit_scan<D: Disk>(
         }
         if opts
             .ignores
-            .is_ignored_path_prefix(path.as_str(), opts.fs_behavior)
+            .is_ignored_path(path.as_str(), opts.fs_behavior)
         {
             continue;
         }
@@ -1072,9 +1072,14 @@ async fn commit_scan<D: Disk>(
                     if opts.fs_behavior.case_sensitive && opts.fs_behavior.normalization_sensitive {
                         true
                     } else {
-                        match exact_chain_matches(disk, opts.root, &top, opts.fs_behavior).await? {
-                            ChainMatch::Matches | ChainMatch::PermissionDenied => true,
-                            ChainMatch::Mismatch => false,
+                        match exact_chain_matches(disk, opts.root, &top, opts.fs_behavior).await {
+                            Ok(ChainMatch::Matches) => true,
+                            Ok(ChainMatch::PermissionDenied) | Err(ScanError::Io(_)) => {
+                                acc.unreadable_paths.push(top.clone());
+                                true
+                            }
+                            Ok(ChainMatch::Mismatch) => false,
+                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -1082,12 +1087,15 @@ async fn commit_scan<D: Disk>(
                     if matches!(
                         e.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) || is_symlink_error(&e) =>
+                    ) || is_symlink_error(&e)
+                        || is_special_file_error(&e) =>
                 {
                     false
                 }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => true,
-                Err(e) => return Err(ScanError::Io(e)),
+                Err(_) => {
+                    acc.unreadable_paths.push(top.clone());
+                    true
+                }
             };
             if back {
                 reappeared.push(top);

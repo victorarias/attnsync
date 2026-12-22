@@ -155,5 +155,36 @@ async fn real_disk_scan_detects_ctime_restored_mtime_skips_fifo_and_handles_syml
         "real-disk scan must detect same-size overwrite with restored mtime"
     );
 
+    // Finding #12 regression: replacing a synced regular file with a real FIFO
+    // must NOT abort the scan during commit_scan's delete re-check (special
+    // files are treated as gone, matching the walk).
+    let replace_path = root.join("becomes_fifo.txt");
+    std::fs::write(&replace_path, b"synced").unwrap();
+    scan_full(&disk, &clock, &store, &opts).await.unwrap();
+    assert!(
+        store
+            .get_path(&NfcPath::parse("becomes_fifo.txt").unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    std::fs::remove_file(&replace_path).unwrap();
+    let status = Command::new("mkfifo")
+        .arg(&replace_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+    let r_fifo_replace = scan_full(&disk, &clock, &store, &opts)
+        .await
+        .expect("FIFO replacing a synced file must not abort scan");
+    assert_eq!(r_fifo_replace.deletes, 1);
+    assert!(
+        store
+            .get_path(&NfcPath::parse("becomes_fifo.txt").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     store.close().await.unwrap();
 }

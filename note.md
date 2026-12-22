@@ -1,0 +1,1 @@
+Fixes `rust (macos-latest)` runtime `EINVAL` in `Store::open` (CI run `50936310099`): XNU rejects `OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY` combined; consolidates the three native directory opens in `rust/store/src/store.rs` into `open_native_dir` using `OFlags::NOFOLLOW_ANY` alone on macOS (matching `rust/disk/src/real.rs`).

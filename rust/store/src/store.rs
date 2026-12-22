@@ -1554,12 +1554,15 @@ fn native_rename_noreplace(
 
     let parent_fd = open(parent, dir_flags, Mode::empty()).map_err(io::Error::from)?;
 
-    #[cfg(target_os = "macos")]
-    let rflags = RenameFlags::EXCL;
-    #[cfg(not(target_os = "macos"))]
-    let rflags = RenameFlags::NOREPLACE;
-
-    match renameat_with(&parent_fd, from_name, &parent_fd, to_name, rflags) {
+    // `rustix` maps `RenameFlags::NOREPLACE` to `RENAME_NOREPLACE` on Linux
+    // and `RENAME_EXCL` on macOS.
+    match renameat_with(
+        &parent_fd,
+        from_name,
+        &parent_fd,
+        to_name,
+        RenameFlags::NOREPLACE,
+    ) {
         Ok(()) => Ok(()),
         Err(rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL) => {
             Err(io::Error::new(

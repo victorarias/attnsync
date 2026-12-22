@@ -1334,19 +1334,27 @@ fn create_exclusive_init_file(
     )))
 }
 
-fn native_create_exclusive(parent: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, open, openat};
+fn open_native_dir(dir: &Path) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
 
+    // On macOS, XNU rejects `O_NOFOLLOW | O_NOFOLLOW_ANY` with EINVAL;
+    // `O_NOFOLLOW_ANY` alone refuses symlinks at every component.
     #[cfg(target_os = "macos")]
-    let dir_flags = OFlags::RDONLY
-        | OFlags::DIRECTORY
-        | OFlags::NOFOLLOW
-        | OFlags::NOFOLLOW_ANY
-        | OFlags::CLOEXEC;
+    let flags = if dir == Path::new("/") {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
+    } else {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC
+    };
     #[cfg(not(target_os = "macos"))]
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 
-    let parent_fd = open(parent, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    open(dir, flags, Mode::empty()).map_err(io::Error::from)
+}
+
+fn native_create_exclusive(parent: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let parent_fd = open_native_dir(parent)?;
     let _fd = openat(
         &parent_fd,
         name,
@@ -1541,18 +1549,9 @@ fn native_rename_noreplace(
     from_name: &std::ffi::OsStr,
     to_name: &std::ffi::OsStr,
 ) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+    use rustix::fs::{RenameFlags, renameat_with};
 
-    #[cfg(target_os = "macos")]
-    let dir_flags = OFlags::RDONLY
-        | OFlags::DIRECTORY
-        | OFlags::NOFOLLOW
-        | OFlags::NOFOLLOW_ANY
-        | OFlags::CLOEXEC;
-    #[cfg(not(target_os = "macos"))]
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-
-    let parent_fd = open(parent, dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    let parent_fd = open_native_dir(parent)?;
 
     // `rustix` maps `RenameFlags::NOREPLACE` to `RENAME_NOREPLACE` on Linux
     // and `RENAME_EXCL` on macOS.
@@ -1640,18 +1639,7 @@ fn run_wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
 }
 
 fn native_sync_dir(dir: &Path) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, open};
-
-    #[cfg(target_os = "macos")]
-    let flags = OFlags::RDONLY
-        | OFlags::DIRECTORY
-        | OFlags::NOFOLLOW
-        | OFlags::NOFOLLOW_ANY
-        | OFlags::CLOEXEC;
-    #[cfg(not(target_os = "macos"))]
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-
-    let fd = open(dir, flags, Mode::empty()).map_err(io::Error::from)?;
+    let fd = open_native_dir(dir)?;
     #[cfg(target_os = "macos")]
     {
         match rustix::fs::fcntl_fullfsync(&fd) {

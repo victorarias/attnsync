@@ -17,6 +17,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

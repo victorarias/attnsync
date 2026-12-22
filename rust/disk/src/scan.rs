@@ -1154,7 +1154,7 @@ async fn commit_scan<D: Disk>(
     })
 }
 
-fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: SystemTime) -> bool {
+pub(crate) fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: SystemTime) -> bool {
     let cutoff = scan_start
         .min(now)
         .checked_sub(RACY_WINDOW)
@@ -1162,7 +1162,7 @@ fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: SystemTime) -> 
     ctime >= cutoff || ctime > now
 }
 
-fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {
+pub(crate) fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {
     if !path.file_name().contains(CONFLICT_MARKER) {
         return (false, None);
     }
@@ -1176,7 +1176,7 @@ fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {
     (true, original)
 }
 
-fn is_str_nfc(s: &str) -> bool {
+pub(crate) fn is_str_nfc(s: &str) -> bool {
     if s.is_ascii() {
         return true;
     }
@@ -1194,7 +1194,7 @@ fn join_nfc(prefix: Option<&NfcPath>, seg: &str) -> Result<NfcPath, StoreError> 
     }
 }
 
-fn join_rel_to_root(root: &Path, rel: &NfcPath) -> PathBuf {
+pub(crate) fn join_rel_to_root(root: &Path, rel: &NfcPath) -> PathBuf {
     let mut out = root.to_path_buf();
     for seg in rel.as_str().split('/') {
         out.push(seg);

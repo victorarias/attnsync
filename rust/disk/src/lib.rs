@@ -19,7 +19,10 @@
 
 mod ignore;
 mod real;
+mod recover;
 mod scan;
+mod swap;
+mod trash;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -30,10 +33,17 @@ use std::time::SystemTime;
 
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};
+pub use recover::{RecoveryReport, recover_intents};
 pub use scan::{
     NameError, NameErrorKind, RACY_WINDOW, ScanError, ScanOptions, ScanReport, check_folder_health,
     scan_full, scan_scoped,
 };
+pub use swap::{
+    ApplyMeta, CrashPoint, StageWriter, StagedContent, StagedFile, SwapContext, SwapError,
+    SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
+    apply_rename_case, apply_replace, check_free_space,
+};
+pub use trash::{DEFAULT_TRASH_MAX_AGE, TrashConfig, move_to_trash, prune_trash};
 
 /// Returns the standardized `ELOOP` error used by [`Disk`] implementations
 /// when a path traverses or lands on a symlink.

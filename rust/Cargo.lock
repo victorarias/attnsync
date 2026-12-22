@@ -56,6 +56,7 @@ dependencies = [
  "attnsync-kernel",
  "attnsync-link",
  "attnsync-store",
+ "blake3",
  "caseless",
  "proptest",
  "tempfile",

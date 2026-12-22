@@ -214,6 +214,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 _ => {}
             }
         }
+        // Nobody else reads what is in progress. The files in it already have the
+        // permissions they get in the folder.
+        if disk.lstat(&stage_dir).await?.mode != 0o700 {
+            disk.set_mode(&stage_dir, 0o700).await?;
+        }
         // The stage holds the only copy of what a swap took out, so its own
         // name must survive a power loss.
         disk.sync_dir(&attn).await?;

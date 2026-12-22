@@ -27,7 +27,7 @@
 //!   writes can land between two calls of the engine.
 //! - Permission modelling covers owner read/write/search bits (`0o400`/`0o200`/
 //!   `0o100`) and file executable bit (`0o100`), exercised via `set_writable`,
-//!   `set_exec`, and `Storage::user_set_mode`; group/other/ACL/root semantics
+//!   `set_mode`, and `Storage::user_set_mode`; group/other/ACL/root semantics
 //!   remain simplified.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,7 +474,7 @@ impl Fs {
         let mode = match &mut body {
             Body::File { durable, .. } => {
                 durable.clear();
-                0o600
+                0o644
             }
             Body::Dir { .. } => 0o755,
             Body::Symlink(_) => 0o777,
@@ -830,6 +830,7 @@ impl State {
             len,
             exec: file_type == FileType::File && inode.attr.exec(),
             owner_writable: inode.attr.owner_writable(),
+            mode: inode.attr.mode,
             mtime: inode.attr.mtime,
             ctime: inode.attr.ctime,
             inode: ino,
@@ -1933,24 +1934,14 @@ impl Disk for MemDisk {
             .await
     }
 
-    async fn set_exec(&self, path: &Path, exec: bool) -> io::Result<()> {
+    async fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.write("chmod", path, |st, _| {
             st.set_attr(path, |attr, ft| match ft {
-                FileType::File => {
-                    // Match RealDisk: toggle only x bits where matching r bits
-                    // are set (so a 0o200 file keeps exec == false).
-                    attr.mode = if exec {
-                        attr.mode | ((attr.mode & 0o444) >> 2)
-                    } else {
-                        attr.mode & !0o111
-                    };
+                FileType::File | FileType::Dir => {
+                    attr.mode = mode & 0o777;
                     Ok(())
                 }
                 FileType::Symlink => Err(symlink_error()),
-                FileType::Dir => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "only a file has an executable bit here",
-                )),
             })
         })
         .await

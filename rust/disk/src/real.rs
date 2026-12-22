@@ -317,6 +317,7 @@ fn stat_to_meta(st: &Stat) -> io::Result<Meta> {
         len: u64::try_from(st.st_size).unwrap_or(0),
         exec,
         owner_writable,
+        mode: mode_bits & 0o777,
         mtime,
         ctime,
         inode: st.st_ino,
@@ -537,7 +538,7 @@ fn open_regular_sync(path: &Path, writable: bool, create_new: bool) -> io::Resul
     let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let mode = if create_new {
         flags |= OFlags::RDWR | OFlags::CREATE | OFlags::EXCL;
-        Mode::from_raw_mode(0o600)
+        Mode::from_raw_mode(0o666)
     } else if writable {
         flags |= OFlags::RDWR;
         Mode::empty()
@@ -982,7 +983,7 @@ impl Disk for RealDisk {
         self.pool
             .run(move || {
                 let (parent, name) = open_parent(&path)?;
-                mkdirat(&parent, name.as_os_str(), Mode::from_raw_mode(0o755)).map_err(map_errno)
+                mkdirat(&parent, name.as_os_str(), Mode::from_raw_mode(0o777)).map_err(map_errno)
             })
             .await
     }
@@ -1007,25 +1008,18 @@ impl Disk for RealDisk {
             .await
     }
 
-    async fn set_exec(&self, path: &Path, exec: bool) -> io::Result<()> {
+    async fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         let path = path.to_path_buf();
         self.pool
             .run(move || {
-                chmod_nofollow(&path, |ft, cur| {
-                    if ft != NixFileType::RegularFile {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "only a regular file has an executable bit here",
-                        ));
+                chmod_nofollow(&path, |ft, cur| match ft {
+                    NixFileType::RegularFile | NixFileType::Directory => {
+                        Ok((cur & !0o777) | (mode & 0o777))
                     }
-                    // Toggle only x bits where the matching r bits are set, so
-                    // a private 0o600 file never becomes world-readable.
-                    let mode = if exec {
-                        cur | ((cur & 0o444) >> 2)
-                    } else {
-                        cur & !0o111
-                    };
-                    Ok(mode)
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "set_mode applies only to regular files and directories",
+                    )),
                 })
             })
             .await

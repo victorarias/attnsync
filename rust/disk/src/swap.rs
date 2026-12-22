@@ -27,7 +27,7 @@ use crate::ignore::IgnoreList;
 use crate::scan::{ScanError, check_folder_health};
 use crate::settle::{Change, Env};
 use crate::stage::{
-    PreparedStage, StageAllocator, StagedContent, find_free_stage_name, prepare_stage,
+    PreparedStage, StageAllocator, StagedContent, find_free_stage_name, keep_mode_of, prepare_stage,
 };
 use crate::{Disk, FileType, FsBehavior, is_special_file_error, is_swap_unsupported};
 
@@ -563,7 +563,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                     Err(e) if target_must_exist && !is_special_file_error(&e) => {
                         Err(SwapError::Io(e))
                     }
-                    _ => {
+                    target => {
                         let staged = prepare_stage(
                             self.disk,
                             self.ctx.stage_dir,
@@ -571,6 +571,9 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                             content,
                         )
                         .await?;
+                        if let Ok(replaced) = target {
+                            keep_mode_of(self.disk, &replaced, &staged).await?;
+                        }
                         return Ok(Ok((parent_was_ro, staged)));
                     }
                 }

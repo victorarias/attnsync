@@ -129,6 +129,9 @@ pub struct Meta {
     /// Whether the owner write bit (`0o200`) is set. Used to lift and restore
     /// read-only parent directories and read-only temp files.
     pub owner_writable: bool,
+    /// The permission bits (`0o777`). They stay on this machine: only `exec`
+    /// is compared or sent.
+    pub mode: u32,
     pub mtime: SystemTime,
     /// Inode metadata change time (`st_ctime`). Restoring `mtime` via
     /// `utimensat` still advances `ctime`, letting the scanner detect
@@ -214,8 +217,9 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// symlinks or blocking on FIFOs.
     fn open_rw(&self, path: &Path) -> impl Future<Output = io::Result<Self::File>> + Send;
 
-    /// Creates an empty regular file with mode `0o600`, failing if the name
-    /// exists or crosses a symlink.
+    /// Creates an empty regular file with the permissions any program's new file
+    /// gets (`0o666` less the umask), failing if the name exists or crosses a
+    /// symlink.
     ///
     /// Dropping the returned future does not roll back creation if it already
     /// reached the filesystem.
@@ -251,6 +255,8 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// link).
     fn rename_case(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
+    /// Creates a folder with the permissions any program's new folder gets
+    /// (`0o777` less the umask).
     fn make_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
     fn remove_empty_dir(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
@@ -258,11 +264,9 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// Removes a file or a symlink.
     fn remove_file(&self, path: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
-    /// Toggles the executable bits of a regular file without widening read or
-    /// write permissions: sets `x` only for permission classes (user/group/other)
-    /// that already have `r` set when `exec` is `true`, and clears all `x` bits
-    /// (`0o111`) when `exec` is `false`. Never follows symlinks.
-    fn set_exec(&self, path: &Path, exec: bool) -> impl Future<Output = io::Result<()>> + Send;
+    /// Sets the permission bits (`0o777`) of a regular file or folder. Never
+    /// follows symlinks.
+    fn set_mode(&self, path: &Path, mode: u32) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Sets or clears the owner write bit (`0o200`) on a regular file or
     /// directory without following symlinks.

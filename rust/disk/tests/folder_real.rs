@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -318,6 +319,101 @@ async fn a_symlink_that_takes_the_name_is_not_followed() {
     folder.close().await.unwrap();
 }
 
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+}
+
+/// A replaced file keeps its permissions. Only the peer's executable bit
+/// changes them, where the file can be read.
+#[tokio::test]
+async fn a_replace_keeps_the_permissions_of_the_file() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let folder = m.open(None).await.unwrap();
+    let cases = [
+        (0o644, false, 0o644),
+        (0o600, false, 0o600),
+        (0o664, false, 0o664),
+        (0o444, false, 0o444),
+        (0o644, true, 0o755),
+        (0o600, true, 0o700),
+        (0o755, false, 0o644),
+        (0o744, true, 0o744),
+    ];
+    for (index, (before, exec, after)) in cases.into_iter().enumerate() {
+        for downloaded in [false, true] {
+            let case = format!("{before:o}, exec {exec}, downloaded {downloaded}");
+            let rel = format!("{index}-{downloaded}.md");
+            let abs = m.root.join(&rel);
+            std::fs::write(&abs, b"OLD").unwrap();
+            set_mode(&abs, before);
+            let expected = table(&folder).await[&rel].clone();
+            let content = if downloaded {
+                let mut w = folder.begin_stage(3).await.unwrap();
+                w.write_chunk(b"NEW").await.unwrap();
+                let staged = w.finish(hash(b"NEW"), exec, RealClock.now()).await;
+                StagedContent::StagedFile(staged.unwrap())
+            } else {
+                StagedContent::Bytes {
+                    bytes: b"NEW".to_vec(),
+                    hash: hash(b"NEW"),
+                    exec,
+                    mtime: RealClock.now(),
+                }
+            };
+            let done = folder
+                .apply_replace(path(&rel), Some(expected), content, ApplyMeta::default())
+                .await
+                .unwrap();
+            assert!(
+                matches!(done, SwapOutcome::Applied { .. }),
+                "{case}: {done:?}"
+            );
+            assert_eq!(std::fs::read(&abs).unwrap(), b"NEW", "{case}");
+            assert_eq!(mode(&abs), after, "{case}: {:o}", mode(&abs));
+            let new = EntryKind::File {
+                hash: hash(b"NEW"),
+                exec,
+            };
+            assert_eq!(table(&folder).await[&rel], new, "{case}");
+        }
+    }
+    folder.close().await.unwrap();
+}
+
+/// New files and folders look like those of any other program, and nobody else
+/// can look into the stage.
+#[tokio::test]
+async fn new_entries_get_the_permissions_that_any_new_entry_gets() {
+    let tmp = TempDir::new().unwrap();
+    let m = Machine::create(tmp.path());
+    let stage = m.root.join(".attn/stage");
+    std::fs::create_dir(&stage).unwrap();
+    set_mode(&stage, 0o755);
+    let folder = m.open(None).await.unwrap();
+    assert_eq!(mode(&stage), 0o700);
+    folder
+        .apply_create(path("b.md"), bytes(b"NEW"), ApplyMeta::default())
+        .await
+        .unwrap();
+    folder
+        .apply_create_dir(path("d"), ApplyMeta::default())
+        .await
+        .unwrap();
+    std::fs::create_dir(m.base.join("any")).unwrap();
+    assert_eq!(mode(&m.root.join("b.md")), mode(&m.root.join("a.md")));
+    assert_eq!(mode(&m.root.join("d")), mode(&m.base.join("any")));
+    folder.close().await.unwrap();
+}
+
 const KILLED: &str = "ATTNSYNC_KILLED_ENGINE";
 const REACHED: &str = "reached the crash point";
 
@@ -399,6 +495,20 @@ async fn kill_9_at_every_crash_point_leaves_the_old_or_the_new() {
     for (index, (change, point)) in KILLS.iter().enumerate() {
         let tmp = TempDir::new().unwrap();
         let m = Machine::create(tmp.path());
+        let default = mode(&m.root.join("a.md"));
+        set_mode(&m.root.join("a.md"), 0o640);
+        let modes_kept = || {
+            for (name, kind) in m.tree() {
+                let want = match name.as_str() {
+                    "b.md" | "a.md/child.md" => default,
+                    _ => 0o640,
+                };
+                if kind != EntryKind::Folder {
+                    let got = mode(&m.root.join(&name));
+                    assert_eq!(got, want, "{change} killed at {point:?}: {name} is {got:o}");
+                }
+            }
+        };
         let mut engine = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "killed_engine", "--nocapture"])
             .env(KILLED, format!("{index} {}", m.base.display()))
@@ -424,6 +534,7 @@ async fn kill_9_at_every_crash_point_leaves_the_old_or_the_new() {
             _ => at_death["a.md"] == old || at_death["a.md"] == new,
         };
         assert!(ok, "{case}: {at_death:?}");
+        modes_kept();
 
         let folder = m.open(None).await.unwrap();
         assert_eq!(table(&folder).await, m.tree(), "{case}");
@@ -431,6 +542,7 @@ async fn kill_9_at_every_crash_point_leaves_the_old_or_the_new() {
         assert_eq!(stage.count(), 0, "{case}: the stage is not empty");
         folder.close().await.unwrap();
 
+        modes_kept();
         let tree = m.tree();
         match *change {
             "create" => assert!(tree.get("b.md").is_none_or(|k| *k == new), "{case}"),

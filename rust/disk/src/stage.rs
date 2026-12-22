@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use attnsync_store::{EntryKind, Hash};
 
 use crate::swap::SwapError;
-use crate::{Disk, DiskFile, is_special_file_error};
+use crate::{Disk, DiskFile, FileType, Meta, is_special_file_error};
 
 const MIN_FREE_PERCENT: u128 = 1;
 
@@ -106,12 +106,13 @@ impl<D: Disk> StageWriter<D> {
             .file
             .take()
             .ok_or_else(|| SwapError::InvalidArgument("stage writer already finished".into()))?;
-        if exec {
-            self.disk.set_exec(&self.stage_abs, true).await?;
+        let meta = f.meta().await?;
+        let mode = with_exec(meta.mode, exec);
+        if mode != meta.mode {
+            self.disk.set_mode(&self.stage_abs, mode).await?;
         }
         self.disk.set_mtime(&self.stage_abs, mtime).await?;
         f.sync().await?;
-        let meta = f.meta().await?;
         drop(f);
         self.disk.sync_dir(&self.stage_dir).await?;
         Ok(StagedFile {
@@ -155,6 +156,41 @@ pub async fn check_free_space<D: Disk>(disk: &D, dir: &Path, needed: u64) -> Res
             total: sp.total,
             needed,
         });
+    }
+    Ok(())
+}
+
+/// `mode` with the executable bit that the entry must have. The x bits change
+/// only if that bit does, and then only where the r bit is set. The owner can
+/// always read the file, because the engine must.
+fn with_exec(mode: u32, exec: bool) -> u32 {
+    let mode = mode | 0o400;
+    if exec == (mode & 0o100 != 0) {
+        mode
+    } else if exec {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    }
+}
+
+/// Gives a staged file the permissions of the file that it will replace.
+pub(crate) async fn keep_mode_of<D: Disk>(
+    disk: &D,
+    replaced: &Meta,
+    staged: &PreparedStage,
+) -> Result<(), SwapError> {
+    let EntryKind::File { exec, .. } = staged.kind else {
+        return Ok(());
+    };
+    if replaced.file_type != FileType::File {
+        return Ok(());
+    }
+    let mut f = disk.open(&staged.stage_abs).await?;
+    let mode = with_exec(replaced.mode, exec);
+    if f.meta().await?.mode != mode {
+        disk.set_mode(&staged.stage_abs, mode).await?;
+        f.sync().await?;
     }
     Ok(())
 }

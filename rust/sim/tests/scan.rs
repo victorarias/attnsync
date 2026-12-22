@@ -1691,6 +1691,7 @@ fn finding_11_single_file_io_error_during_hash_reports_unreadable_and_keeps_row(
                 device: 1,
                 exec: false,
                 owner_writable: true,
+                mode: 0o644,
             })
         }
     }
@@ -1766,8 +1767,8 @@ fn finding_11_single_file_io_error_during_hash_reports_unreadable_and_keeps_row(
         async fn make_symlink(&self, target: &Path, path: &Path) -> io::Result<()> {
             self.inner.make_symlink(target, path).await
         }
-        async fn set_exec(&self, path: &Path, exec: bool) -> io::Result<()> {
-            self.inner.set_exec(path, exec).await
+        async fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+            self.inner.set_mode(path, mode).await
         }
         async fn set_mtime(&self, path: &Path, mtime: std::time::SystemTime) -> io::Result<()> {
             self.inner.set_mtime(path, mtime).await

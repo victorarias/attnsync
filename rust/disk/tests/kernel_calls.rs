@@ -171,7 +171,7 @@ async fn symlinks_are_never_followed_as_last_or_intermediate_component() {
         &disk.open_rw(&link_file).await.err().unwrap()
     ));
     assert!(is_symlink_error(
-        &disk.set_exec(&link_file, true).await.unwrap_err()
+        &disk.set_mode(&link_file, 0o755).await.unwrap_err()
     ));
     assert!(is_symlink_error(
         &disk.set_writable(&link_file, false).await.unwrap_err()
@@ -250,51 +250,28 @@ async fn readonly_parent_and_zero_mode_file_can_be_lifted_and_restored() {
 }
 
 #[tokio::test]
-async fn create_new_is_0600_and_set_exec_and_mtime_including_pre_1970_work() {
+async fn new_entries_get_the_umask_default_and_set_mode_and_mtime_work() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_tmp, root, disk) = setup().await;
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     let p = root.join("script");
     write_file(&disk, &p, b"#!/bin/sh\n").await;
-    assert_eq!(
-        std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    std::fs::write(root.join("any"), b"").unwrap();
+    assert_eq!(mode(&p), mode(&root.join("any")));
+    disk.make_dir(&root.join("dir")).await.unwrap();
+    std::fs::create_dir(root.join("any-dir")).unwrap();
+    assert_eq!(mode(&root.join("dir")), mode(&root.join("any-dir")));
 
-    // On a private 0o600 file, set_exec toggles only the owner x bit (0o700 /
-    // 0o600) and never widens read permissions to group/other.
-    disk.set_exec(&p, true).await.unwrap();
-    assert!(disk.lstat(&p).await.unwrap().exec);
-    assert_eq!(
-        std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-
-    disk.set_exec(&p, false).await.unwrap();
-    assert!(!disk.lstat(&p).await.unwrap().exec);
-    assert_eq!(
-        std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-
-    // On a 0o644 file, set_exec toggles 0o755 / 0o644 (matching r bits).
-    std::fs::set_permissions(&p, PermissionsExt::from_mode(0o644)).unwrap();
-    disk.set_exec(&p, true).await.unwrap();
-    assert_eq!(
-        std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
-    disk.set_exec(&p, false).await.unwrap();
-    assert_eq!(
-        std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
-
-    // On a 0o200 (write-only, no read bits) file, set_exec(true) sets no x bit.
-    std::fs::set_permissions(&p, PermissionsExt::from_mode(0o200)).unwrap();
-    disk.set_exec(&p, true).await.unwrap();
-    assert!(!disk.lstat(&p).await.unwrap().exec);
-    std::fs::set_permissions(&p, PermissionsExt::from_mode(0o644)).unwrap();
+    for want in [0o600, 0o755, 0o444, 0o000, 0o644] {
+        for p in [&p, &root.join("dir")] {
+            disk.set_mode(p, want).await.unwrap();
+            assert_eq!(mode(p), want);
+            let meta = disk.lstat(p).await.unwrap();
+            assert_eq!(meta.mode, want);
+            assert_eq!(meta.owner_writable, want & 0o200 != 0);
+        }
+    }
 
     // Pre-1970 negative timestamp (e.g. 1969-12-31T23:59:59.500Z).
     let pre = UNIX_EPOCH - Duration::new(0, 500_000_000);
@@ -502,8 +479,6 @@ async fn real_watch_reports_changes_barrier_subdirs_and_deduplicates() {
 
 #[tokio::test]
 async fn resolve_root_file_io_chunks_and_symlink_eloop_coverage() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (_tmp, root, disk) = setup().await;
 
     // resolve_root follows a symlinked root directory and rejects a file.
@@ -531,13 +506,6 @@ async fn resolve_root_file_io_chunks_and_symlink_eloop_coverage() {
         disk.resolve_root(&big).await.unwrap_err().kind(),
         io::ErrorKind::NotADirectory
     );
-
-    // set_exec preserves read-only owner bit on a 0o444 file.
-    std::fs::set_permissions(&big, PermissionsExt::from_mode(0o444)).unwrap();
-    disk.set_exec(&big, true).await.unwrap();
-    let meta = disk.lstat(&big).await.unwrap();
-    assert!(meta.exec && !meta.owner_writable);
-    disk.set_writable(&big, true).await.unwrap();
 
     // free_space works on a regular file and rejects a symlink with ELOOP.
     let sp = disk.free_space(&big).await.unwrap();

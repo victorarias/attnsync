@@ -64,7 +64,14 @@ async fn apply(disk: &MemDisk, op: &Op) -> io::Result<()> {
         Op::Remove(p) => disk.remove_file(path(*p)).await,
         Op::RemoveDir(p) => disk.remove_empty_dir(path(*p)).await,
         Op::Symlink(p) => disk.make_symlink(Path::new("target"), path(*p)).await,
-        Op::SetExec(p, e) => disk.set_exec(path(*p), *e).await,
+        Op::SetExec(p, e) => {
+            // A folder without x bits would hide what is in it from the test.
+            if disk.lstat(path(*p)).await?.file_type == FileType::Dir {
+                return Ok(());
+            }
+            let mode = if *e { 0o755 } else { 0o644 };
+            disk.set_mode(path(*p), mode).await
+        }
         Op::SyncFile(p) => disk.open(path(*p)).await?.sync().await,
         Op::SyncDir(p) => disk.sync_dir(path(*p)).await,
     }
@@ -671,17 +678,6 @@ fn dropped_write_future_may_still_apply_and_routes_through_fault_and_trace() {
         applied > 0 && skipped > 0 && faulted == applied,
         "applied={applied}, skipped={skipped}, faulted={faulted}"
     );
-}
-
-#[test]
-fn set_exec_on_write_only_0200_file_sets_no_exec_bit() {
-    block_on(0, async {
-        let (storage, disk) = fresh(&StorageConfig::default());
-        disk.create_new(Path::new("/f/wo")).await.unwrap();
-        storage.user_set_mode(Path::new("/f/wo"), 0o200).unwrap();
-        disk.set_exec(Path::new("/f/wo"), true).await.unwrap();
-        assert!(!disk.lstat(Path::new("/f/wo")).await.unwrap().exec);
-    });
 }
 
 fn content(storage: &Storage, path: &str) -> Option<Vec<u8>> {

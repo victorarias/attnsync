@@ -440,6 +440,48 @@ fn a_failed_apply_is_settled_before_the_next_scan_or_apply() {
     }
 }
 
+/// A private file stays private wherever a power loss cuts its replace.
+#[test]
+fn a_replace_cut_by_a_power_loss_never_changes_the_permissions() {
+    let mut replaced = BTreeSet::new();
+    for after in 0..60 {
+        block_on(8, async {
+            let m = Machine::new(&StorageConfig::default(), 8);
+            m.write("a.md", b"old");
+            let a = Path::new("/folder/a.md");
+            m.st.user_set_mode(a, 0o600).unwrap();
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            m.st.arm(Fault {
+                after,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                under: None,
+            });
+            let _ = folder
+                .apply_replace(
+                    path("a.md"),
+                    Some(file_kind(b"old")),
+                    bytes(b"new", &m.clock),
+                    ApplyMeta::default(),
+                )
+                .await;
+            let _ = folder.close().await;
+            m.st.disarm();
+            let disk = m.st.restart();
+            assert_eq!(disk.lstat(a).await.unwrap().mode, 0o600, "after={after}");
+            let folder = m.open_on(disk.clone()).await.unwrap();
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(disk.lstat(a).await.unwrap().mode, 0o600, "after={after}");
+            replaced.insert(kinds(&m.tree())["a.md"] == file_kind(b"new"));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+    assert_eq!(replaced, BTreeSet::from([false, true]));
+}
+
 /// Holds an apply just after its swap, until it is told to go on.
 #[derive(Default)]
 struct Hold {

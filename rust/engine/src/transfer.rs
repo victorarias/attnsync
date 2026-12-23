@@ -19,7 +19,8 @@ use crate::open::{Open, Partial, PartialKey, View};
 pub const PIECE_BYTES: u64 = 128 << 10;
 
 /// Pieces asked for and not here yet, over all folders of a connection. A note waits
-/// behind at most this many pieces of a large file.
+/// behind at most this many pieces of a large file. One file has at most as many that are
+/// not written yet, or a slow disk would leave the rest of the file waiting in memory.
 const PIECES_ON_THE_WAY: usize = 8;
 
 type Arrived = Option<(u32, Hash, Vec<u8>)>;
@@ -169,7 +170,7 @@ async fn receive<D: Disk, C: Clock>(
     let mut asked: VecDeque<(u32, oneshot::Receiver<Arrived>)> = VecDeque::new();
     let mut next = partial.next_piece;
     while partial.next_piece < pieces {
-        while next < pieces {
+        while next < pieces && asked.len() < PIECES_ON_THE_WAY {
             let room = if asked.is_empty() {
                 transfers.room.acquire().await.ok()
             } else {

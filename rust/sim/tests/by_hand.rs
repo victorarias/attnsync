@@ -85,30 +85,31 @@ impl ByHand {
         {
             events.changed().await.expect("the engine runs");
         }
-        let (stream, its_end) = tokio::io::duplex(buffer);
-        let (serving, link_ctx) = (engine.clone(), ctx.clone());
-        tracker.spawn(async move { serving.serve(OTHER, Stream(its_end), &link_ctx).await });
         let mut by_hand = Self {
             engine,
             storage,
             clock,
-            stream,
+            stream: tokio::io::duplex(1).0,
             tracker,
             ctx,
         };
+        by_hand.connect(buffer).await;
+        by_hand
+    }
+
+    /// Ends the connection, and starts another.
+    async fn connect(&mut self, buffer: usize) {
+        let (stream, its_end) = tokio::io::duplex(buffer);
+        self.stream = stream;
+        let (serving, ctx) = (self.engine.clone(), self.ctx.clone());
+        self.tracker
+            .spawn(async move { serving.serve(OTHER, Stream(its_end), &ctx).await });
         // Both sides send the same one.
         let mut preamble = [0; PREAMBLE_BYTES];
-        by_hand
-            .stream
-            .read_exact(&mut preamble)
-            .await
-            .expect("a preamble");
-        by_hand
-            .stream
-            .write_all(&preamble)
-            .await
-            .expect("the engine listens");
-        by_hand
+        let heard = self.stream.read_exact(&mut preamble).await;
+        heard.expect("a preamble");
+        let sent = self.stream.write_all(&preamble).await;
+        sent.expect("the engine listens");
     }
 
     /// Sends the frames so that they arrive in one read.
@@ -253,6 +254,54 @@ fn a_folder_that_opens_again_leaves_no_places_taken() {
         let note = large(Hash(*blake3::hash(b"a note").as_bytes()));
         home.say(&[home.offer(1, 2, "note", note, 6)]).await;
         assert!(home.hears(asks).await, "the home does not ask for the note");
+        home.stop().await;
+    });
+}
+
+/// A file comes faster than the disk takes it, and then the connection breaks. Only a few
+/// pieces were waiting for the disk, so only those are sent again.
+#[test]
+fn a_slow_disk_makes_few_pieces_come_again() {
+    const PIECE: usize = 128 << 10;
+    const PIECES: u32 = 200;
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let piece = |n: u32| vec![u8::try_from(n).expect("few pieces"); PIECE];
+        let whole: Vec<u8> = (0..PIECES).flat_map(piece).collect();
+        let hash = Hash(*blake3::hash(&whole).as_bytes());
+        let file = Kind::File { hash, exec: false };
+        for sent_before in [150, 0] {
+            home.say(&[hello(0)]).await;
+            assert!(home.hears(is_welcome).await);
+            let size = whole.len() as u64;
+            home.say(&[home.offer(0, 1, "large", file.clone(), size)])
+                .await;
+            let mut sent = 0;
+            while let Some(frame) = home.hear().await {
+                let Frame::Folder(port, Msg::Get { id, piece: n, .. }) = frame else {
+                    continue;
+                };
+                if sent_before == 0 {
+                    let again = 150 - n;
+                    assert!(again <= 8, "{again} pieces come again");
+                    break;
+                }
+                let bytes = piece(n);
+                let hash = Hash(*blake3::hash(&bytes).as_bytes());
+                let answer = Msg::Piece {
+                    id,
+                    piece: n,
+                    hash,
+                    bytes,
+                };
+                home.say(&[Frame::Folder(port.turned(), answer)]).await;
+                sent += 1;
+                if sent == sent_before {
+                    break;
+                }
+            }
+            home.connect(1 << 20).await;
+        }
         home.stop().await;
     });
 }

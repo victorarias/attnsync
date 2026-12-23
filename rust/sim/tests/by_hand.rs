@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::Disk;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec};
+use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
-use attnsync_link::{Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port};
+use attnsync_link::{
+    Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, TermId, Welcome,
+};
 use attnsync_sim::{MemDisk, SimClock, Storage, StorageConfig, block_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +39,7 @@ impl Link for Stream {
 /// The engine, and the other end of its connection.
 struct ByHand {
     engine: Engine<MemDisk, SimClock>,
+    storage: Storage,
     clock: SimClock,
     stream: DuplexStream,
     tracker: TaskTracker,
@@ -87,6 +90,7 @@ impl ByHand {
         tracker.spawn(async move { serving.serve(OTHER, Stream(its_end), &link_ctx).await });
         let mut by_hand = Self {
             engine,
+            storage,
             clock,
             stream,
             tracker,
@@ -325,5 +329,54 @@ fn the_next_offer_can_come_as_soon_as_an_answer_is_here() {
             home.say(&[offer(n)]).await;
         }
         home.stop().await;
+    });
+}
+
+/// The link stands still, so what an outpost says about itself does not get away. It still
+/// takes back that it is in sync as soon as someone edits a file.
+#[test]
+fn an_outpost_that_cannot_send_takes_back_that_it_is_in_sync() {
+    block_on(0, async {
+        // The first frame is read, and then nothing more.
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1).await;
+        let Some(Frame::Hello(port, _)) = outpost.hear().await else {
+            panic!("an outpost says hello first");
+        };
+        let port = port.turned();
+        let welcome = Welcome {
+            term: TermId("term".into()),
+            trusted: false,
+            ignores: ignores(),
+        };
+        let recent = Msg::RecentAnswer {
+            counter: 1,
+            accepted: Vec::new(),
+        };
+        outpost
+            .say(&[
+                Frame::Welcome(port, welcome),
+                Frame::Folder(port, Msg::At { counter: 1 }),
+                Frame::Folder(port, recent),
+            ])
+            .await;
+        let is_in_sync = |outpost: &ByHand| {
+            let status = outpost.engine.status(FOLDER, OTHER).expect("the folder");
+            status.state == SyncState::InSync
+        };
+        let mut events = outpost.engine.events();
+        while !is_in_sync(&outpost) {
+            events.changed().await.expect("the outpost runs");
+        }
+        let note = Path::new("/notes/note.md");
+        outpost
+            .storage
+            .user_write(note, b"a note", true)
+            .expect("an edit");
+        outpost
+            .clock
+            .sleep_until(outpost.clock.instant() + Duration::from_secs(1))
+            .await;
+        assert!(!is_in_sync(&outpost), "nobody else has the note");
+        outpost.stop().await;
     });
 }

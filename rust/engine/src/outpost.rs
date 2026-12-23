@@ -267,28 +267,50 @@ impl<D: Disk, C: Clock> Call<'_, D, C> {
         Ok((term, PeerIgnores::new(&welcome.ignores)))
     }
 
-    /// Tells the home how things are here, as soon as they change.
+    /// Tells the home how things are here, as soon as they change. `said` never waits for
+    /// the connection: it is what people here see.
     async fn report(
         &self,
         mut doing: watch::Receiver<Doing>,
         said: &watch::Sender<Option<Status>>,
     ) -> End {
         let mut disk = self.open.folder.status();
-        loop {
-            let status = doing.borrow_and_update().status(&disk.borrow_and_update());
-            if said.borrow().as_ref() != Some(&status) {
-                said.send_replace(Some(status.clone()));
-                self.folder.changed();
-                if let Err(end) = self.conn.send(self.port, Msg::Status(status)).await {
-                    return end;
+        let mut news = said.subscribe();
+        let look = async {
+            loop {
+                let status = doing.borrow_and_update().status(&disk.borrow_and_update());
+                let is_new = said.send_if_modified(|said| {
+                    let is_new = said.as_ref() != Some(&status);
+                    *said = Some(status);
+                    is_new
+                });
+                if is_new {
+                    self.folder.changed();
+                }
+                tokio::select! {
+                    changed = doing.changed() => if changed.is_err() { return End::Gone },
+                    changed = disk.changed() => if changed.is_err() {
+                        return End::Folder(self.open.stopped().await);
+                    },
                 }
             }
-            tokio::select! {
-                changed = doing.changed() => if changed.is_err() { return End::Gone },
-                changed = disk.changed() => if changed.is_err() {
-                    return End::Folder(self.open.stopped().await);
-                },
+        };
+        let tell = async {
+            while news.changed().await.is_ok() {
+                let place = match self.conn.place().await {
+                    Ok(place) => place,
+                    Err(end) => return end,
+                };
+                // The newest, also if it changed while this waited.
+                if let Some(status) = news.borrow_and_update().clone() {
+                    place.send(Frame::Folder(self.port, Msg::Status(status)));
+                }
             }
+            End::Gone
+        };
+        tokio::select! {
+            end = look => end,
+            end = tell => end,
         }
     }
 }

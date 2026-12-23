@@ -1328,8 +1328,14 @@ impl<'p, S: System> Sim<'p, S> {
             let home = self.changes.tree(HOME);
             if (1..self.slots.len()).all(|o| self.changes.tree(o) == home) {
                 self.ledger.all_agree(home);
-                // In the first moment the home may still say what was true before.
-                self.forgot = self.forgot.filter(|at| now() <= *at + INSTANT);
+                // In the first moment each may still say what was true before. The
+                // home can do so for longer: it needs its deadline to notice that an
+                // outpost behind a silent link has lost its table and started again.
+                // That outpost says it only once it has compared.
+                let done = |o| self.alive(o).is_some_and(|r| S::is_done(&r.node));
+                if (1..self.slots.len()).all(done) {
+                    self.forgot = self.forgot.filter(|at| now() <= *at + INSTANT);
+                }
             }
         }
         self.check_answers();

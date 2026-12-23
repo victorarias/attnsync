@@ -1281,6 +1281,9 @@ impl Store {
                 for offer in noted.into_values() {
                     stop.check()?;
                     match offer.change {
+                        // Agreement on what is in a folder ends with that on the folder.
+                        // An error would lose the other answers too, each time anew.
+                        OfferedChange::Put(row) if !is_folder_agreed(tx, &row.path)? => {}
                         OfferedChange::Put(row) => write_agreed(tx, stop, &[row], &[])?,
                         OfferedChange::Delete(path) => write_agreed(tx, stop, &[], &[path])?,
                         OfferedChange::RenameCase { from, to } => {
@@ -2774,23 +2777,26 @@ fn has_agreed_row(conn: &Connection, path: &NfcPath) -> Result<bool, StoreError>
 /// Refuses an agreed row at `path` if its folder has none. No comparison would
 /// ever clear such a row up.
 fn check_agreed_folder(conn: &Connection, path: &NfcPath) -> Result<(), StoreError> {
-    let Some(dir) = path.parent() else {
-        return Ok(());
-    };
-    let (folder, ..) = split_entry(&EntryKind::Folder);
-    let found: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agreed WHERE path = ?1 AND kind = ?2)",
-            params![dir.as_str(), folder],
-            |r| r.get(0),
-        )
-        .map_err(map_sqlite_err)?;
-    if !found {
+    if !is_folder_agreed(conn, path)? {
         return Err(StoreError::InvalidArgument(format!(
             "{path} cannot be agreed: its folder is not"
         )));
     }
     Ok(())
+}
+
+/// Whether the folder that `path` is in has an agreed row. The root needs none.
+fn is_folder_agreed(conn: &Connection, path: &NfcPath) -> Result<bool, StoreError> {
+    let Some(dir) = path.parent() else {
+        return Ok(true);
+    };
+    let (folder, ..) = split_entry(&EntryKind::Folder);
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agreed WHERE path = ?1 AND kind = ?2)",
+        params![dir.as_str(), folder],
+        |r| r.get(0),
+    )
+    .map_err(map_sqlite_err)
 }
 
 fn insert_offer(tx: &Transaction<'_>, offer: &NotedOffer) -> Result<(), StoreError> {

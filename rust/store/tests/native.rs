@@ -1766,6 +1766,50 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
     store.close().await.unwrap();
 }
 
+/// The home takes a file and not its folder. The file cannot be agreed without it, and
+/// the other answers count.
+#[tokio::test]
+async fn a_folder_that_was_refused_does_not_stop_the_other_answers() {
+    let (_tmp, root) = temp_root();
+    let cancel = CancellationToken::new();
+    let store = Store::open(
+        &root.join("offers.db"),
+        DbBackend::Native,
+        Role::Outpost,
+        cancel,
+    )
+    .await
+    .unwrap();
+    store
+        .switch_agreed_term("t".into(), 0, AgreedTermMode::DiscardRows)
+        .await
+        .unwrap();
+    let file = |path: &str| AgreedRow {
+        path: NfcPath::parse(path).unwrap(),
+        kind: EntryKind::File {
+            hash: hash_byte(1),
+            exec: false,
+        },
+    };
+    let offers = [folder("d"), file("d/a.md"), file("b.md")];
+    let offers = offers.into_iter().zip(1..).map(|(row, op_id)| NotedOffer {
+        op_id,
+        change: OfferedChange::Put(row),
+    });
+    store.note_offers(offers.collect()).await.unwrap();
+    let stamp = AgreedStamp {
+        term: "t".into(),
+        counter: 4,
+    };
+    store
+        .settle_offers(vec![2, 3], vec![1], stamp)
+        .await
+        .unwrap();
+    assert_eq!(store.list_agreed().await.unwrap(), [file("b.md")]);
+    assert!(store.list_offers().await.unwrap().is_empty());
+    store.close().await.unwrap();
+}
+
 /// An outpost dies between an offer and its answer. The home answers after the
 /// restart, and in any order.
 #[tokio::test]

@@ -132,6 +132,22 @@ impl Outbox {
         };
         to.send(frame).await.map_err(|_| Gone)
     }
+
+    /// Waits until a frame that is no piece can go. The frame itself then goes without a
+    /// wait, so whoever notes what it sends is never stopped between the two.
+    pub async fn place(&self) -> Result<Place<'_>, Gone> {
+        self.frames.reserve().await.map(Place).map_err(|_| Gone)
+    }
+}
+
+/// Room for one frame that is no piece of a file.
+#[derive(Debug)]
+pub struct Place<'a>(mpsc::Permit<'a, Frame>);
+
+impl Place<'_> {
+    pub fn send(self, frame: Frame) {
+        self.0.send(frame);
+    }
 }
 
 /// Sends what `outgoing` brings and gives `on_frame` each frame that arrives,

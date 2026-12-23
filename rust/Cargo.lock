@@ -33,6 +33,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "attnsync-engine"
+version = "0.0.0"
+dependencies = [
+ "attnsync-clock",
+ "attnsync-disk",
+ "attnsync-kernel",
+ "attnsync-link",
+ "attnsync-store",
+ "blake3",
+ "futures-util",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "attnsync-kernel"
 version = "0.0.0"
 dependencies = [
@@ -61,6 +76,7 @@ version = "0.0.0"
 dependencies = [
  "attnsync-clock",
  "attnsync-disk",
+ "attnsync-engine",
  "attnsync-kernel",
  "attnsync-link",
  "attnsync-store",

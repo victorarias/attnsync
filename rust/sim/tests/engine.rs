@@ -1,0 +1,769 @@
+//! The engine on three simulated machines: people write on all of them, connections
+//! break and go silent, machines crash and sleep, and disks fail.
+
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use attnsync_clock::Random;
+use attnsync_disk::{Disk, IgnoreRule};
+use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, TIMING};
+use attnsync_kernel::{CONFLICT_MARKER, Hash, Kind, MachineTag};
+use attnsync_link::{Ended, Problem};
+use attnsync_sim::{
+    Act, ENGINE_DIR, Fault, FaultKind, HOME, Item,
+    Kind::{Diverged, FalseInSync, NotConverged},
+    Machine, MachineId, MemDisk, Outcome, Plan, SimClock, SimLink, Step, StorageConfig, System,
+    TRASH, Table, Tables, check_all, check_corpus, is_thorough, play, seeds,
+};
+use attnsync_store::{EntryKind, PathRow, Role, Store};
+use tokio_util::sync::CancellationToken;
+
+const CORPUS: &str = "engine";
+
+/// The fixed seeds. CI adds fresh ones. A run takes 0.2 s, ten times as long as one of
+/// the small engine. So each test takes only one in so many of them, of the fresh ones
+/// too: of 2,000 seeds, the first test runs 500.
+const FIXED_SEEDS: u64 = 128;
+
+const FOLDER_ID: &str = "notes";
+
+const DATA: &str = "/data";
+
+/// The engine names it after the folder's id.
+const TABLE: &str = "notes.sqlite";
+
+struct Real;
+
+struct Node {
+    engine: Engine<MemDisk, SimClock>,
+    ctx: CancellationToken,
+}
+
+fn name(id: MachineId) -> String {
+    format!("m{id}")
+}
+
+/// An entry that is there already is fine.
+fn there(made: io::Result<()>) -> io::Result<()> {
+    match made {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    }
+}
+
+impl System for Real {
+    type Node = Node;
+
+    async fn start(m: Machine) -> io::Result<Node> {
+        let (data, trash) = (Path::new(DATA), Path::new(TRASH));
+        there(m.disk.make_dir(data).await)?;
+        there(m.disk.make_dir(trash).await)?;
+        there(m.disk.make_dir(&m.folder.join(ENGINE_DIR)).await)?;
+        let marker = Path::new(ENGINE_DIR).join("marker");
+        there(m.disk.create_new(&m.folder.join(&marker)).await.map(drop))?;
+        for dir in [Path::new("/"), &m.folder, &m.folder.join(ENGINE_DIR)] {
+            m.disk.sync_dir(dir).await?;
+        }
+        let role = if m.is_home() {
+            RoleSpec::Home
+        } else {
+            RoleSpec::OutpostOf(name(HOME))
+        };
+        let cfg = EngineConfig {
+            data_dir: data.into(),
+            trash_dir: trash.into(),
+            machine: MachineTag::parse(&name(m.id)).expect("a machine tag"),
+            random: random(&m),
+        };
+        let folder = FolderSpec {
+            id: FOLDER_ID.into(),
+            root: m.folder.clone(),
+            marker,
+            ignores: (m.ignores.iter())
+                .map(|name| IgnoreRule::new(name, false))
+                .collect(),
+            role,
+        };
+        let engine = Engine::open(&cfg, vec![folder], &m.disk, m.clock, &m.tracker, &m.ctx);
+        Ok(Node { engine, ctx: m.ctx })
+    }
+
+    fn serve(
+        node: &Node,
+        peer: MachineId,
+        link: SimLink,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let (engine, ctx) = (node.engine.clone(), node.ctx.clone());
+        async move {
+            let ended = engine.serve(&name(peer), link, &ctx).await;
+            // Both sides are this engine, so neither breaks the protocol.
+            assert!(!matches!(ended, Ended::Invalid(_)), "{ended}");
+        }
+    }
+
+    fn in_sync(node: &Node, peer: MachineId) -> bool {
+        let status = node.engine.status(FOLDER_ID, &name(peer));
+        status.is_some_and(|s| s.state == SyncState::InSync)
+    }
+
+    fn is_done(node: &Node) -> bool {
+        Self::in_sync(node, HOME)
+    }
+
+    fn says(node: &Node) -> Option<(u64, String)> {
+        let told = *node.engine.events().borrow();
+        let about = |peer: MachineId| node.engine.status(FOLDER_ID, &name(peer));
+        // Nobody has more than two outposts here.
+        let all: Vec<_> = (0..=2).map(about).collect();
+        Some((told, format!("{all:?}")))
+    }
+
+    const KEEPS_TIMES_AND_NAMES: bool = true;
+
+    fn errors(node: &Node, peer: MachineId) -> Vec<String> {
+        let status = node.engine.status(FOLDER_ID, &name(peer));
+        let errors = status.map_or_else(Vec::new, |s| s.errors);
+        let text = |p: Problem| match p.path {
+            Some(path) => format!("{}: {}", path.as_str(), p.what),
+            None => p.what,
+        };
+        errors.into_iter().map(text).collect()
+    }
+
+    const DATA: Option<&'static str> = Some(DATA);
+
+    async fn tables(disk: MemDisk) -> Tables {
+        let stop = CancellationToken::new();
+        let table = Path::new(DATA).join(TABLE);
+        if disk.lstat(&table).await.is_err() {
+            return Tables::default();
+        }
+        let store = Store::open(&table, disk.db_backend(), Role::Home, stop);
+        let store = store.await.expect("the table opens");
+        let kind = |kind: EntryKind| match kind {
+            EntryKind::File { hash, exec } => Kind::File {
+                hash: Hash(hash.0),
+                exec,
+            },
+            EntryKind::Folder => Kind::Folder,
+            EntryKind::Symlink { target } => Kind::Symlink { target },
+        };
+        let meta = store.meta().await.expect("the table says where it is");
+        let rows = store.list_paths(None).await.expect("rows");
+        let original = |r: &PathRow| Some((r.path.to_string(), r.original.as_ref()?.to_string()));
+        let agreed = store.list_agreed().await.expect("agreed rows");
+        let offers = store.list_offers().await.expect("offers").len();
+        let tables = Tables {
+            term: meta.term,
+            counter: meta.counter,
+            originals: rows.iter().filter_map(original).collect(),
+            rows: (rows.into_iter().map(|r| (r.path.to_string(), kind(r.kind)))).collect(),
+            agreed: (agreed
+                .into_iter()
+                .map(|r| (r.path.to_string(), kind(r.kind))))
+            .collect(),
+            offers,
+        };
+        store.close().await.expect("the table closes");
+        tables
+    }
+}
+
+/// Differs between machines and between the lives of one, and repeats with the seed.
+fn random(m: &Machine) -> Random {
+    let start = attnsync_clock::Clock::now(&m.clock)
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_nanos();
+    let (id, drawn) = (m.id, AtomicU64::new(0));
+    Random::new(move || {
+        let n = drawn.fetch_add(1, Ordering::Relaxed);
+        let hash = blake3::hash(format!("{id}/{start}/{n}").as_bytes());
+        u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("16 bytes"))
+    })
+}
+
+fn plan() -> Plan {
+    Plan {
+        outposts: 2,
+        names: ["a", "b.md", "d", "d/x", "d/é y.md", "d/e/z"]
+            .map(String::from)
+            .to_vec(),
+        everyone: true,
+        case_renames: true,
+        crashes: true,
+        varied: true,
+        silence: Some(TIMING.deadline),
+        sleeps: true,
+        table_losses: true,
+        converge_within: 2 * TIMING.deadline,
+        max_skew_ms: 5_000,
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn machines_end_up_the_same_and_nothing_is_lost() {
+    let some = seeds(FIXED_SEEDS).into_iter().step_by(4);
+    let did = check_all::<Real>(CORPUS, &plan(), some);
+    // One seed that somebody replays need not do everything.
+    if did.writes < 1_000 {
+        return;
+    }
+    // A passing run proves nothing if nobody worked or no two people collided.
+    for (what, times) in [
+        ("deletes", did.deletes),
+        ("moves", did.moves),
+        ("new spellings", did.case_renames),
+        ("folders, links and executable bits", did.others),
+        ("crashes", did.crashes),
+        ("lost writes", did.losses),
+        ("torn writes", did.torn),
+        ("failed writes", did.failed_writes),
+        ("lost tables", did.tables_lost),
+        ("cuts", did.cuts),
+        ("silences", did.silences),
+        ("sleeps", did.sleeps),
+        ("conflict copies", did.conflict_copies),
+    ] {
+        assert!(times > 0, "no {what} in {did:?}");
+    }
+    // The judges excuse what no engine can know. Receipt: 10 of 2,925 edits in the fixed
+    // seeds (2026-12-23). Far more would mean that they excuse real losses.
+    assert!(did.unnoted * 50 < did.writes, "{did:?}");
+}
+
+/// A Mac's disk takes names that differ by case or Unicode form for one.
+fn a_mac() -> StorageConfig {
+    StorageConfig {
+        case_insensitive: true,
+        normalization_insensitive: true,
+        ..StorageConfig::default()
+    }
+}
+
+#[test]
+fn a_mac_among_other_machines_changes_nothing() {
+    let linux = StorageConfig::default();
+    for disks in [
+        vec![linux.clone(), a_mac(), linux.clone()],
+        vec![a_mac(), linux, a_mac()],
+    ] {
+        let plan = Plan { disks, ..plan() };
+        check_all::<Real>(CORPUS, &plan, seeds(FIXED_SEEDS).into_iter().step_by(32));
+    }
+}
+
+#[test]
+fn corpus_replays() {
+    check_corpus::<Real>(CORPUS, &plan());
+}
+
+fn write(m: MachineId, path: &str, content: &str) -> Step {
+    Step::Person(
+        m,
+        Act::Write {
+            path: path.into(),
+            content: content.into(),
+            by_rename: false,
+        },
+    )
+}
+
+fn make_dir(m: MachineId, path: &str) -> Step {
+    Step::Person(m, Act::MakeDir { path: path.into() })
+}
+
+/// Two people make one folder at the same moment, both edit one file, and there is a
+/// new file, a move, a delete, a link and an executable bit.
+fn a_bit_of_everything() -> Vec<Step> {
+    vec![
+        make_dir(HOME, "n"),
+        write(HOME, "n/home", "from the home"),
+        make_dir(1, "n"),
+        write(1, "n/away", "from the first outpost"),
+        write(1, "d/x", "an edit away"),
+        write(HOME, "d/x", "an edit at home"),
+        write(2, "b.md", "from the second outpost"),
+        Step::Wait(1_500),
+        Step::Person(
+            2,
+            Act::Move {
+                from: "b.md".into(),
+                to: "n/b.md".into(),
+            },
+        ),
+        Step::Person(
+            1,
+            Act::Delete {
+                entries: vec![("a".into(), false)],
+            },
+        ),
+        Step::Person(
+            HOME,
+            Act::MakeSymlink {
+                path: "link".into(),
+                target: "n/home".into(),
+            },
+        ),
+        Step::Person(
+            1,
+            Act::SetExecutable {
+                path: "n/away".into(),
+                exec: true,
+            },
+        ),
+        Step::Wait(1_500),
+    ]
+}
+
+fn delete(m: MachineId, entries: &[(&str, bool)]) -> Step {
+    let entries = entries.iter().map(|(p, is_dir)| ((*p).into(), *is_dir));
+    Step::Person(
+        m,
+        Act::Delete {
+            entries: entries.collect(),
+        },
+    )
+}
+
+/// What every machine holds at the start of a run.
+const A: &str = "on every machine: a";
+const D_X: &str = "on every machine: d/x";
+
+/// Someone changes a file and changes it back, or deletes a folder and puts it back.
+/// It is as if nothing had happened, whatever the engines had done by then.
+#[test]
+fn what_a_person_undoes_is_undone() {
+    for m in 0..=2 {
+        for ms in (0..1_000).step_by(20) {
+            let script = [
+                write(m, "a", "a mistake"),
+                delete(m, &[("d/x", false), ("d", true)]),
+                Step::Wait(ms),
+                write(m, "a", A),
+                write(m, "d/x", D_X),
+                Step::Wait(1_000),
+            ];
+            let out = play::<Real>(ms, &plan(), &script);
+            assert!(!out.failed(), "machine {m}, undone after {ms} ms: {out}");
+            let holds: Vec<(&str, &Item)> = out.home.iter().map(|(p, i)| (&**p, i)).collect();
+            let file = |text: &str| Item::File {
+                content: text.into(),
+                exec: false,
+            };
+            assert_eq!(
+                holds,
+                [("a", &file(A)), ("d", &Item::Dir), ("d/x", &file(D_X))],
+                "machine {m}, undone after {ms} ms"
+            );
+        }
+    }
+}
+
+/// An outpost dials again while the home still serves its old connection, and what was
+/// on its way there arrives late. The home must not act on it: the file has changed
+/// since. Only one person works, so nothing here is a conflict.
+#[test]
+fn an_old_connection_has_no_say() {
+    for ms in (0..400).step_by(4) {
+        let script = [
+            write(1, "a", "the first edit"),
+            write(1, "b.md", "a new file"),
+            write(1, "new", "a new file that stays"),
+            Step::Wait(ms),
+            Step::Leave(1),
+            write(1, "a", "the second edit"),
+            delete(1, &[("b.md", false)]),
+            Step::Wait(300),
+            Step::Resume,
+            write(1, "a", "the third edit"),
+            Step::Wait(1_000),
+        ];
+        let out = play::<Real>(ms, &plan(), &script);
+        assert!(!out.failed(), "left after {ms} ms: {out}");
+        assert_eq!(out.taken[1], 0, "left after {ms} ms: taken from a person");
+        assert_eq!(
+            out.stats.conflict_copies, 0,
+            "left after {ms} ms: {:?}",
+            out.home
+        );
+    }
+}
+
+/// Someone tells one machine to leave out a name that all machines sync. The file stays
+/// on every machine, and all the rest goes on. The other outpost and the home still
+/// sync it, unless it is the home that leaves it out.
+#[test]
+fn a_name_that_one_machine_leaves_out_stays_everywhere() {
+    for m in 0..=2 {
+        for ms in [0, 50, 100, 150, 200, 300, 1_000] {
+            let script = [
+                write(2, "d/x", "an edit that may arrive"),
+                Step::Wait(ms),
+                Step::Ignore(m, "x".into()),
+                Step::Wait(1_000),
+                write(1, "d/x", "an edit of what is left out"),
+                write(1, "d/y", "a new file beside it"),
+                delete(2, &[("a", false)]),
+                Step::Wait(1_000),
+            ];
+            let out = play::<Real>(ms, &plan(), &script);
+            assert!(!out.failed(), "left out on {m} after {ms} ms: {out}");
+            let there: Vec<&String> = out.home.keys().collect();
+            assert_eq!(there, ["d", "d/y"], "left out on {m} after {ms} ms");
+            for (id, ignored) in out.ignored.iter().enumerate() {
+                let holds = &ignored["d/x"];
+                let edited = "an edit of what is left out";
+                let is_edit =
+                    matches!(holds, Item::File { content, .. } if content == edited.as_bytes());
+                assert_eq!(
+                    is_edit,
+                    id == 1 || (id, m) == (HOME, 2),
+                    "left out on {m}: machine {id} holds {holds:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A name of 253 bytes has no room for what marks a conflict copy, so the copy's name is
+/// cut. The two machines that know what it is a copy of remember it.
+#[test]
+fn a_conflict_copy_with_a_cut_name_knows_its_original() {
+    let long = format!("{}.md", "n".repeat(250));
+    let script = [
+        write(HOME, &long, "from the home"),
+        write(1, &long, "from an outpost"),
+        Step::Wait(2_000),
+    ];
+    let out = play::<Real>(1, &plan(), &script);
+    // The ledger knows a copy by its name, so it cannot judge this one.
+    let kinds: Vec<_> = out.failures.iter().map(|f| f.kind).collect();
+    assert!(
+        !kinds.contains(&NotConverged) && !kinds.contains(&Diverged),
+        "{out}"
+    );
+    let holds = |path: &str| match &out.home[path] {
+        Item::File { content, .. } => String::from_utf8_lossy(content).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    let copy = out.home.keys().find(|p| p.contains(CONFLICT_MARKER));
+    let copy = copy.expect("a conflict copy");
+    assert_eq!(
+        (&*holds(&long), &*holds(copy)),
+        ("from the home", "from an outpost")
+    );
+    for m in [HOME, 1] {
+        assert_eq!(
+            out.tables[m].originals.get(copy),
+            Some(&long),
+            "machine {m}"
+        );
+    }
+}
+
+/// Someone deletes a folder, and on another machine a file is in it that does not sync.
+/// The folder stays there, nobody says that all is in sync, and the reason is shown.
+#[test]
+fn a_folder_that_cannot_be_deleted_says_why() {
+    for (m, deleter) in [(HOME, 1), (1, HOME), (HOME, HOME), (1, 1)] {
+        let script = [
+            Step::Ignore(m, "x".into()),
+            Step::Wait(1_000),
+            delete(deleter, &[("d/x", false), ("d", true)]),
+            Step::Wait(1_000),
+        ];
+        let out = play::<Real>(1, &plan(), &script);
+        let found: Vec<_> = out.failures.iter().map(|f| f.kind).collect();
+        assert!(
+            found.contains(&NotConverged) && !found.contains(&FalseInSync),
+            "{out}"
+        );
+        let errors = &out.errors[0];
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("d: ") && e.contains("do not sync")),
+            "the file is on {m}: {errors:?}"
+        );
+    }
+}
+
+/// Whatever one person does on one machine happens on all, and no other person has to
+/// help.
+#[test]
+fn what_one_person_does_happens_everywhere() {
+    let act = |act: Act, holds: &[&str]| {
+        let holds: Vec<String> = holds.iter().map(|path| (*path).into()).collect();
+        (act, holds)
+    };
+    let spelled = |from: &str, to: &str| Act::CaseRename {
+        from: from.into(),
+        to: to.into(),
+    };
+    let acts = [
+        act(Act::MakeDir { path: "n".into() }, &["a", "d", "d/x", "n"]),
+        act(
+            Act::Delete {
+                entries: vec![("d/x".into(), false), ("d".into(), true)],
+            },
+            &["a"],
+        ),
+        act(spelled("a", "A"), &["A", "d", "d/x"]),
+        act(spelled("d", "D"), &["D", "D/x", "a"]),
+        act(
+            Act::Move {
+                from: "d/x".into(),
+                to: "x".into(),
+            },
+            &["a", "d", "x"],
+        ),
+    ];
+    for m in 0..=2 {
+        for disks in [vec![], vec![StorageConfig::default(), a_mac()]] {
+            let plan = Plan { disks, ..plan() };
+            for (act, holds) in &acts {
+                let script = [Step::Person(m, act.clone()), Step::Wait(2_000)];
+                let out = play::<Real>(1, &plan, &script);
+                let there: Vec<&String> = out.home.keys().collect();
+                assert!(
+                    !out.failed() && there == holds.iter().collect::<Vec<_>>(),
+                    "{act:?} on {m}: {there:?}, {out}"
+                );
+                assert_eq!(out.stats.spellings_settled, 0, "{act:?} on {m}");
+            }
+        }
+    }
+}
+
+/// What an engine cannot see may differ. So nothing is in sync, and the home says why.
+#[test]
+fn what_an_engine_cannot_see_is_an_error() {
+    let lock = Act::Lock { path: "d/x".into() };
+    let acts = [(lock, "d/x: "), (Act::TakeWatches, "no watches left")];
+    for m in 0..=1 {
+        for (act, why) in &acts {
+            let script = [Step::Person(m, act.clone()), Step::Wait(1_000)];
+            let out = play::<Real>(1, &plan(), &script);
+            assert!(out.has(NotConverged) && !out.has(FalseInSync), "{out}");
+            let errors = &out.errors[0];
+            assert!(
+                errors.iter().any(|e| e.contains(why)),
+                "{act:?} on {m}: {errors:?}"
+            );
+        }
+    }
+}
+
+/// Someone saves a large file again and again while it is on its way. Each transfer that
+/// begins ends the one before it, and the connection stays.
+#[test]
+fn a_large_file_can_change_while_it_is_sent() {
+    for m in 0..=1 {
+        for ms in (100..400).step_by(20) {
+            let mut script = Vec::new();
+            for n in 0..6 {
+                script.push(write(m, "large", &n.to_string().repeat(3 << 20)));
+                script.push(Step::Wait(ms));
+            }
+            let out = play::<Real>(ms, &plan(), &script);
+            assert!(!out.failed(), "machine {m}, every {ms} ms: {out}");
+            assert_eq!(out.stats.connections, 2, "machine {m}, every {ms} ms");
+        }
+    }
+}
+
+/// An outpost asks for many files, and its link is stuck before the questions are out.
+/// Meanwhile someone changes those files there, so it needs none of them any more. Once
+/// the link carries again, it can still fetch.
+#[test]
+fn questions_that_were_never_sent_block_no_other() {
+    let plan = Plan {
+        link_buffer: 16,
+        ..plan()
+    };
+    for ms in 240..280 {
+        let on = |m, name, what| (0..12).map(move |n| write(m, &format!("{name} {n}"), what));
+        let mut script: Vec<Step> = on(HOME, "file", "from the home").collect();
+        script.extend(on(1, "other", "from the outpost"));
+        script.extend([Step::Wait(ms), Step::Silence(1), Step::Wait(100)]);
+        script.extend(on(1, "file", "an edit at the outpost"));
+        script.extend([Step::Wait(500), Step::Silence(1), Step::Wait(1_000)]);
+        let out = play::<Real>(ms, &plan, &script);
+        assert!(!out.failed(), "stuck after {ms} ms: {out}");
+        assert_eq!(out.stats.connections, 2, "stuck after {ms} ms");
+    }
+}
+
+/// Someone deletes many files at once. The engine waits before it believes that, and
+/// meanwhile one of the files changes elsewhere. The edit stays, and the rest goes.
+#[test]
+fn an_edit_survives_that_many_files_are_deleted_elsewhere() {
+    let names: Vec<String> = (0..30).map(|i| format!("many/{i:02}")).collect();
+    let made = names.iter().map(|n| write(HOME, n, &format!("in {n}")));
+    let made: Vec<Step> = [make_dir(HOME, "many")].into_iter().chain(made).collect();
+    let all: Vec<(&str, bool)> = names.iter().map(|n| (&**n, false)).collect();
+    for (who, editor) in [(HOME, 1), (1, HOME), (1, 2)] {
+        for ms in [0, 200, 1_000, 10_000, 19_000] {
+            let mut script = made.clone();
+            script.extend([
+                Step::Wait(5_000),
+                delete(who, &all),
+                Step::Wait(ms),
+                write(editor, "many/07", "an edit elsewhere"),
+                Step::Wait(1_000),
+            ]);
+            let out = play::<Real>(ms, &plan(), &script);
+            let when = format!("deleted on {who}, edited on {editor} after {ms} ms");
+            assert!(!out.failed(), "{when}: {out}");
+            let left: Vec<&String> = out.home.keys().filter(|p| p.contains("many/")).collect();
+            assert_eq!(left, ["many/07"], "{when}");
+        }
+    }
+}
+
+/// A table is lost, or a backup takes its place, at any moment of the script. No bytes
+/// are lost, and the machines end up the same.
+///
+/// The home's backup is missing here: its table has to start a new term then, which
+/// comes with the move of a home.
+#[test]
+fn a_table_can_be_lost_or_restored() {
+    let script = a_bit_of_everything();
+    for (m, what) in [
+        (HOME, Table::Lost),
+        (1, Table::Lost),
+        (2, Table::Lost),
+        (1, Table::Restored),
+        (2, Table::Restored),
+    ] {
+        for at in 0..=script.len() {
+            let moments = [150, 0, 30, 400, 3_000];
+            let some = if is_thorough() { moments.len() } else { 1 };
+            for ms in moments.into_iter().take(some) {
+                let mut steps = script.clone();
+                steps.insert(at, Step::Table(m, what));
+                steps.insert(at, Step::Wait(ms));
+                steps.insert(0, Step::Table(m, Table::Saved));
+                let out = play::<Real>(ms, &plan(), &steps);
+                assert!(
+                    !out.failed(),
+                    "{what:?} on {m} at {at} after {ms} ms: {out}"
+                );
+                assert_eq!(out.stats.tables_lost, 1);
+            }
+        }
+    }
+}
+
+/// The home has lost its table, and an old backup of its files is there. What an outpost
+/// has may be newer, so it stays beside the old file.
+#[test]
+fn a_home_without_its_table_does_not_replace_newer_files() {
+    let script = [
+        write(1, "a", "newer than the backup"),
+        Step::Wait(1_000),
+        Step::Table(HOME, Table::Lost),
+        write(HOME, "a", A),
+        Step::Wait(1_000),
+    ];
+    let out = play::<Real>(1, &plan(), &script);
+    assert!(!out.failed(), "{out}");
+    let has = |text: &str| {
+        let is_it =
+            |i: &Item| matches!(i, Item::File { content, .. } if content == text.as_bytes());
+        out.home.values().any(is_it)
+    };
+    assert!(has(A) && has("newer than the backup"), "{:?}", out.home);
+}
+
+/// More only wait for each other, on locks that SQLite and the simulated file system
+/// have for all of a process. Receipt: 3,864 runs take 44 s on 4 threads, 32 s on 8 and
+/// 52 s on 22 (2026-12-23, ai-sandbox).
+const THREADS: usize = 8;
+
+/// Runs `run` with 0, 1, 2 and so on, on several threads, until it says that the fault
+/// came too late to happen. The land gate tries one in 13. Returns how many did happen.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each thread runs simulations of its own"
+)]
+fn sweep(run: impl Fn(u64) -> bool + Sync) -> u64 {
+    let step = if is_thorough() { 1 } else { 13 };
+    let (next, end) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|threads| {
+        for _ in 0..cores.min(THREADS) {
+            threads.spawn(|| {
+                loop {
+                    let n = next.fetch_add(step, Ordering::Relaxed);
+                    if n >= end.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !run(n) {
+                        end.fetch_min(n, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    end.into_inner()
+}
+
+/// The script with one step before it.
+fn play_after(first: Step, script: &[Step]) -> Outcome {
+    let mut steps = vec![first];
+    steps.extend_from_slice(script);
+    play::<Real>(1, &plan(), &steps)
+}
+
+#[test]
+fn a_connection_can_break_after_any_byte() {
+    let script = a_bit_of_everything();
+    for (outpost, side) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let bytes = sweep(|after| {
+            let cut = Step::Cut {
+                outpost,
+                side,
+                after,
+            };
+            let out = play_after(cut.clone(), &script);
+            assert!(!out.failed(), "{cut:?}: {out}");
+            out.stats.connections > 2
+        });
+        println!("outpost {outpost}, side {side}: {bytes} bytes");
+    }
+}
+
+#[test]
+fn a_machine_can_go_down_at_any_write() {
+    let script = a_bit_of_everything();
+    for m in 0..=2 {
+        for kind in [
+            FaultKind::CrashAfter {
+                lose_unsynced: false,
+            },
+            FaultKind::CrashAfter {
+                lose_unsynced: true,
+            },
+            FaultKind::Torn {
+                lose_unsynced: true,
+            },
+            FaultKind::Fail,
+        ] {
+            let writes = sweep(|after| {
+                let fault = Fault {
+                    after,
+                    kind,
+                    under: None,
+                };
+                let out = play_after(Step::Fault(m, fault), &script);
+                assert!(!out.failed(), "machine {m}, {kind:?} after {after}: {out}");
+                out.stats.crashes + out.stats.failed_writes > 0
+            });
+            println!("machine {m}, {kind:?}: {writes} writes");
+        }
+    }
+}

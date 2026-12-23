@@ -1,0 +1,20 @@
+[package]
+name = "attnsync-engine"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnsync-clock.workspace = true
+attnsync-disk.workspace = true
+attnsync-kernel.workspace = true
+attnsync-link.workspace = true
+attnsync-store.workspace = true
+blake3.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

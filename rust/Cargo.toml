@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["clock", "disk", "kernel", "link", "sim", "store"]
+members = ["clock", "disk", "engine", "kernel", "link", "sim", "store"]
 
 [workspace.package]
 edition = "2024"
@@ -10,11 +10,13 @@ publish = false
 [workspace.dependencies]
 attnsync-clock = { path = "clock" }
 attnsync-disk = { path = "disk" }
+attnsync-engine = { path = "engine" }
 attnsync-kernel = { path = "kernel" }
 attnsync-link = { path = "link" }
 attnsync-store = { path = "store" }
 blake3 = "1.8"
 caseless = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 notify = "8.2"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }

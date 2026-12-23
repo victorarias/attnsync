@@ -14,7 +14,7 @@ pub use frame::{
     Change, Entry, Frame, GetId, Hello, Ignores, MAX_FRAME_BYTES, MAX_PROBLEMS, Msg, OpId, Port,
     Problem, Refusal, Status, TermId, Welcome, changes,
 };
-pub use run::{Ended, Gone, Heard, Outbox, Outgoing, Timing, outbox, run};
+pub use run::{Ended, Gone, Heard, Outbox, Outgoing, Place, Timing, outbox, run};
 
 pub trait Link: Send + 'static {
     type Read: AsyncRead + Unpin + Send + 'static;

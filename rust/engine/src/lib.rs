@@ -1,0 +1,255 @@
+//! Keeps folders the same on a home and its outposts.
+//!
+//! The home publishes numbered states of its folder ([`open`], [`home`]). An outpost
+//! compares its own folder with the newest one it has heard of, and either takes what
+//! the home has or offers what it has itself ([`outpost`]). Whoever needs a file asks
+//! for it, one piece at a time ([`transfer`]).
+//!
+//! Every change of a disk or a table goes through one `LocalFolder` for each folder.
+
+mod conn;
+mod convert;
+mod folder;
+mod home;
+mod ignores;
+mod open;
+mod outpost;
+mod transfer;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use attnsync_clock::{Clock, Random};
+use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
+use attnsync_kernel::MachineTag;
+use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
+use attnsync_store::Role;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use conn::{Conn, Inbox, InboxOf, Seat};
+use folder::Folder;
+
+/// When a connection counts as dead.
+pub const TIMING: Timing = Timing {
+    ping_every: Duration::from_secs(20),
+    deadline: Duration::from_secs(60),
+};
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Holds a table for each folder. It exists.
+    pub data_dir: PathBuf,
+    pub trash_dir: PathBuf,
+    /// This machine, as the names of conflict copies have it.
+    pub machine: MachineTag,
+    pub random: Random,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderSpec {
+    /// The same on all machines. It is also the name of the folder's table.
+    pub id: String,
+    pub root: PathBuf,
+    /// Relative to `root`. A folder without it is taken for one that is not mounted.
+    pub marker: PathBuf,
+    pub ignores: Vec<IgnoreRule>,
+    pub role: RoleSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleSpec {
+    Home,
+    /// The peer that is the home.
+    OutpostOf(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    /// No connection to the peer.
+    Away,
+    Syncing {
+        left: u64,
+    },
+    /// At a home: the outpost had nothing left to do for the home's present state. At an
+    /// outpost: it has nothing left to do for the newest state it has heard of.
+    InSync,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderState {
+    pub state: SyncState,
+    pub errors: Vec<Problem>,
+}
+
+struct Shared<D: Disk, C: Clock> {
+    clock: C,
+    folders: BTreeMap<String, Arc<Folder<D, C>>>,
+    /// By peer: who holds the connection to it.
+    seats: Mutex<BTreeMap<String, Arc<Seat>>>,
+    events: watch::Sender<u64>,
+    tracker: TaskTracker,
+}
+
+pub struct Engine<D: Disk, C: Clock>(Arc<Shared<D, C>>);
+
+impl<D: Disk, C: Clock> Clone for Engine<D, C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<D: Disk, C: Clock> Engine<D, C> {
+    /// Starts to open the folders. Every task goes on `tracker` and ends with `ctx`.
+    pub fn open(
+        cfg: &EngineConfig,
+        folders: Vec<FolderSpec>,
+        disk: &D,
+        clock: C,
+        tracker: &TaskTracker,
+        ctx: &CancellationToken,
+    ) -> Self {
+        let events = watch::Sender::new(0);
+        let open = |spec: FolderSpec| {
+            let config = FolderConfig {
+                root: spec.root.clone(),
+                marker: spec.marker.clone(),
+                database: cfg.data_dir.join(format!("{}.sqlite", spec.id)),
+                trash: TrashConfig::new(cfg.trash_dir.clone()),
+                ignores: IgnoreList::new(spec.ignores.clone()),
+                machine: cfg.machine.clone(),
+                initial_role: match spec.role {
+                    RoleSpec::Home => Role::Home,
+                    RoleSpec::OutpostOf(_) => Role::Outpost,
+                },
+                random: cfg.random.clone(),
+            };
+            let id = spec.id.clone();
+            let (disk, clock) = (disk.clone(), clock.clone());
+            let folder = Folder::new(spec, config, disk, clock, events.clone(), TIMING.deadline);
+            let folder = Arc::new(folder);
+            tracker.spawn(folder.clone().keep_open(tracker.clone(), ctx.clone()));
+            (id, folder)
+        };
+        let folders = folders.into_iter().map(open).collect();
+        Self(Arc::new(Shared {
+            clock,
+            folders,
+            seats: Mutex::default(),
+            events,
+            tracker: tracker.clone(),
+        }))
+    }
+
+    /// Changes whenever a status may have.
+    pub fn events(&self) -> watch::Receiver<u64> {
+        self.0.events.subscribe()
+    }
+
+    /// Without a wait, and without a look at the disk. None if there is no such folder.
+    pub fn status(&self, folder: &str, peer: &str) -> Option<FolderState> {
+        Some(self.0.folders.get(folder)?.state(peer))
+    }
+
+    /// Carries all folders shared with `peer` over `link`, until it ends or `ctx` does. A
+    /// newer connection to the same peer ends this one. Cancel `ctx` to stop it: a
+    /// future that is only dropped leaves its tasks to end by themselves.
+    pub async fn serve<L: Link>(&self, peer: &str, link: L, ctx: &CancellationToken) -> Ended {
+        let shared = &self.0;
+        let seat = {
+            let mut seats = shared.seats.lock().expect("seats lock");
+            seats.entry(peer.to_owned()).or_default().clone()
+        };
+        let Some((ctx, _held)) = seat.take(ctx).await else {
+            return Ended::Cancelled;
+        };
+        let _ends_with_this = ctx.clone().drop_guard();
+        let (out, outgoing) = outbox();
+        let conn = Arc::new(Conn::new(peer.to_owned(), out, ctx.clone()));
+        let heard = Heard::now(&shared.clock);
+        let mut sessions: Vec<JoinHandle<()>> = Vec::new();
+        for folder in shared.folders.values() {
+            if folder.spec.role == RoleSpec::OutpostOf(peer.to_owned()) {
+                let (folder, conn) = (folder.clone(), conn.clone());
+                let calls =
+                    outpost::keep_calling(folder, conn, shared.clock.clone(), heard.clone());
+                sessions.push(shared.tracker.spawn(calls));
+            }
+        }
+        let on_frame = |frame| match frame {
+            Frame::Hello(port, hello) => {
+                sessions.push(self.welcome(&conn, &heard, port.turned(), hello)?);
+                Ok(())
+            }
+            frame => conn.take(frame),
+        };
+        let ended = run(
+            link,
+            &shared.clock,
+            TIMING,
+            heard.clone(),
+            outgoing,
+            on_frame,
+            &ctx,
+        )
+        .await;
+        ctx.cancel();
+        for session in sessions {
+            let _ = session.await;
+        }
+        match conn.broken() {
+            Some(why) => Ended::Invalid(why),
+            None => ended,
+        }
+    }
+
+    /// An outpost asks for a folder.
+    fn welcome(
+        &self,
+        conn: &Arc<Conn>,
+        heard: &Heard,
+        port: Port,
+        hello: Hello,
+    ) -> Result<JoinHandle<()>, String> {
+        let inbox = Arc::new(home::Inbox::default());
+        let gets = Arc::default();
+        conn.open_port(
+            port,
+            Inbox {
+                gets: Arc::clone(&gets),
+                role: InboxOf::Home(inbox.clone()),
+            },
+        )?;
+        let folder = self.0.folders.get(&hello.folder).cloned();
+        let (conn, heard) = (conn.clone(), heard.clone());
+        let ctx = conn.ctx.clone();
+        let serve = async move {
+            let is_home = |f: &Arc<Folder<D, C>>| f.spec.role == RoleSpec::Home;
+            let end = match folder.filter(is_home) {
+                None => conn::End::Folder("this machine is not the folder's home".into()),
+                Some(folder) => {
+                    let Some((ctx, _held)) = folder.seat(&conn.peer).take(&conn.ctx).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancelled() => return,
+                        end = home::serve(&folder, &conn, heard, port, &inbox, &gets, hello) => end,
+                    }
+                }
+            };
+            conn.close_port(port, end).await;
+        };
+        Ok(self.0.tracker.spawn(async move {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => {}
+                () = serve => {}
+            }
+        }))
+    }
+}

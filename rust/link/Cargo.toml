@@ -6,7 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["io-util"] }
+attnsync-clock.workspace = true
+attnsync-kernel.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
+tokio-util.workspace = true
 
 [lints]
 workspace = true

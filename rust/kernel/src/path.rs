@@ -1,6 +1,7 @@
 use std::fmt;
 
 use caseless::Caseless;
+use serde::{Deserialize, Serialize};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 /// Maximum length of a single path segment in UTF-8 bytes (POSIX `NAME_MAX`).
@@ -74,8 +75,17 @@ impl fmt::Display for Segment {
 ///
 /// Preserves exact spelling (case and Unicode form) so [`crate::compare`] can
 /// detect both case-only and Unicode-form (NFC/NFD) pairs.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct RelPath(String);
+
+impl TryFrom<String> for RelPath {
+    type Error = PathError;
+
+    fn try_from(s: String) -> Result<Self, PathError> {
+        Self::parse(&s)
+    }
+}
 
 impl RelPath {
     pub fn parse(s: &str) -> Result<Self, PathError> {

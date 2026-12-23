@@ -32,6 +32,8 @@ mod tree;
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 pub use compare::compare;
 pub use conflict::{CONFLICT_MARKER, conflict_copy_path, conflict_original_path, is_conflict_path};
 pub use path::{MAX_SEGMENT_BYTES, PathError, RelPath, Segment, fold_key};
@@ -46,7 +48,7 @@ pub use tree::{Tree, TreeError};
 pub const MAX_MACHINE_TAG_BYTES: usize = 64;
 
 /// 32-byte content hash of a regular file.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Hash(pub [u8; 32]);
 
 impl Hash {
@@ -151,7 +153,7 @@ impl fmt::Display for MachineTag {
 ///
 /// Only the executable bit of regular files is compared. Folder and symlink
 /// modes and modification times are never compared.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     File { hash: Hash, exec: bool },
     Folder,

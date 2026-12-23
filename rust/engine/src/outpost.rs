@@ -35,7 +35,9 @@ use crate::ignores::PeerIgnores;
 use crate::open::{Backoff, Open, Rest, View};
 use crate::transfer::{NotFetched, PIECE_BYTES};
 
-/// Actions other than offers that are under way at once.
+/// Actions other than offers that are under way at once. Receipt (2026-12-23, the middle of
+/// 5 runs on a busy disk): a first copy of 2,000 notes takes 108 s, with 16 it takes 139 s,
+/// and with 256 it takes 112 s.
 const ACTIONS: usize = 64;
 
 /// Files of more than one piece that are under way at once, in each direction. More

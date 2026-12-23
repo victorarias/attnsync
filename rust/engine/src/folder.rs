@@ -1,7 +1,7 @@
 //! A folder that this machine syncs: it is opened, opened again after it stopped, and
 //! what is known about it is here to be asked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -173,12 +173,17 @@ impl<D: Disk, C: Clock> Folder<D, C> {
 
     /// Keeps the folder open until `ctx` ends.
     pub async fn keep_open(self: Arc<Self>, tracker: TaskTracker, ctx: CancellationToken) {
+        self.open_again_and_again(&tracker, &ctx).await;
+        self.set_open(Opened::No("the engine has stopped".into()));
+    }
+
+    async fn open_again_and_again(&self, tracker: &TaskTracker, ctx: &CancellationToken) {
         let mut backoff = Backoff::new();
         loop {
             let why = tokio::select! {
                 biased;
                 () = ctx.cancelled() => return,
-                why = self.open_once(&tracker, &ctx, &mut backoff) => why,
+                why = self.open_once(tracker, ctx, &mut backoff) => why,
             };
             self.set_open(Opened::No(why));
             let again_at = self.clock.instant() + backoff.next();
@@ -259,18 +264,27 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         ctx: &CancellationToken,
     ) -> Result<(), WaitRefused> {
         let mut events = self.events.subscribe();
+        let mut older_copies = None;
         loop {
             events.borrow_and_update();
             let mut opened = self.open.subscribe();
+            if ctx.is_cancelled() {
+                return Err(WaitRefused::Cancelled);
+            }
             let open = match &*opened.borrow_and_update() {
                 Opened::NotYet => None,
                 Opened::No(why) => return Err(WaitRefused::Error(why.clone())),
                 Opened::Yes(open) => Some(open.clone()),
             };
             let look = async {
+                let open = open?;
+                // Before the look, so that all that had arrived by then is in it.
+                let mut errors = Vec::new();
+                let at = self_state(&open.folder.status().borrow(), &mut errors);
+                let peers = self.what_peers_say(at);
                 // If it cannot look, the folder has stopped, and `opened` says so soon.
-                let view = open?.newest().await.ok()?;
-                self.look_for(path, want, &view)
+                let view = open.newest().await.ok()?;
+                look_for(path, want, &view, &peers, &errors, &mut older_copies)
             };
             let answer = tokio::select! {
                 biased;
@@ -288,40 +302,28 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
-    /// None if nothing is known yet.
-    fn look_for(&self, path: &RelPath, want: Want, view: &View) -> Option<Result<(), WaitRefused>> {
-        let holds = |row: &Row, wanted: Hash| matches!(&row.kind, Kind::File { hash, .. } if *hash == wanted);
-        let row = view.rows.get(path);
-        let is_so = match want {
-            Want::Hash(hash) => row.is_some_and(|row| holds(row, hash)),
-            Want::Gone => row.is_none(),
+    /// `at` is the counter here, if the table holds all that is on the disk.
+    fn what_peers_say(&self, at: Option<u64>) -> Vec<PeerSays> {
+        let is_home = self.spec.role == RoleSpec::Home;
+        let says = |peer: &Peer| match &*peer.status.borrow() {
+            Some(Status::Idle { at: said }) => PeerSays {
+                is_settled: at.is_some() && (!is_home || at == Some(*said)),
+                problems: Vec::new(),
+            },
+            Some(Status::Busy {
+                left,
+                problems,
+                problem_count,
+            }) => PeerSays {
+                is_settled: *problem_count > 0 && left <= problem_count,
+                problems: problems.clone(),
+            },
+            None => PeerSays {
+                is_settled: false,
+                problems: Vec::new(),
+            },
         };
-        if is_so {
-            return Some(Ok(()));
-        }
-        if let Want::Hash(hash) = want {
-            let mut rows = view.rows.iter();
-            let copy = rows.find(|(_, r)| r.original.as_ref() == Some(path) && holds(r, hash));
-            if let Some((copy, _)) = copy {
-                let copy = copy.clone();
-                return Some(Err(WaitRefused::Conflict { copy }));
-            }
-        }
-        // A folder that cannot be made keeps out all that is in it.
-        let mut on_the_way = std::iter::successors(Some(path.clone()), RelPath::parent);
-        let peers = self.lock_peers();
-        on_the_way.find_map(|path| {
-            let what = peers
-                .values()
-                .find_map(|peer| match &*peer.status.borrow() {
-                    Some(Status::Busy { problems, .. }) => {
-                        let problem = problems.iter().find(|p| p.path.as_ref() == Some(&path));
-                        problem.map(|p| p.what.clone())
-                    }
-                    _ => None,
-                })?;
-            Some(Err(WaitRefused::Error(what)))
-        })
+        self.lock_peers().values().map(says).collect()
     }
 
     /// The conflict copies here.
@@ -372,6 +374,62 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
         FolderState { state, errors }
     }
+}
+
+/// What a connected peer says about a folder.
+struct PeerSays {
+    /// It has nothing more to do but what it cannot do.
+    is_settled: bool,
+    problems: Vec<Problem>,
+}
+
+/// The answer to someone who waits, or None if nothing is known yet. `errors` are the
+/// problems of this machine. `older_copies` are the conflict copies with that content that
+/// the first look found. Someone can have put the content of one back, and then it is still
+/// on its way.
+fn look_for(
+    path: &RelPath,
+    want: Want,
+    view: &View,
+    peers: &[PeerSays],
+    errors: &[Problem],
+    older_copies: &mut Option<BTreeSet<RelPath>>,
+) -> Option<Result<(), WaitRefused>> {
+    let holds =
+        |row: &Row, wanted: Hash| matches!(&row.kind, Kind::File { hash, .. } if *hash == wanted);
+    let row = view.rows.get(path);
+    let is_so = match want {
+        Want::Hash(hash) => row.is_some_and(|row| holds(row, hash)),
+        Want::Gone => row.is_none(),
+    };
+    if is_so {
+        return Some(Ok(()));
+    }
+    if let Want::Hash(hash) = want {
+        let is_copy = |row: &Row| row.original.as_ref() == Some(path) && holds(row, hash);
+        let copies = view.rows.iter().filter(|(_, row)| is_copy(row));
+        let copies: Vec<&RelPath> = copies.map(|(path, _)| path).collect();
+        let older = older_copies.get_or_insert_with(|| copies.iter().copied().cloned().collect());
+        let is_settled = !peers.is_empty() && peers.iter().all(|peer| peer.is_settled);
+        let mut copies = copies.into_iter();
+        if let Some(copy) = copies.find(|copy| is_settled || !older.contains(*copy)) {
+            let copy = copy.clone();
+            return Some(Err(WaitRefused::Conflict { copy }));
+        }
+    }
+    // What one outpost cannot do is no answer while another one may still bring it.
+    let others_are_settled =
+        |n| (peers.iter().enumerate()).all(|(other, peer)| other == n || peer.is_settled);
+    let of_peers = (peers.iter().enumerate())
+        .filter(|(n, _)| others_are_settled(*n))
+        .flat_map(|(_, peer)| &peer.problems);
+    let errors: Vec<&Problem> = errors.iter().chain(of_peers).collect();
+    // A folder that cannot be made or read keeps out all that is in it.
+    let mut on_the_way = std::iter::successors(Some(path.clone()), RelPath::parent);
+    on_the_way.find_map(|path| {
+        let problem = errors.iter().find(|p| p.path.as_ref() == Some(&path))?;
+        Some(Err(WaitRefused::Error(problem.what.clone())))
+    })
 }
 
 pub fn problem(path: Option<attnsync_kernel::RelPath>, what: &str) -> Problem {

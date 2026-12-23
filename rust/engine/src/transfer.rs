@@ -15,12 +15,16 @@ use crate::conn::{Conn, End, Mailbox};
 use crate::open::{Open, Partial, PartialKey, View};
 
 /// How a file is cut. Both sides count in it, so another size needs a new version of
-/// the stream.
+/// the stream. Receipt (2026-12-23, the middle of 5 runs): 200 MB over a link with 20 ms
+/// there and back take 6.2 s, with pieces of 32 KiB 21 s, and with 512 KiB 3.4 s. Without a
+/// delay it is 2.4, 4.3 and 2.7 s. Larger pieces make a note wait longer on a slow link.
 pub const PIECE_BYTES: u64 = 128 << 10;
 
 /// Pieces asked for and not here yet, over all folders of a connection. A note waits
 /// behind at most this many pieces of a large file. One file has at most as many that are
 /// not written yet, or a slow disk would leave the rest of the file waiting in memory.
+/// With 32 the 200 MB above take 3.1 s and not 6.2 s. But over 10 Mbit/s a note would wait
+/// 3.4 s and not 0.8 s, and notes come first.
 const PIECES_ON_THE_WAY: usize = 8;
 
 type Arrived = Option<(u32, Hash, Vec<u8>)>;

@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::Disk;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState};
+use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused, Want};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{
-    Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, TermId, Welcome,
+    Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, Problem, Refusal, Status,
+    TermId, Welcome,
 };
 use attnsync_sim::{MemDisk, SimClock, Storage, StorageConfig, block_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
@@ -56,6 +57,13 @@ impl ByHand {
         }
         let marker = Path::new("/notes/.attn/marker");
         disk.create_new(marker).await.expect("a marker");
+        let mut by_hand = Self::start(storage, disk, role).await;
+        by_hand.connect(buffer).await;
+        by_hand
+    }
+
+    /// The engine starts on what `disk` holds. Nothing is connected.
+    async fn start(storage: Storage, disk: MemDisk, role: RoleSpec) -> Self {
         let (tracker, ctx, clock) = (
             TaskTracker::new(),
             CancellationToken::new(),
@@ -85,25 +93,27 @@ impl ByHand {
         {
             events.changed().await.expect("the engine runs");
         }
-        let mut by_hand = Self {
+        Self {
             engine,
             storage,
             clock,
             stream: tokio::io::duplex(1).0,
             tracker,
             ctx,
-        };
-        by_hand.connect(buffer).await;
-        by_hand
+        }
     }
 
     /// Ends the connection, and starts another.
     async fn connect(&mut self, buffer: usize) {
+        self.connect_as(OTHER, buffer).await;
+    }
+
+    async fn connect_as(&mut self, peer: &'static str, buffer: usize) {
         let (stream, its_end) = tokio::io::duplex(buffer);
         self.stream = stream;
         let (serving, ctx) = (self.engine.clone(), self.ctx.clone());
         self.tracker
-            .spawn(async move { serving.serve(OTHER, Stream(its_end), &ctx).await });
+            .spawn(async move { serving.serve(peer, Stream(its_end), &ctx).await });
         // Both sides send the same one.
         let mut preamble = [0; PREAMBLE_BYTES];
         let heard = self.stream.read_exact(&mut preamble).await;
@@ -158,6 +168,59 @@ impl ByHand {
         }
     }
 
+    /// Answers the outpost's hello as a home without files.
+    async fn greets(&mut self) {
+        let Some(Frame::Hello(port, hello)) = self.hear().await else {
+            panic!("an outpost says hello first");
+        };
+        let port = port.turned();
+        let welcome = Welcome {
+            term: TermId("term".into()),
+            trusted: hello.agreed.is_some(),
+            ignores: ignores(),
+        };
+        let recent = Msg::RecentAnswer {
+            counter: 1,
+            accepted: Vec::new(),
+        };
+        self.say(&[
+            Frame::Welcome(port, welcome),
+            Frame::Folder(port, Msg::At { counter: 1 }),
+            Frame::Folder(port, recent),
+        ])
+        .await;
+    }
+
+    /// The home's state after it accepted offer `op`.
+    async fn accepts(&mut self, op: u64) -> u64 {
+        while let Some(frame) = self.hear().await {
+            if let Frame::Folder(
+                _,
+                Msg::Answer {
+                    op: o,
+                    counter,
+                    result,
+                },
+            ) = frame
+                && o == OpId(op)
+            {
+                assert_eq!(result, Ok(()), "offer {op}");
+                return counter;
+            }
+        }
+        panic!("no answer to offer {op}");
+    }
+
+    /// Waits for the outpost's next offer. Says where the answer goes.
+    async fn is_offered(&mut self) -> (Port, OpId) {
+        while let Some(frame) = self.hear().await {
+            if let Frame::Folder(port, Msg::Offer { op, .. }) = frame {
+                return (port.turned(), op);
+            }
+        }
+        panic!("the outpost has gone");
+    }
+
     fn offer(&self, port: u16, op: u64, path: &str, kind: Kind, size: u64) -> Frame {
         let new = Entry {
             path: RelPath::parse(path).expect("a path"),
@@ -183,6 +246,17 @@ impl ByHand {
         self.ctx.cancel();
         self.tracker.close();
         self.tracker.wait().await;
+    }
+
+    /// The program of an outpost dies now, and starts again.
+    async fn dies(self) -> Self {
+        // From here on, nothing it writes gets to the disk.
+        let storage = self.storage.clone();
+        let disk = storage.restart();
+        self.stop().await;
+        let mut again = Self::start(storage, disk, RoleSpec::OutpostOf(OTHER.into())).await;
+        again.connect(1 << 20).await;
+        again
     }
 }
 
@@ -277,6 +351,7 @@ fn a_slow_disk_makes_few_pieces_come_again() {
             home.say(&[home.offer(0, 1, "large", file.clone(), size)])
                 .await;
             let mut sent = 0;
+            let mut asked_again = false;
             while let Some(frame) = home.hear().await {
                 let Frame::Folder(port, Msg::Get { id, piece: n, .. }) = frame else {
                     continue;
@@ -284,6 +359,7 @@ fn a_slow_disk_makes_few_pieces_come_again() {
                 if sent_before == 0 {
                     let again = 150 - n;
                     assert!(again <= 8, "{again} pieces come again");
+                    asked_again = true;
                     break;
                 }
                 let bytes = piece(n);
@@ -300,6 +376,7 @@ fn a_slow_disk_makes_few_pieces_come_again() {
                     break;
                 }
             }
+            assert!(asked_again || sent_before > 0, "the home asks no more");
             home.connect(1 << 20).await;
         }
         home.stop().await;
@@ -335,13 +412,16 @@ fn the_connection_that_was_started_last_stays() {
             (own, home.engine.serve(OTHER, Stream(its_end), &home.ctx))
         };
         let (_one, older) = start();
-        let (_other, newer) = start();
+        let (mut newers_end, newer) = start();
         let mut newer = home.tracker.spawn(newer);
         let older = home.tracker.spawn(older);
         tokio::select! {
             ended = older => assert!(matches!(ended, Ok(Ended::Cancelled)), "{ended:?}"),
             ended = &mut newer => panic!("the newer one ended: {ended:?}"),
         }
+        let mut preamble = [0; PREAMBLE_BYTES];
+        let served = newers_end.read_exact(&mut preamble).await;
+        served.expect("the engine serves the newer one");
         home.stop().await;
     });
 }
@@ -388,26 +468,7 @@ fn an_outpost_that_cannot_send_takes_back_that_it_is_in_sync() {
     block_on(0, async {
         // The first frame is read, and then nothing more.
         let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1).await;
-        let Some(Frame::Hello(port, _)) = outpost.hear().await else {
-            panic!("an outpost says hello first");
-        };
-        let port = port.turned();
-        let welcome = Welcome {
-            term: TermId("term".into()),
-            trusted: false,
-            ignores: ignores(),
-        };
-        let recent = Msg::RecentAnswer {
-            counter: 1,
-            accepted: Vec::new(),
-        };
-        outpost
-            .say(&[
-                Frame::Welcome(port, welcome),
-                Frame::Folder(port, Msg::At { counter: 1 }),
-                Frame::Folder(port, recent),
-            ])
-            .await;
+        outpost.greets().await;
         let is_in_sync = |outpost: &ByHand| {
             let status = outpost.engine.status(FOLDER, OTHER).expect("the folder");
             status.state == SyncState::InSync
@@ -426,6 +487,349 @@ fn an_outpost_that_cannot_send_takes_back_that_it_is_in_sync() {
             .sleep_until(outpost.clock.instant() + Duration::from_secs(1))
             .await;
         assert!(!is_in_sync(&outpost), "nobody else has the note");
+        outpost.stop().await;
+    });
+}
+
+/// The home edited the file that an offer replaces. It says no without asking for any of
+/// the new content.
+#[test]
+fn a_refused_offer_is_not_fetched() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.say(&[hello(0)]).await;
+        assert!(home.hears(is_welcome).await);
+        let file = |n| Kind::File {
+            hash: Hash([n; 32]),
+            exec: false,
+        };
+        let mut offer = home.offer(0, 1, "video", file(1), 1 << 30);
+        if let Frame::Folder(
+            _,
+            Msg::Offer {
+                change: Change::Put { base, .. },
+                ..
+            },
+        ) = &mut offer
+        {
+            *base = Some(file(2));
+        }
+        home.say(&[offer]).await;
+        loop {
+            match home.hear().await.expect("the engine listens") {
+                Frame::Folder(_, Msg::Get { .. }) => panic!("the home asked for a piece"),
+                Frame::Folder(_, Msg::Answer { result, .. }) => {
+                    assert_eq!(result, Err(Refusal::Changed));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        home.stop().await;
+    });
+}
+
+/// A folder that this machine cannot read can hold anything. Whoever waits for a file in it
+/// hears that at once, also when no other machine is connected.
+#[test]
+fn a_wait_says_what_cannot_be_read_here() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.stream = tokio::io::duplex(1).0;
+        let shut = Path::new("/notes/shut");
+        home.storage.user_mkdir(shut).expect("a folder");
+        home.storage.user_set_mode(shut, 0).expect("a mode");
+        let path = RelPath::parse("shut/note.md").expect("a path");
+        let want = Want::Hash(Hash([7; 32]));
+        let answer = home.engine.wait_path(FOLDER, &path, want, &home.ctx).await;
+        let why = WaitRefused::Error("it cannot be read".into());
+        assert_eq!(answer, Some(Err(why)));
+        home.stop().await;
+    });
+}
+
+/// The disk of one outpost is full, so it cannot take the note. Another outpost brings the
+/// note to the home. Whoever waits there gets it, and hears of the full disk only once
+/// nobody can bring anything.
+#[test]
+fn what_one_outpost_cannot_do_is_no_answer_while_another_works() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let path = RelPath::parse("note.md").expect("a path");
+        let status = |status| Frame::Folder(Port::mine(0), Msg::Status(status));
+        let full = "the disk is full";
+        let problem = Problem {
+            path: Some(path.clone()),
+            what: full.into(),
+        };
+        home.say(&[hello(0), status(Status::busy(1, vec![problem]))])
+            .await;
+        assert!(home.hears(is_welcome).await);
+        let _full = std::mem::replace(&mut home.stream, tokio::io::duplex(1).0);
+        home.connect_as("another", 1 << 20).await;
+        home.say(&[hello(0), status(Status::busy(1, []))]).await;
+        assert!(home.hears(is_welcome).await);
+
+        let (engine, ctx) = (home.engine.clone(), home.ctx.clone());
+        let wait = |hash| {
+            let want = Want::Hash(hash);
+            let (engine, path, ctx) = (&engine, &path, &ctx);
+            async move { engine.wait_path(FOLDER, path, want, ctx).await }
+        };
+        let hash = Hash(*blake3::hash(b"").as_bytes());
+        let offer = home.offer(0, 1, "note.md", Kind::File { hash, exec: false }, 0);
+        let comes = async {
+            // The one who waits has looked by then.
+            let looked = home.clock.instant() + Duration::from_secs(1);
+            home.clock.sleep_until(looked).await;
+            home.say(&[offer]).await;
+            home.accepts(1).await
+        };
+        let (answer, at) = tokio::join!(wait(hash), comes);
+        assert_eq!(answer, Some(Ok(())));
+
+        home.say(&[status(Status::Idle { at })]).await;
+        let never = wait(Hash([7; 32])).await;
+        assert_eq!(never, Some(Err(WaitRefused::Error(full.into()))));
+        home.stop().await;
+    });
+}
+
+/// A program stops the engine while somebody waits, who gets an answer.
+#[test]
+fn nobody_waits_for_an_engine_that_has_stopped() {
+    block_on(0, async {
+        let home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let path = RelPath::parse("note.md").expect("a path");
+        let (engine, theirs) = (home.engine.clone(), CancellationToken::new());
+        let want = Want::Hash(Hash([7; 32]));
+        let wait = engine.wait_path(FOLDER, &path, want, &theirs);
+        let (answer, ()) = tokio::join!(wait, home.stop());
+        let why = WaitRefused::Error("the engine has stopped".into());
+        assert_eq!(answer, Some(Err(why)));
+    });
+}
+
+/// A program drops the connection instead of cancelling it, and starts another one. The
+/// tasks of the old one end first, or they would take the new one for theirs, and the
+/// outpost would look disconnected from then on.
+#[test]
+fn a_dropped_connection_ends_before_the_next_one_begins() {
+    newest_first(async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        let mut events = outpost.engine.events();
+        // The order of the tasks differs from one round to the next.
+        for round in 0..20 {
+            let [(own, first), (next, second)] = [0, 1].map(|_| tokio::io::duplex(1 << 20));
+            let (engine, ctx) = (outpost.engine.clone(), outpost.ctx.clone());
+            let dropped = CancellationToken::new();
+            let is_dropped = dropped.clone();
+            outpost.tracker.spawn(async move {
+                tokio::select! {
+                    _ = engine.serve(OTHER, Stream(first), &ctx) => {}
+                    () = is_dropped.cancelled() => {}
+                }
+                engine.serve(OTHER, Stream(second), &ctx).await;
+            });
+            for mut stream in [own, next] {
+                // As with a socket, what the engine writes wakes nobody here. So its own
+                // tasks run in their own order.
+                let later = outpost.clock.instant() + Duration::from_millis(50);
+                outpost.clock.sleep_until(later).await;
+                let mut preamble = [0; PREAMBLE_BYTES];
+                stream.read_exact(&mut preamble).await.expect("a preamble");
+                stream
+                    .write_all(&preamble)
+                    .await
+                    .expect("the engine listens");
+                outpost.stream = stream;
+                outpost.greets().await;
+                let until = outpost.clock.instant() + Duration::from_secs(10);
+                while outpost
+                    .engine
+                    .status(FOLDER, OTHER)
+                    .expect("the folder")
+                    .state
+                    != SyncState::InSync
+                {
+                    tokio::select! {
+                        news = events.changed() => news.expect("the engine runs"),
+                        () = outpost.clock.sleep_until(until) => panic!("round {round}: not in sync"),
+                    }
+                }
+                dropped.cancel();
+            }
+        }
+        outpost.stop().await;
+    });
+}
+
+/// Someone at an outpost settles a conflict: they put the text of the conflict copy back into
+/// the note and leave the copy there. Whoever waits for the note at the home hears of no
+/// conflict while the edit is on its way. If it does not come, they do, and also if the copy
+/// comes while they wait.
+#[test]
+fn an_older_conflict_copy_is_no_answer_while_an_edit_is_on_its_way() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let note = Path::new("/notes/note.md");
+        home.storage
+            .user_write(note, b"the home's", true)
+            .expect("an edit");
+        home.say(&[hello(0)]).await;
+        assert!(home.hears(is_welcome).await);
+        let [path, copy] = ["note.md", "note.sync-conflict-other-12345678.md"]
+            .map(|p| RelPath::parse(p).expect("a path"));
+        let [homes, mine] = [&b"the home's"[..], b""].map(|b| Hash(*blake3::hash(b).as_bytes()));
+        let file = |hash| Kind::File { hash, exec: false };
+        let (engine, ctx) = (home.engine.clone(), home.ctx.clone());
+        let wait = |hash| {
+            let (engine, ctx, path) = (engine.clone(), ctx.clone(), path.clone());
+            async move {
+                let answer = engine
+                    .wait_path(FOLDER, &path, Want::Hash(hash), &ctx)
+                    .await;
+                answer.expect("the folder")
+            }
+        };
+        assert_eq!(wait(homes).await, Ok(()));
+        let status = |status| Frame::Folder(Port::mine(0), Msg::Status(status));
+        let put = |home: &ByHand, op, path: &str, base, original| {
+            let mut frame = home.offer(0, op, path, file(mine), 0);
+            if let Frame::Folder(
+                _,
+                Msg::Offer {
+                    change:
+                        Change::Put {
+                            base: b,
+                            original: o,
+                            ..
+                        },
+                    ..
+                },
+            ) = &mut frame
+            {
+                (*b, *o) = (base, original);
+            }
+            frame
+        };
+        let conflict = Err(WaitRefused::Conflict { copy: copy.clone() });
+
+        // The copy comes while someone waits.
+        let the_copy = put(&home, 1, copy.as_str(), None, Some(path.clone()));
+        let comes = async {
+            // The one who waits has looked by then.
+            let looked = home.clock.instant() + Duration::from_secs(1);
+            home.clock.sleep_until(looked).await;
+            home.say(&[status(Status::busy(1, [])), the_copy]).await;
+            home.accepts(1).await
+        };
+        let (answer, at) = tokio::join!(wait(mine), comes);
+        assert_eq!(answer, conflict, "the copy came");
+
+        // It is there, and nothing more comes.
+        home.say(&[status(Status::Idle { at })]).await;
+        assert_eq!(wait(mine).await, conflict, "both are in sync");
+
+        // It is there, and an edit is on its way.
+        home.say(&[status(Status::busy(1, []))]).await;
+        let mut events = home.engine.events();
+        while home.engine.status(FOLDER, OTHER).expect("the folder").state == SyncState::InSync {
+            events.changed().await.expect("the engine runs");
+        }
+        let the_edit = put(&home, 2, "note.md", Some(file(homes)), None);
+        let comes = async {
+            home.say(&[the_edit]).await;
+            home.accepts(2).await
+        };
+        let (answer, _) = tokio::join!(wait(mine), comes);
+        assert_eq!(answer, Ok(()), "the edit came");
+        home.stop().await;
+    });
+}
+
+/// An outpost comes back with its list of what both had. The home may trust it only if it is
+/// about this very table and about a time that this table has seen. An older list would let
+/// old files replace newer ones.
+#[test]
+fn the_home_trusts_only_a_list_about_its_own_table() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.say(&[hello(0)]).await;
+        let Some(Frame::Welcome(_, Welcome { term, trusted, .. })) = home.hear().await else {
+            panic!("a home answers a hello first");
+        };
+        assert!(!trusted, "there is no list");
+        let lost = TermId("a table that is gone".into());
+        for (agreed, is_right) in [
+            ((term.clone(), 0), true),
+            ((term, 1 << 40), false),
+            ((lost, 0), false),
+        ] {
+            home.connect(1 << 20).await;
+            let mut hello = hello(0);
+            if let Frame::Hello(_, hello) = &mut hello {
+                hello.agreed = Some(agreed.clone());
+            }
+            home.say(&[hello]).await;
+            let Some(Frame::Welcome(_, welcome)) = home.hear().await else {
+                panic!("a home answers a hello first");
+            };
+            assert_eq!(welcome.trusted, is_right, "{agreed:?}");
+        }
+        home.stop().await;
+    });
+}
+
+/// The home could not take a note, and the outpost waits longer and longer before it tries
+/// again. Then someone edits the note. The new text does not have to wait.
+#[test]
+fn an_edit_does_not_wait_for_what_failed_before() {
+    block_on(0, async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        outpost.greets().await;
+        let note = Path::new("/notes/note.md");
+        let write = |outpost: &ByHand, text: &[u8]| {
+            let written = outpost.storage.user_write(note, text, true);
+            written.expect("an edit");
+        };
+        write(&outpost, b"a note");
+        // The next try would come after 32 s.
+        for _ in 0..6 {
+            let (port, op) = outpost.is_offered().await;
+            let result = Err(Refusal::Failed("no".into()));
+            let answer = Msg::Answer {
+                op,
+                counter: 1,
+                result,
+            };
+            outpost.say(&[Frame::Folder(port, answer)]).await;
+        }
+        let wait = outpost.clock.instant() + Duration::from_secs(1);
+        outpost.clock.sleep_until(wait).await;
+        write(&outpost, b"another text");
+        let is_offer = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Offer { .. }));
+        assert!(outpost.hears(is_offer).await, "the edit waits");
+        outpost.stop().await;
+    });
+}
+
+/// The program dies just after an offer has left. The home may have accepted it, so the
+/// outpost asks about it when it is back. Without that, the next edit would become a
+/// conflict copy.
+#[test]
+fn an_outpost_that_dies_still_knows_what_it_offered() {
+    block_on(0, async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        outpost.greets().await;
+        let note = Path::new("/notes/note.md");
+        let written = outpost.storage.user_write(note, b"a note", true);
+        written.expect("an edit");
+        let (_, op) = outpost.is_offered().await;
+        let mut outpost = outpost.dies().await;
+        outpost.greets().await;
+        let asks = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Recent { ops }) if ops.contains(&op));
+        assert!(outpost.hears(asks).await, "it has forgotten {op:?}");
         outpost.stop().await;
     });
 }

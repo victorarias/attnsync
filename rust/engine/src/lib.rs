@@ -26,7 +26,7 @@ use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
 use attnsync_store::Role;
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -34,7 +34,8 @@ use tokio_util::task::TaskTracker;
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
 
-/// When a connection counts as dead.
+/// When a connection counts as dead. A judgment, not a measurement: three pings in a row
+/// have to get lost, and a person who looks after a minute sees the truth.
 pub const TIMING: Timing = Timing {
     ping_every: Duration::from_secs(20),
     deadline: Duration::from_secs(60),
@@ -204,9 +205,10 @@ impl<D: Disk, C: Clock> Engine<D, C> {
     }
 
     /// Carries all folders shared with `peer` over `link`, until it ends or `ctx` does. A
-    /// newer connection to the same peer ends this one. Cancel `ctx` to stop it: a
-    /// future that is only dropped leaves its tasks to end by themselves. The order of
-    /// these calls says which connection is newer, not when each future first runs.
+    /// newer connection to the same peer ends this one, and begins once all tasks of this one
+    /// are gone. Cancel `ctx` to stop it, or drop the future: its tasks then end by
+    /// themselves. The order of these calls says which connection is newer, not when each
+    /// future first runs.
     pub fn serve<L: Link>(
         &self,
         peer: &str,
@@ -223,9 +225,11 @@ impl<D: Disk, C: Clock> Engine<D, C> {
 
     async fn carry<L: Link>(&self, peer: &str, link: L, turn: Turn) -> Ended {
         let shared = &self.0;
-        let Some((ctx, _held)) = turn.wait().await else {
+        let Some((ctx, held)) = turn.wait().await else {
             return Ended::Cancelled;
         };
+        // The tasks hold the seat too. They can outlive this future.
+        let held = Arc::new(held);
         let _ends_with_this = ctx.clone().drop_guard();
         let (out, outgoing) = outbox();
         let conn = Arc::new(Conn::new(peer.to_owned(), out, ctx.clone()));
@@ -236,12 +240,16 @@ impl<D: Disk, C: Clock> Engine<D, C> {
                 let (folder, conn) = (folder.clone(), conn.clone());
                 let calls =
                     outpost::keep_calling(folder, conn, shared.clock.clone(), heard.clone());
-                sessions.push(shared.tracker.spawn(calls));
+                let held = held.clone();
+                sessions.push(shared.tracker.spawn(async move {
+                    let _held = held;
+                    calls.await;
+                }));
             }
         }
         let on_frame = |frame| match frame {
             Frame::Hello(port, hello) => {
-                sessions.push(self.welcome(&conn, &heard, port.turned(), hello)?);
+                sessions.push(self.welcome(&conn, &heard, port.turned(), hello, held.clone())?);
                 Ok(())
             }
             frame => conn.take(frame),
@@ -273,6 +281,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
         heard: &Heard,
         port: Port,
         hello: Hello,
+        held: Arc<OwnedMutexGuard<()>>,
     ) -> Result<JoinHandle<()>, String> {
         let inbox = Arc::new(home::Inbox::default());
         let gets = Arc::default();
@@ -306,6 +315,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             open_port.close(end).await;
         };
         Ok(self.0.tracker.spawn(async move {
+            let _held = held;
             tokio::select! {
                 biased;
                 () = ctx.cancelled() => {}

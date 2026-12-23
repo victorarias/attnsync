@@ -37,7 +37,7 @@ use std::time::SystemTime;
 
 pub use folder::{
     ACCEPTED_KEEP_LAST, FolderConfig, FolderError, FolderStatus, LocalFolder, OtherFolder,
-    ScanCurrent,
+    ScanCurrent, Unnoticed,
 };
 pub use ignore::{IgnoreList, IgnoreRule};
 pub use real::{RealDisk, RealFile, RealWatch};

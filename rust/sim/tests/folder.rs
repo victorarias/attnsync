@@ -715,7 +715,7 @@ fn a_table_is_not_current_while_an_apply_is_ahead_of_it() {
     });
 }
 
-/// A watcher can miss a change without knowing it. The hourly scan finds it.
+/// A watcher can miss a change without knowing it. The hourly scan finds it, and says so.
 #[test]
 fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
     block_on(9, async {
@@ -733,11 +733,17 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
             .unwrap();
         m.write("a.md", b"missed");
         let written = m.clock.instant();
-        status
+        let now = status
             .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 2, .. }))
             .await
-            .unwrap();
-        assert!(m.clock.instant() - written < Duration::from_secs(3_601));
+            .unwrap()
+            .clone();
+        // An hour, and the time that the watcher gets to say something.
+        assert!(m.clock.instant() - written < Duration::from_secs(3_606));
+        let FolderStatus::Running { unnoticed, .. } = now else {
+            panic!("the folder has stopped");
+        };
+        assert_eq!(unnoticed.expect("an audit error").paths, [path("a.md")]);
         assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         folder.close().await.unwrap();
         m.all_tasks_end().await;

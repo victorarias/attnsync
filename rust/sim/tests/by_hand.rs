@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::Disk;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused, Want};
+use attnsync_engine::{
+    AuditFound, Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused, Want,
+};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{
     Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, Problem, Refusal, Status,
@@ -242,6 +244,62 @@ impl ByHand {
         )
     }
 
+    /// Says nothing for so long, but that it is still there.
+    async fn is_quiet_for(&mut self, time: Duration) {
+        let until = self.clock.instant() + time;
+        while self.clock.instant() < until {
+            let ping = self.stream.write_all(&[0; 4]).await;
+            ping.expect("the engine listens");
+            let next = self.clock.instant() + Duration::from_secs(1);
+            self.clock.sleep_until(next).await;
+        }
+    }
+
+    /// Whether the engine shows people that an audit found a difference, and that it is in
+    /// sync. It never shows both.
+    fn shows(&self) -> (bool, bool) {
+        let status = self.engine.status(FOLDER, OTHER).expect("the folder");
+        let mut audits = status.audits.iter();
+        (
+            audits.any(|a| a.what == AuditFound::Differs),
+            status.state == SyncState::InSync,
+        )
+    }
+
+    /// Asks the outpost whether it has the home's state `counter`.
+    async fn asks(&mut self, port: Port, counter: u64, digest: Hash) -> Option<bool> {
+        self.say(&[Frame::Folder(port, Msg::Audit { counter, digest })])
+            .await;
+        while let Some(frame) = self.hear().await {
+            assert!(!is_change(&frame), "it repairs something: {frame:?}");
+            if let Frame::Folder(_, Msg::AuditResult { counter: c, same }) = frame {
+                assert_eq!(c, counter);
+                return same;
+            }
+        }
+        panic!("the outpost has gone");
+    }
+
+    /// An outpost's hello, and that it has all that the home has. Waits for the audit.
+    async fn is_audited(&mut self, port: u16) -> u64 {
+        self.say(&[
+            hello(port),
+            Frame::Folder(Port::mine(port), Msg::Recent { ops: Vec::new() }),
+        ])
+        .await;
+        while let Some(frame) = self.hear().await {
+            match frame {
+                Frame::Folder(_, Msg::At { counter }) => {
+                    let idle = Msg::Status(Status::Idle { at: counter });
+                    self.say(&[Frame::Folder(Port::mine(port), idle)]).await;
+                }
+                Frame::Folder(_, Msg::Audit { counter, .. }) => return counter,
+                _ => {}
+            }
+        }
+        panic!("the home has gone");
+    }
+
     async fn stop(self) {
         self.ctx.cancel();
         self.tracker.close();
@@ -279,6 +337,16 @@ fn hello(port: u16) -> Frame {
 
 fn closed(port: u16) -> Frame {
     Frame::Closed(Port::mine(port), "it opens again".into())
+}
+
+fn is_change(frame: &Frame) -> bool {
+    let Frame::Folder(_, msg) = frame else {
+        return false;
+    };
+    matches!(
+        msg,
+        Msg::Changes { .. } | Msg::Offer { .. } | Msg::Get { .. }
+    )
 }
 
 fn is_welcome(frame: &Frame) -> bool {
@@ -852,5 +920,60 @@ fn an_outpost_that_wakes_up_does_not_say_what_was_true_before() {
         outpost.clock.jump(600_000);
         assert_eq!(state(&outpost), SyncState::Away);
         outpost.stop().await;
+    });
+}
+
+/// The home says what it has, and this outpost has something else, though it had nothing
+/// left to do. Both say so, nothing is repaired, and the next audit that agrees ends it.
+#[test]
+fn an_outpost_that_has_something_else_says_so() {
+    block_on(0, async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        outpost.greets().await;
+        let idle =
+            |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Status(Status::Idle { .. })));
+        assert!(outpost.hears(idle).await);
+        assert_eq!(outpost.shows(), (false, true));
+        let nothing = Hash(*blake3::hash(b"").as_bytes());
+        let port = Port::mine(0).turned();
+        assert_eq!(outpost.asks(port, 1, Hash([7; 32])).await, Some(false));
+        assert_eq!(outpost.shows(), (true, false));
+        assert_eq!(outpost.asks(port, 1, nothing).await, Some(true));
+        assert_eq!(outpost.shows(), (false, true));
+        // The home has gone on. What it asked about is not there to compare any more.
+        outpost
+            .say(&[Frame::Folder(port, Msg::At { counter: 2 })])
+            .await;
+        assert_eq!(outpost.asks(port, 1, nothing).await, None);
+        assert!(outpost.hears(idle).await);
+        assert_eq!(outpost.shows(), (false, true));
+        outpost.stop().await;
+    });
+}
+
+/// The same on the home. Its error outlives the connection, and it asks every hour.
+#[test]
+fn a_home_shows_that_an_outpost_has_something_else() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let answer = |port, counter, same| {
+            let same = Some(same);
+            Frame::Folder(Port::mine(port), Msg::AuditResult { counter, same })
+        };
+        let asks = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Audit { .. }));
+        let counter = home.is_audited(0).await;
+        assert_eq!(home.shows(), (false, true));
+        home.say(&[answer(0, counter, false)]).await;
+        assert!(!home.hears(is_change).await, "it repairs something");
+        assert_eq!(home.shows(), (true, false));
+        home.connect(1 << 20).await;
+        let counter = home.is_audited(1).await;
+        assert_eq!(home.shows(), (true, false));
+        home.say(&[answer(1, counter, true)]).await;
+        assert!(!home.hears(asks).await, "it asks again at once");
+        assert_eq!(home.shows(), (false, true));
+        home.is_quiet_for(Duration::from_secs(60 * 60)).await;
+        assert!(home.hears(asks).await, "it does not ask again");
+        home.stop().await;
     });
 }

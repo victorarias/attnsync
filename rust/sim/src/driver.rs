@@ -52,6 +52,12 @@ const QUIET: Duration = Duration::from_secs(65);
 /// engine that needs no person is done long before.
 const RESOLVE_NAMES_EVERY: Duration = Duration::from_secs(10);
 
+/// How often an engine looks at everything, whatever its watcher says.
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// Most runs go on for longer than this, in milliseconds of simulated time.
+const LONG_RUN_MS: u64 = 60_000;
+
 /// How long, in simulated time, an engine's tasks get to end once it is told
 /// to stop. A task still running then has leaked. Receipt: the real engine takes 47 ms
 /// at most in 5,320 runs (2026-12-23).
@@ -120,6 +126,12 @@ pub trait System: 'static {
         Vec::new()
     }
 
+    /// What its last audits found, each as one text.
+    fn audits(node: &Self::Node) -> Vec<String> {
+        let _ = node;
+        Vec::new()
+    }
+
     /// The folder with the engine's table, if it keeps one.
     const DATA: Option<&'static str> = None;
 
@@ -151,6 +163,8 @@ pub struct Plan {
     pub crashes: bool,
     /// Cut connections. With `everyone`, outposts also stay away for a while.
     pub cuts: bool,
+    /// The first hourly scan of each engine comes while people work.
+    pub hour: bool,
     /// Links that go silent, for an engine that notices it within this time.
     /// Used with `everyone`.
     pub silence: Option<Duration>,
@@ -185,6 +199,7 @@ impl Default for Plan {
             case_renames: false,
             crashes: true,
             cuts: true,
+            hour: false,
             silence: None,
             sleeps: false,
             table_losses: false,
@@ -231,6 +246,8 @@ pub enum Kind {
     Leftover,
     /// An engine says something new and did not tell people to look.
     OldAnswer,
+    /// An audit found something wrong, and nothing was.
+    FalseAudit,
     /// A task outlived the engine that started it.
     TaskLeak,
 }
@@ -252,6 +269,7 @@ impl fmt::Display for Kind {
             Kind::FalseTable => "false table",
             Kind::Leftover => "leftover",
             Kind::OldAnswer => "old answer",
+            Kind::FalseAudit => "false audit error",
             Kind::TaskLeak => "task leak",
         })
     }
@@ -269,6 +287,9 @@ pub struct Failure {
 pub enum Step {
     /// A person does this, if it is possible there.
     Person(MachineId, Act),
+    /// The same, and the system tells the engine nothing of it. Until the hourly scan the
+    /// engines may say "in sync" when it is not true.
+    Unnoticed(MachineId, Act),
     /// Milliseconds pass.
     Wait(u64),
     /// The outpost's connection breaks once one end has sent this many more bytes. The
@@ -313,6 +334,8 @@ pub struct Outcome {
     pub tables: Vec<Tables>,
     /// What the home said at the end about each outpost, the first one first.
     pub errors: Vec<Vec<String>>,
+    /// What the last audits of each machine had found at the end.
+    pub audits: Vec<Vec<String>>,
     /// How many contents the engine took out of each machine's folder, for good or for
     /// a moment.
     pub taken: Vec<usize>,
@@ -527,6 +550,8 @@ struct Sim<'p, S: System> {
     /// last told to look. And since when it says something else.
     seen: Vec<Option<(u64, String)>>,
     seen_old: Vec<Option<Instant>>,
+    /// When something last changed that no engine was told of.
+    unnoticed_at: Option<Instant>,
     ledger: Ledger,
     history: History,
     handling: Handling,
@@ -585,6 +610,7 @@ impl<'p, S: System> Sim<'p, S> {
             unserved: vec![None; slots.len()],
             seen: vec![None; slots.len()],
             seen_old: vec![None; slots.len()],
+            unnoticed_at: None,
             history: History::new(slots.len()),
             handling: Handling::new(slots.len()),
             acted_at: now(),
@@ -640,6 +666,11 @@ impl<'p, S: System> Sim<'p, S> {
         if self.plan.everyone {
             self.share_what_all_have().await;
         }
+        if self.plan.hour {
+            // Its own numbers, so that the rest of the run is the one of the other plans.
+            let left = Duration::from_millis(Rng::new(!self.seed).below(LONG_RUN_MS));
+            sleep((HOUR - left).saturating_sub(now() - self.home_up)).await;
+        }
         for step in 0..self.plan.steps {
             self.step = step;
             self.recover().await;
@@ -661,6 +692,12 @@ impl<'p, S: System> Sim<'p, S> {
             match step {
                 Step::Person(m, act) => {
                     self.person(*m, |storage| act.run(storage, Path::new(FOLDER)));
+                }
+                Step::Unnoticed(m, act) => {
+                    self.unnoticed_at = Some(now());
+                    self.person(*m, |storage| {
+                        storage.without_a_report(|storage| act.run(storage, Path::new(FOLDER)))
+                    });
                 }
                 Step::Wait(ms) => self.wait(*ms, CONVERGE_POLL).await,
                 Step::Cut {
@@ -732,6 +769,7 @@ impl<'p, S: System> Sim<'p, S> {
             home.map_or_else(Vec::new, |home| S::errors(&home.node, o))
         };
         let errors = (1..self.slots.len()).map(errors).collect();
+        let audits = (0..self.slots.len()).map(|m| self.audits(m)).collect();
         if self.all_agree() {
             // An outpost's last word is what lets the home delete what it kept for it.
             self.pass(CONVERGE_POLL, CONVERGE_POLL).await;
@@ -771,6 +809,7 @@ impl<'p, S: System> Sim<'p, S> {
             home: self.tree(HOME),
             tables: self.tables.clone(),
             errors,
+            audits,
             taken: (0..self.slots.len())
                 .map(|m| self.handling.taken(m))
                 .collect(),
@@ -787,6 +826,11 @@ impl<'p, S: System> Sim<'p, S> {
             return None;
         }
         slot.running.as_ref()
+    }
+
+    fn audits(&self, m: MachineId) -> Vec<String> {
+        let running = self.alive(m);
+        running.map_or_else(Vec::new, |running| S::audits(&running.node))
     }
 
     /// Everyone holds the same, and nobody edits anything. So no engine has a reason to
@@ -986,14 +1030,21 @@ impl<'p, S: System> Sim<'p, S> {
     }
 
     /// What a person replaced on a machine just before it lost its table can have been on
-    /// its way to the others. It comes back once it arrives.
+    /// its way to the others. It comes back once it arrives. The same is true if the person
+    /// replaced it just after: the machine no longer knows that it had sent it.
     fn excuse_what_was_on_its_way(&mut self, m: MachineId) {
         if self.lost_at.is_empty() {
             return;
         }
+        let before_loss =
+            |(step, by): (usize, MachineId)| self.lost_at.get(&by).is_some_and(|lost| step < *lost);
         for v in values(self.changes.tree(m)) {
-            let by = self.ledger.replaced_by(&v);
-            if by.is_some_and(|(step, by)| self.lost_at.get(&by).is_some_and(|lost| step < *lost)) {
+            let Some(replaced) = self.ledger.replaced_by(&v) else {
+                continue;
+            };
+            let made = self.ledger.made_by(&v);
+            let made_there = made.filter(|(_, by)| *by == replaced.1);
+            if before_loss(replaced) || made_there.is_some_and(before_loss) {
                 self.ledger.excuse(&v);
             }
         }
@@ -1394,6 +1445,14 @@ impl<'p, S: System> Sim<'p, S> {
             }
         }
         self.check_answers();
+        if let Some(at) = self.unnoticed_at {
+            // No engine can know of it before its next hourly scan.
+            if now() < at + HOUR + self.plan.converge_within {
+                return;
+            }
+        } else if let Some(found) = (0..self.slots.len()).flat_map(|m| self.audits(m)).next() {
+            self.fail(Kind::FalseAudit, found);
+        }
         let Some(home) = self.alive(HOME) else { return };
         let mut false_claims: Vec<String> = (1..self.slots.len())
             .filter(|o| S::in_sync(&home.node, *o))

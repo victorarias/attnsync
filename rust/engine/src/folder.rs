@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
@@ -20,7 +20,10 @@ use tokio_util::task::TaskTracker;
 use crate::conn::Seat;
 use crate::convert::rel_path;
 use crate::open::{Backoff, Open, Row, View};
-use crate::{ConflictCopy, FolderSpec, FolderState, RoleSpec, SyncState, WaitRefused, Want};
+use crate::{
+    AuditError, AuditFound, ConflictCopy, FolderSpec, FolderState, RoleSpec, SyncState,
+    WaitRefused, Want,
+};
 
 pub struct Folder<D: Disk, C: Clock> {
     pub spec: FolderSpec,
@@ -34,6 +37,9 @@ pub struct Folder<D: Disk, C: Clock> {
     seats: Mutex<BTreeMap<String, Arc<Seat>>>,
     /// Why the home does not serve it, on an outpost.
     trouble: Mutex<Option<String>>,
+    /// By peer: since when audits find that it differs, if the last one did. It outlives the
+    /// connection.
+    differs: Mutex<BTreeMap<String, SystemTime>>,
     events: watch::Sender<u64>,
     deadline: Duration,
 }
@@ -85,6 +91,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             peers: Mutex::default(),
             seats: Mutex::default(),
             trouble: Mutex::default(),
+            differs: Mutex::default(),
             events,
             deadline,
         }
@@ -146,6 +153,20 @@ impl<D: Disk, C: Clock> Folder<D, C> {
 
     pub fn set_trouble(&self, why: Option<String>) {
         *self.trouble.lock().expect("trouble lock") = why;
+        self.changed();
+    }
+
+    /// An audit found that the peer has the same, or that it has not.
+    pub fn audited(&self, peer: &str, same: bool) {
+        let mut differs = self.differs.lock().expect("differs lock");
+        if same {
+            differs.remove(peer);
+        } else {
+            // An audit that finds it again is no news.
+            let now = self.clock.now();
+            differs.entry(peer.to_owned()).or_insert(now);
+        }
+        drop(differs);
         self.changed();
     }
 
@@ -342,10 +363,16 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     /// Needs no wait and no disk.
     pub fn state(&self, peer: &str) -> FolderState {
         let mut errors = Vec::new();
+        let mut audits = Vec::new();
         let mut state = SyncState::Away;
         let open = self.opened();
         let at = match &open {
-            Ok(open) => self_state(&open.folder.status().borrow(), &mut errors),
+            Ok(open) => {
+                let status = open.folder.status();
+                let status = status.borrow();
+                audits.extend(unnoticed(&status));
+                self_state(&status, &mut errors)
+            }
             Err(why) => {
                 errors.push(problem(None, why));
                 None
@@ -354,6 +381,16 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         if let Some(why) = &*self.trouble.lock().expect("trouble lock") {
             errors.push(problem(None, why));
         }
+        let differs = self
+            .differs
+            .lock()
+            .expect("differs lock")
+            .get(peer)
+            .copied();
+        audits.extend(differs.map(|found_at| AuditError {
+            found_at,
+            what: AuditFound::Differs,
+        }));
         if let Some(peer) = self.lock_peers().get(peer)
             && peer.heard.silence(&self.clock) < self.deadline
         {
@@ -361,7 +398,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             match &*peer.status.borrow() {
                 Some(Status::Idle { at: said }) => {
                     let is_home = self.spec.role == RoleSpec::Home;
-                    if errors.is_empty() && (!is_home || at == Some(*said)) {
+                    let is_equal = !is_home || at == Some(*said);
+                    if errors.is_empty() && differs.is_none() && is_equal {
                         state = SyncState::InSync;
                     }
                 }
@@ -372,7 +410,11 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 None => {}
             }
         }
-        FolderState { state, errors }
+        FolderState {
+            state,
+            errors,
+            audits,
+        }
     }
 }
 
@@ -465,6 +507,16 @@ pub fn self_state(status: &FolderStatus, errors: &mut Vec<Problem>) -> Option<u6
             current.then_some(*counter)
         }
     }
+}
+
+fn unnoticed(status: &FolderStatus) -> Option<AuditError> {
+    let FolderStatus::Running { unnoticed, .. } = status else {
+        return None;
+    };
+    unnoticed.as_ref().map(|found| AuditError {
+        found_at: found.found_at,
+        what: AuditFound::Unnoticed(found.paths.iter().map(rel_path).collect()),
+    })
 }
 
 fn name_problem(error: &NameError) -> Problem {

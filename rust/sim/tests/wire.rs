@@ -183,6 +183,9 @@ fn msg() -> impl Strategy<Value = Msg> {
             piece
         }),
         id().prop_map(|id| Msg::NotThere { id }),
+        (any::<u64>(), hash()).prop_map(|(counter, digest)| Msg::Audit { counter, digest }),
+        (any::<u64>(), any::<Option<bool>>())
+            .prop_map(|(counter, same)| Msg::AuditResult { counter, same }),
     ]
 }
 
@@ -378,6 +381,14 @@ fn every_frame_looks_as_it_did_in_this_version() {
             bytes: b"xyz".to_vec(),
         },
         Msg::NotThere { id },
+        Msg::Audit {
+            counter: 9,
+            digest: hash,
+        },
+        Msg::AuditResult {
+            counter: 9,
+            same: Some(true),
+        },
     ];
     let mut frames = vec![
         Frame::Hello(
@@ -431,6 +442,8 @@ fn every_frame_looks_as_it_did_in_this_version() {
         "2800000003000107070161abababababababababababababababababababababababababababababababab01",
         "2a000000030001080701abababababababababababababababababababababababababababababababab0378797a",
         "050000000300010907",
+        "250000000300010a09abababababababababababababababababababababababababababababababab",
+        "070000000300010b090101",
     ];
     assert_eq!(looks, looked);
 }

@@ -10,7 +10,10 @@ use std::path::PathBuf;
 
 use attnsync_clock::{Random, RealClock};
 use attnsync_disk::{IgnoreRule, RealDisk};
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused, Want};
+use attnsync_engine::{
+    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused,
+    Want,
+};
 use attnsync_kernel::{Hash, MachineTag, RelPath};
 use attnsync_link::Link;
 use serde::Deserialize;
@@ -131,6 +134,38 @@ fn inherited_stream() -> Option<std::os::unix::net::UnixStream> {
     is_socket.then(|| unsafe { std::os::unix::net::UnixStream::from_raw_fd(STREAM_FD) })
 }
 
+/// Writes a line for each audit error that is not in `told`. Returns those there are now.
+fn tell_audits(
+    engine: &Engine<RealDisk, RealClock>,
+    folders: &[String],
+    peer: &str,
+    told: &[(String, AuditError)],
+) -> Vec<(String, AuditError)> {
+    let mut now = Vec::new();
+    for folder in folders {
+        let audits = engine.status(folder, peer).map(|s| s.audits);
+        let audits = audits.unwrap_or_default().into_iter();
+        now.extend(audits.map(|error| (folder.clone(), error)));
+    }
+    for (folder, error) in now.iter().filter(|error| !told.contains(error)) {
+        let mut line = audit_line(error);
+        line["kind"] = "audit_failed".into();
+        line["folder"] = folder.as_str().into();
+        emit(&line);
+    }
+    now
+}
+
+fn audit_line(error: &AuditError) -> Value {
+    match &error.what {
+        AuditFound::Unnoticed(paths) => {
+            let paths: Vec<&str> = paths.iter().map(RelPath::as_str).collect();
+            json!({"what": "unnoticed", "paths": paths})
+        }
+        AuditFound::Differs => json!({"what": "differs", "paths": []}),
+    }
+}
+
 fn emit(line: &Value) {
     // If nobody reads any more, stdin ends too, and with it this program.
     let _ = writeln!(std::io::stdout().lock(), "{line}");
@@ -167,6 +202,9 @@ async fn run(
         Role::Outpost => RoleSpec::OutpostOf(config.peer_device_id.clone()),
     };
     let folders = [config.folder].into_iter().chain(config.more_folders);
+    let folders: Vec<Folder> = folders.collect();
+    let ids: Vec<String> = folders.iter().map(|f| f.folder_id.clone()).collect();
+    let folders = folders.into_iter();
     let folders = folders.map(|folder| FolderSpec {
         id: folder.folder_id,
         root: folder.folder_path,
@@ -196,8 +234,11 @@ async fn run(
     );
     let mut events = engine.events();
     let ended = ctx.clone();
+    let (about, other) = (engine.clone(), config.peer_device_id.clone());
     tracker.spawn(async move {
+        let mut told = Vec::new();
         while let Some(Ok(())) = ended.run_until_cancelled(events.changed()).await {
+            told = tell_audits(&about, &ids, &other, &told);
             emit(&json!({"kind": "event", "type": "StateChanged", "folder": ""}));
         }
     });
@@ -294,6 +335,7 @@ impl Peer {
             "need_items": left,
             "error": of_folder.first().map(|e| &e.what),
             "errors": of_files,
+            "audits": now.audits.iter().map(audit_line).collect::<Vec<_>>(),
         });
         reply.insert("snapshot".into(), snapshot);
         Ok(())

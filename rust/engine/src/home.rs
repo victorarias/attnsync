@@ -18,6 +18,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
+use crate::audit::{AUDIT_EVERY, digest};
 use crate::conn::{Conn, End, Mailbox, Said};
 use crate::convert::{entry_kind, nfc_path};
 use crate::folder::Folder;
@@ -34,6 +35,14 @@ pub const OFFERS: usize = attnsync_disk::ACCEPTED_KEEP_LAST;
 pub struct Inbox {
     asks: Mailbox<Asks>,
     status: watch::Sender<Option<Status>>,
+    audit: Mailbox<Audit>,
+}
+
+#[derive(Default)]
+struct Audit {
+    /// The state that the outpost was asked about.
+    asked: Option<u64>,
+    result: Option<Option<bool>>,
 }
 
 #[derive(Default)]
@@ -70,6 +79,13 @@ impl Inbox {
                 }
                 asks.open += 1;
                 asks.list.push_back(Ask::Offer(op, change));
+                Ok(())
+            }),
+            Said::Msg(Msg::AuditResult { counter, same }) => self.audit.put(|audit| {
+                if audit.asked.take() != Some(counter) {
+                    return Err("answers an audit that nobody asked for".into());
+                }
+                audit.result = Some(same);
                 Ok(())
             }),
             Said::Closed(why) => {
@@ -154,6 +170,7 @@ pub async fn serve<D: Disk, C: Clock>(
         why = open.stopped() => End::Folder(why),
         end = session.say_what_is_there() => end,
         end = session.answer() => end,
+        end = session.audit(folder) => end,
         end = gets.serve(conn, port, &open) => end,
         end = status => end,
     }
@@ -198,6 +215,40 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
             }
             if views.changed().await.is_err() {
                 return End::Gone;
+            }
+        }
+    }
+
+    /// Asks the outpost whether it has the same: when it first has nothing left to do, and
+    /// then every hour.
+    async fn audit(&self, folder: &Folder<D, C>) -> End {
+        let clock = &self.open.clock;
+        let mut status = self.inbox.status.subscribe();
+        loop {
+            // The newest state that the outpost can be done with.
+            let view = self.open.view();
+            let counter = view.meta.counter;
+            if *status.borrow_and_update() != Some(Status::Idle { at: counter }) {
+                if status.changed().await.is_err() {
+                    return End::Gone;
+                }
+                continue;
+            }
+            let names = self.open.folder.fs_behavior();
+            let both_sync = |path: &RelPath| {
+                !self.ignores.is_ignored_path(path.as_str(), names) && !self.hidden.hides(path)
+            };
+            let rows = view.rows.iter().filter(|(path, _)| both_sync(path));
+            let digest = digest(rows.map(|(path, row)| (path, &row.kind)));
+            self.inbox.audit.put(|audit| audit.asked = Some(counter));
+            let ask = Msg::Audit { counter, digest };
+            if let Err(end) = self.conn.send(self.port, ask).await {
+                return end;
+            }
+            let same = self.inbox.audit.take(|audit| audit.result.take()).await;
+            if let Some(same) = same {
+                folder.audited(&self.conn.peer, same);
+                clock.sleep_until(clock.instant() + AUDIT_EVERY).await;
             }
         }
     }

@@ -80,6 +80,7 @@ dependencies = [
  "attnsync-kernel",
  "attnsync-link",
  "blake3",
+ "postcard",
  "serde",
  "serde_json",
  "tempfile",

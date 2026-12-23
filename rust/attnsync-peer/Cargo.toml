@@ -18,6 +18,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 blake3.workspace = true
+postcard.workspace = true
 tempfile.workspace = true
 
 [lints]

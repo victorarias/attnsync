@@ -245,6 +245,11 @@ impl Ledger {
         self.made.get(v)?.replaced
     }
 
+    /// In which step and on which machine a person made this.
+    pub fn made_by(&self, v: &Value) -> Option<(usize, MachineId)> {
+        Some(self.made.get(v)?.by)
+    }
+
     /// Whether a person replaced this, and it may come back all the same.
     pub fn may_return(&self, v: &Value) -> bool {
         let made = self.made.get(v);

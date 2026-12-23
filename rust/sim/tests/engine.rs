@@ -20,6 +20,7 @@ use attnsync_store::{EntryKind, PathRow, Role, Store};
 use tokio_util::sync::CancellationToken;
 
 const CORPUS: &str = "engine";
+const HOUR_CORPUS: &str = "engine-hour";
 
 /// The fixed seeds. CI adds fresh ones. A run takes 0.2 s, ten times as long as one of
 /// the small engine. So each test takes only one in so many of them, of the fresh ones
@@ -129,6 +130,12 @@ impl System for Real {
             None => p.what,
         };
         errors.into_iter().map(text).collect()
+    }
+
+    fn audits(node: &Node) -> Vec<String> {
+        let about = |peer: MachineId| node.engine.status(FOLDER_ID, &name(peer));
+        let found = (0..=2).filter_map(about).flat_map(|s| s.audits);
+        found.map(|a| format!("{:?}", a.what)).collect()
     }
 
     const DATA: Option<&'static str> = Some(DATA);
@@ -255,9 +262,25 @@ fn a_mac_among_other_machines_changes_nothing() {
     }
 }
 
+fn an_hour_later() -> Plan {
+    Plan {
+        hour: true,
+        ..plan()
+    }
+}
+
+/// Each engine looks at its whole disk once an hour. What it finds then is an error if
+/// nobody told it, and must not be one if it only had no time yet.
+#[test]
+fn an_hourly_audit_among_edits_finds_nothing_wrong() {
+    let some = seeds(FIXED_SEEDS).into_iter().step_by(4);
+    check_all::<Real>(HOUR_CORPUS, &an_hour_later(), some);
+}
+
 #[test]
 fn corpus_replays() {
     check_corpus::<Real>(CORPUS, &plan());
+    check_corpus::<Real>(HOUR_CORPUS, &an_hour_later());
 }
 
 fn write(m: MachineId, path: &str, content: &str) -> Step {
@@ -553,6 +576,45 @@ fn what_an_engine_cannot_see_is_an_error() {
                 errors.iter().any(|e| e.contains(why)),
                 "{act:?} on {m}: {errors:?}"
             );
+        }
+    }
+}
+
+/// A change that the system did not report, while all say "in sync". The next hourly scan
+/// finds it, and the machine that has it says so.
+#[test]
+fn a_change_that_nobody_reported_is_an_error() {
+    let save = |path: &str| Act::Write {
+        path: path.into(),
+        content: b"nobody hears of it".to_vec(),
+        by_rename: false,
+    };
+    let mode = Act::SetExecutable {
+        path: "b.md".into(),
+        exec: true,
+    };
+    let delete = Act::Delete {
+        entries: vec![("b.md".into(), false)],
+    };
+    for m in 0..=2 {
+        for (act, path) in [
+            (save("b.md"), "b.md"),
+            (save("new"), "new"),
+            (mode.clone(), "b.md"),
+            (delete.clone(), "b.md"),
+        ] {
+            let script = [
+                write(0, "b.md", "first"),
+                Step::Wait(5_000),
+                Step::Unnoticed(m, act.clone()),
+                Step::Wait(3_700_000),
+            ];
+            let out = play::<Real>(1, &plan(), &script);
+            assert!(!out.failed(), "{act:?} on {m}: {out}");
+            for (other, found) in out.audits.iter().enumerate() {
+                let names_it = found.iter().any(|f| f.contains(&format!("{path:?}")));
+                assert_eq!(names_it, other == m, "{act:?} on {m}: {:?}", out.audits);
+            }
         }
     }
 }

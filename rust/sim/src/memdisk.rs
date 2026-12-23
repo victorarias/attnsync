@@ -193,6 +193,8 @@ struct State {
     /// How often something changed in this folder, but not in the one inside it.
     counted: Option<(PathBuf, PathBuf)>,
     changes: u64,
+    /// Watches hear of nothing now.
+    is_mute: bool,
     trace: Fnv,
     fired: Fired,
     init_seq: u64,
@@ -758,6 +760,9 @@ impl State {
             && !path.starts_with(not)
         {
             self.changes += 1;
+        }
+        if self.is_mute {
+            return;
         }
         let Ok((fs, comps)) = self.route(path) else {
             return;
@@ -1425,6 +1430,7 @@ impl Storage {
             listener: None,
             counted: None,
             changes: 0,
+            is_mute: false,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -1543,6 +1549,16 @@ impl Storage {
         let mut st = self.lock();
         st.listener = Some(listener);
         st.counted = Some((folder, not));
+    }
+
+    /// No watch hears of what `act` does. Real systems lose news too: of a write through a
+    /// memory map until the file is closed, or of one that another machine made on a shared
+    /// disk.
+    pub(crate) fn without_a_report<T>(&self, act: impl FnOnce(&Self) -> T) -> T {
+        self.lock().is_mute = true;
+        let done = act(self);
+        self.lock().is_mute = false;
+        done
     }
 
     /// Two equal numbers mean that the folder is as it was.

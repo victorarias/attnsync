@@ -132,6 +132,9 @@ pub struct ScanReport {
     pub missing: Vec<NfcPath>,
     /// Rows the table did not have before.
     pub added: Vec<NfcPath>,
+    /// Every row whose entry is not what the table said, also those in `added` and the
+    /// deleted ones. Those in `missing` are not here.
+    pub changed: Vec<NfcPath>,
 }
 
 pub struct ScanOptions<'a> {
@@ -267,6 +270,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
             unstable_paths: Vec::new(),
             missing: Vec::new(),
             added: Vec::new(),
+            changed: Vec::new(),
         });
     }
 
@@ -1164,6 +1168,13 @@ async fn commit_scan<D: Disk>(
         .filter(|p| !acc.existing.contains_key(*p))
         .cloned()
         .collect();
+    let is_new = |(path, row): &(&NfcPath, &PathRow)| {
+        let before = acc.existing.get(*path);
+        before.is_none_or(|before| before.kind != row.kind)
+    };
+    let changed = acc.content_upserts.iter().filter(is_new);
+    let changed = changed.map(|(path, _)| path).chain(&deletes).cloned();
+    let changed: Vec<NfcPath> = changed.collect();
 
     let has_content_changes = !acc.content_upserts.is_empty() || !deletes.is_empty();
     let total_upserts = acc.content_upserts.len() + acc.meta_only_upserts.len();
@@ -1181,6 +1192,7 @@ async fn commit_scan<D: Disk>(
             unstable_paths: acc.unstable_paths,
             missing,
             added,
+            changed,
         });
     }
 
@@ -1217,6 +1229,7 @@ async fn commit_scan<D: Disk>(
         unstable_paths: acc.unstable_paths,
         missing,
         added,
+        changed,
     })
 }
 

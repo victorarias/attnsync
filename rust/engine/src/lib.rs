@@ -7,6 +7,7 @@
 //!
 //! Every change of a disk or a table goes through one `LocalFolder` for each folder.
 
+mod audit;
 mod conn;
 mod convert;
 mod folder;
@@ -19,7 +20,7 @@ mod transfer;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
@@ -85,6 +86,27 @@ pub enum SyncState {
 pub struct FolderState {
     pub state: SyncState,
     pub errors: Vec<Problem>,
+    /// What the last audits found. An audit that finds nothing wrong ends the error of the
+    /// one before. A person should hear of each one once: [`AuditError::found_at`] tells
+    /// two of them apart.
+    pub audits: Vec<AuditError>,
+}
+
+/// "In sync" was not true, and the engine did not know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditError {
+    pub found_at: SystemTime,
+    pub what: AuditFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditFound {
+    /// These were not what the table here said, and the system had not told the engine
+    /// that they had changed. They sync now, because a person may have changed them.
+    Unnoticed(Vec<RelPath>),
+    /// This machine and the peer both had nothing left to do, and do not have the same.
+    /// The folder is not in sync while this stands. Nothing is repaired.
+    Differs,
 }
 
 /// What a path is to become.

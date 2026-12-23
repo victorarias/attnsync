@@ -165,6 +165,18 @@ pub enum Msg {
     NotThere {
         id: GetId,
     },
+
+    // The home asks an outpost that has nothing left to do whether it has the same.
+    /// `digest` is over all that both sides sync, in the home's state `counter`.
+    Audit {
+        counter: u64,
+        digest: Hash,
+    },
+    /// None if the home's next state came before the outpost was done with this one.
+    AuditResult {
+        counter: u64,
+        same: Option<bool>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

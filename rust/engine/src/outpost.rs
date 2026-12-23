@@ -27,6 +27,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::audit::digest;
 use crate::conn::{Conn, End, Inbox as Ports, InboxOf, Mailbox, Said};
 use crate::convert::{entry_kind, kind_of, nfc_path, rel_path};
 use crate::folder::{Folder, problem, self_state};
@@ -85,6 +86,13 @@ struct News {
     changes: BTreeMap<RelPath, Option<Entry>>,
     at: Option<u64>,
     answers: Vec<Answer>,
+    audit: Option<Audit>,
+}
+
+/// The home asks whether this side has its state `counter`.
+struct Audit {
+    counter: u64,
+    digest: Hash,
 }
 
 struct Answer {
@@ -122,6 +130,9 @@ impl Inbox {
                         counter,
                         result,
                     });
+                }
+                Said::Msg(Msg::Audit { counter, digest }) => {
+                    heap.news.audit = Some(Audit { counter, digest });
                 }
                 Said::Msg(Msg::RecentAnswer { counter, accepted }) => {
                     heap.recent = Some((counter, accepted));
@@ -436,6 +447,8 @@ struct Work<'a, D: Disk, C: Clock> {
     offers: BTreeMap<OpId, u64>,
     last_id: u64,
     failed: BTreeMap<RelPath, Failed>,
+    /// What the home asked and nobody has answered.
+    audit: Option<Audit>,
     begin: mpsc::UnboundedSender<BoxFuture<'a, Done>>,
     done: mpsc::UnboundedReceiver<Done>,
     /// Something changed since the last comparison.
@@ -470,6 +483,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             offers: BTreeMap::new(),
             last_id: 0,
             failed: BTreeMap::new(),
+            audit: None,
             begin,
             done,
             is_stale: true,
@@ -503,6 +517,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             }
             self.start().await?;
             self.tell();
+            self.answer_audit();
             let wake = self.wakes_at();
             tokio::select! {
                 news = call.inbox.take(News::take) => self.hear(news?).await?,
@@ -536,6 +551,10 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
 
     /// Takes in what the home said. The answers come with a state that includes them.
     async fn hear(&mut self, news: News) -> Result<(), End> {
+        self.audit = news.audit.or(self.audit.take());
+        if news.at.is_none() && news.answers.is_empty() {
+            return Ok(());
+        }
         self.is_stale = true;
         for (path, entry) in news.changes {
             match entry {
@@ -707,15 +726,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
     /// The own side, the home's and what they agreed on. What one side ignores is in
     /// none of them, or the other side would take it for deleted.
     fn trees(&self, own: &View, agreed: &[AgreedRow]) -> Result<(Tree, Tree, Tree), TreeError> {
-        let shown = |path: &RelPath| {
-            let names = self.call.open.folder.fs_behavior();
-            !self.hidden.hides(path)
-                && !self
-                    .call
-                    .folder
-                    .ignores()
-                    .is_ignored_path(path.as_str(), names)
-        };
+        let shown = |path: &RelPath| self.both_sync(path);
         let mine = own
             .rows
             .iter()
@@ -729,6 +740,12 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             Tree::from_entries(home.filter(|(p, _)| shown(p)))?,
             Tree::from_entries(agreed.filter(|(p, _)| shown(p)))?,
         ))
+    }
+
+    fn both_sync(&self, path: &RelPath) -> bool {
+        let names = self.call.open.folder.fs_behavior();
+        let ignores = self.call.folder.ignores();
+        !self.hidden.hides(path) && !ignores.is_ignored_path(path.as_str(), names)
     }
 
     /// The file that the action brings from the home.
@@ -924,12 +941,48 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             differs
         });
     }
+
+    /// Tells the home whether this side has what the home has, once nothing is left to do
+    /// for the state that it asked about.
+    fn answer_audit(&mut self) {
+        let Some(Audit {
+            counter,
+            digest: at_home,
+        }) = self.audit
+        else {
+            return;
+        };
+        let call = self.call;
+        let same = if self.at.is_some_and(|at| at > counter) {
+            None
+        } else {
+            let status = self
+                .doing
+                .borrow()
+                .status(&call.open.folder.status().borrow());
+            let (Status::Idle { at }, Some((own, _))) = (status, &self.compared) else {
+                return;
+            };
+            if at != counter {
+                return;
+            }
+            let rows = own.rows.iter().filter(|(path, _)| self.both_sync(path));
+            Some(digest(rows.map(|(path, row)| (path, &row.kind))) == at_home)
+        };
+        self.audit = None;
+        if let Some(same) = same {
+            call.folder.audited(&call.conn.peer, same);
+        }
+        let msg = Msg::AuditResult { counter, same };
+        self.go(async move { Done::Sent(call.conn.send(call.port, msg).await) });
+    }
 }
 
 impl News {
     fn take(heap: &mut Heap) -> Option<News> {
         let news = &mut heap.news;
-        (news.at.is_some() || !news.answers.is_empty()).then(|| std::mem::take(news))
+        let is_new = news.at.is_some() || !news.answers.is_empty() || news.audit.is_some();
+        is_new.then(|| std::mem::take(news))
     }
 }
 

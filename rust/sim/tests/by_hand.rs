@@ -833,3 +833,24 @@ fn an_outpost_that_dies_still_knows_what_it_offered() {
         outpost.stop().await;
     });
 }
+
+/// A laptop was in sync, slept for ten minutes, and wakes up. Until it has heard from the
+/// home again, it does not say that it is in sync.
+#[test]
+fn an_outpost_that_wakes_up_does_not_say_what_was_true_before() {
+    block_on(0, async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        outpost.greets().await;
+        let state = |outpost: &ByHand| {
+            let status = outpost.engine.status(FOLDER, OTHER);
+            status.expect("the folder").state
+        };
+        let mut events = outpost.engine.events();
+        while state(&outpost) != SyncState::InSync {
+            events.changed().await.expect("the outpost runs");
+        }
+        outpost.clock.jump(600_000);
+        assert_eq!(state(&outpost), SyncState::Away);
+        outpost.stop().await;
+    });
+}

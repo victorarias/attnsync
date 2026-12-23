@@ -575,6 +575,43 @@ fn a_large_file_can_change_while_it_is_sent() {
     }
 }
 
+/// The home moves a large file, so another machine makes the new file out of its own old
+/// one. Meanwhile someone there edits the old one. The new file is what was moved, and the
+/// edit stays.
+#[test]
+fn a_moved_file_can_change_while_it_is_copied() {
+    let [moved, edit] = ["1", "2"].map(|c| c.repeat(3 << 20));
+    for ms in (60..260).step_by(20) {
+        let script = [
+            write(HOME, "old", &moved),
+            Step::Wait(5_000),
+            Step::Person(
+                HOME,
+                Act::Move {
+                    from: "old".into(),
+                    to: "new".into(),
+                },
+            ),
+            Step::Wait(ms),
+            write(1, "old", &edit),
+            Step::Wait(1_000),
+        ];
+        let out = play::<Real>(ms, &plan(), &script);
+        assert!(!out.failed(), "edited after {ms} ms: {out}");
+        let is = |path: &str, content: &str| matches!(out.home.get(path), Some(Item::File { content: c, .. }) if c == content.as_bytes());
+        let names: Vec<_> = out.home.keys().collect();
+        assert_eq!(
+            names,
+            ["a", "d", "d/x", "new", "old"],
+            "edited after {ms} ms"
+        );
+        assert!(
+            is("new", &moved) && is("old", &edit),
+            "edited after {ms} ms"
+        );
+    }
+}
+
 /// An outpost asks for many files, and its link is stuck before the questions are out.
 /// Meanwhile someone changes those files there, so it needs none of them any more. Once
 /// the link carries again, it can still fetch.

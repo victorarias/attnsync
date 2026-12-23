@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
-use attnsync_kernel::MachineTag;
+use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
 use attnsync_store::Role;
 use tokio::sync::watch;
@@ -84,6 +84,34 @@ pub enum SyncState {
 pub struct FolderState {
     pub state: SyncState,
     pub errors: Vec<Problem>,
+}
+
+/// What a path is to become.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// A file with this content.
+    Hash(Hash),
+    /// Nothing.
+    Gone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitRefused {
+    /// The content is here under this name, because somebody else had changed the file.
+    Conflict {
+        copy: RelPath,
+    },
+    /// What a person should hear. The engine tries again by itself.
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictCopy {
+    pub path: RelPath,
+    /// None if its name was cut, and nobody noted what it is a copy of.
+    pub original: Option<RelPath>,
+    pub kind: Kind,
 }
 
 struct Shared<D: Disk, C: Clock> {
@@ -153,6 +181,26 @@ impl<D: Disk, C: Clock> Engine<D, C> {
     /// Without a wait, and without a look at the disk. None if there is no such folder.
     pub fn status(&self, folder: &str, peer: &str) -> Option<FolderState> {
         Some(self.0.folders.get(folder)?.state(peer))
+    }
+
+    /// Waits until the folder here has `path` as wanted. It answers at once if that is so
+    /// already, and with the reason if a change to it was refused. It does not know when
+    /// to give up: cancel `ctx` for that. None if there is no such folder.
+    pub async fn wait_path(
+        &self,
+        folder: &str,
+        path: &RelPath,
+        want: Want,
+        ctx: &CancellationToken,
+    ) -> Option<Result<(), WaitRefused>> {
+        let folder = self.0.folders.get(folder)?.clone();
+        Some(folder.wait_path(path, want, ctx).await)
+    }
+
+    /// The conflict copies in the folder, or why nobody can say. None if there is no such
+    /// folder.
+    pub async fn conflicts(&self, folder: &str) -> Option<Result<Vec<ConflictCopy>, String>> {
+        Some(self.0.folders.get(folder)?.conflicts().await)
     }
 
     /// Carries all folders shared with `peer` over `link`, until it ends or `ctx` does. A

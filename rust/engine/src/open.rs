@@ -2,7 +2,7 @@
 //! state of the table that anybody here has read.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant};
@@ -47,6 +47,31 @@ impl Rest {
 pub struct View {
     pub meta: FolderMeta,
     pub rows: BTreeMap<RelPath, Row>,
+    /// One file for each content. Made when somebody first asks: most states of a folder
+    /// are never asked.
+    by_hash: OnceLock<BTreeMap<Hash, RelPath>>,
+}
+
+impl View {
+    fn new(meta: FolderMeta, rows: BTreeMap<RelPath, Row>) -> Self {
+        Self {
+            meta,
+            rows,
+            by_hash: OnceLock::new(),
+        }
+    }
+
+    /// A file that holds this content.
+    pub fn file_with(&self, hash: &Hash) -> Option<&RelPath> {
+        let by_hash = self.by_hash.get_or_init(|| {
+            let hash_of = |(path, row): (&RelPath, &Row)| match &row.kind {
+                Kind::File { hash, .. } => Some((*hash, path.clone())),
+                _ => None,
+            };
+            self.rows.iter().filter_map(hash_of).collect()
+        });
+        by_hash.get(hash)
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +82,8 @@ pub struct Row {
     ctime: SystemTime,
     inode: u64,
     device: u64,
-    /// For a conflict copy: what it is a copy of.
+    pub is_conflict: bool,
+    /// For a conflict copy: what it is a copy of, if that is known.
     pub original: Option<RelPath>,
 }
 
@@ -70,6 +96,7 @@ impl Row {
             ctime: row.ctime,
             inode: row.inode,
             device: row.device,
+            is_conflict: row.is_conflict,
             original: row.original.as_ref().map(rel_path),
         }
     }
@@ -152,6 +179,17 @@ impl<D: Disk, C: Clock> Open<D, C> {
         Ok(())
     }
 
+    /// A view that holds all that the folder has reported. An outpost that is not connected
+    /// compares nothing, so nobody else looks at the table then.
+    pub async fn newest(&self) -> Result<Arc<View>, FolderError> {
+        let counter = match &*self.folder.status().borrow() {
+            FolderStatus::Running { counter, .. } => *counter,
+            FolderStatus::Stopped { .. } => 0,
+        };
+        self.reach(counter).await?;
+        Ok(self.view())
+    }
+
     /// A view that holds all that was in the table before the call.
     pub async fn look_again(&self) -> Result<Arc<View>, FolderError> {
         let mut rest = self.looks.lock().await;
@@ -204,7 +242,7 @@ async fn look<D: Disk, C: Clock>(
         .iter()
         .map(|row| (rel_path(&row.path), Row::new(row)))
         .collect();
-    Ok((began, View { meta, rows }, agreed))
+    Ok((began, View::new(meta, rows), agreed))
 }
 
 /// How long a thing that failed waits before it is tried again.

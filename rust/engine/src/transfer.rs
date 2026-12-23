@@ -124,7 +124,14 @@ pub async fn fetch<D: Disk, C: Clock>(
     let pieces = u32::try_from(entry.size.div_ceil(PIECE_BYTES))
         .map_err(|_| NotFetched::Wrong(format!("a file of {} bytes", entry.size)))?;
     let key = (conn.peer.clone(), entry.path.clone(), *hash);
-    let partial = match open.take_partial(&key) {
+    let partial = open.take_partial(&key);
+    if partial.is_none()
+        && pieces > 0
+        && let Some(copy) = copy_here(open, entry, *hash, *exec).await
+    {
+        return Ok(copy);
+    }
+    let partial = match partial {
         Some(partial) => partial,
         None => Partial {
             writer: open
@@ -155,6 +162,34 @@ pub async fn fetch<D: Disk, C: Clock>(
         )),
         Err(e) => Err(NotFetched::Folder(FolderError::Swap(e))),
     }
+}
+
+/// Makes the file out of one that is here already, as after a move. None if there is
+/// none, or it cannot be read, or it has changed: only the content that arrives in the
+/// stage counts.
+async fn copy_here<D: Disk, C: Clock>(
+    open: &Open<D, C>,
+    entry: &Entry,
+    hash: Hash,
+    exec: bool,
+) -> Option<StagedFile> {
+    let view = open.view();
+    let from = open.folder.root().join(view.file_with(&hash)?.as_str());
+    // Before anything else: in a move, the old name is about to go. An open file stays.
+    let mut file = open.disk.open(&from).await.ok()?;
+    let mut writer = open.folder.begin_stage(entry.size).await.ok()?;
+    let mut done = 0;
+    while done < entry.size {
+        let len = usize::try_from(PIECE_BYTES.min(entry.size - done)).ok()?;
+        let bytes = file.read_at(done, len).await.ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        writer.write_chunk(&bytes).await.ok()?;
+        done += bytes.len() as u64;
+    }
+    let hash = attnsync_store::Hash(hash.0);
+    writer.finish(hash, exec, entry.mtime).await.ok()
 }
 
 async fn receive<D: Disk, C: Clock>(

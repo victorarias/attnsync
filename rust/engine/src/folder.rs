@@ -10,7 +10,7 @@ use attnsync_disk::{
     Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder, NameError,
     NameErrorKind,
 };
-use attnsync_kernel::MachineTag;
+use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Heard, Ignores, Problem, Status};
 use attnsync_store::{FollowsUpdate, Role};
 use tokio::sync::watch;
@@ -19,8 +19,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::conn::Seat;
 use crate::convert::rel_path;
-use crate::open::{Backoff, Open};
-use crate::{FolderSpec, FolderState, RoleSpec, SyncState};
+use crate::open::{Backoff, Open, Row, View};
+use crate::{ConflictCopy, FolderSpec, FolderState, RoleSpec, SyncState, WaitRefused, Want};
 
 pub struct Folder<D: Disk, C: Clock> {
     pub spec: FolderSpec,
@@ -28,8 +28,7 @@ pub struct Folder<D: Disk, C: Clock> {
     disk: D,
     clock: C,
     pub random: Random,
-    /// Or why it is not open.
-    open: watch::Sender<Result<Arc<Open<D, C>>, String>>,
+    open: watch::Sender<Opened<D, C>>,
     peers: Mutex<BTreeMap<String, Peer>>,
     /// By peer: who serves the folder to it.
     seats: Mutex<BTreeMap<String, Arc<Seat>>>,
@@ -37,6 +36,14 @@ pub struct Folder<D: Disk, C: Clock> {
     trouble: Mutex<Option<String>>,
     events: watch::Sender<u64>,
     deadline: Duration,
+}
+
+enum Opened<D: Disk, C: Clock> {
+    /// The first try goes on.
+    NotYet,
+    Yes(Arc<Open<D, C>>),
+    /// And why. It is tried again.
+    No(String),
 }
 
 /// A peer that this folder is connected to.
@@ -74,7 +81,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             config,
             disk,
             clock,
-            open: watch::Sender::new(Err("it is not open yet".into())),
+            open: watch::Sender::new(Opened::NotYet),
             peers: Mutex::default(),
             seats: Mutex::default(),
             trouble: Mutex::default(),
@@ -97,19 +104,24 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         seats.entry(peer.to_owned()).or_default().clone()
     }
 
+    /// Or why it is not open.
     pub fn opened(&self) -> Result<Arc<Open<D, C>>, String> {
-        self.open.borrow().clone()
+        match &*self.open.borrow() {
+            Opened::Yes(open) => Ok(open.clone()),
+            Opened::NotYet => Err("it is not open yet".into()),
+            Opened::No(why) => Err(why.clone()),
+        }
     }
 
-    fn set_open(&self, open: Result<Arc<Open<D, C>>, String>) {
-        self.open.send_modify(|now| *now = open);
+    fn set_open(&self, open: Opened<D, C>) {
+        self.open.send_replace(open);
         self.changed();
     }
 
     pub async fn wait_open(&self) -> Arc<Open<D, C>> {
         let mut open = self.open.subscribe();
         loop {
-            if let Ok(open) = &*open.borrow_and_update() {
+            if let Opened::Yes(open) = &*open.borrow_and_update() {
                 return open.clone();
             }
             // The sender is in `self`.
@@ -168,7 +180,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 () = ctx.cancelled() => return,
                 why = self.open_once(&tracker, &ctx, &mut backoff) => why,
             };
-            self.set_open(Err(why));
+            self.set_open(Opened::No(why));
             let again_at = self.clock.instant() + backoff.next();
             tokio::select! {
                 biased;
@@ -190,7 +202,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             Err(e) => return e.to_string(),
         };
         *backoff = Backoff::new();
-        self.set_open(Ok(open.clone()));
+        self.set_open(Opened::Yes(open.clone()));
         let mut status = open.folder.status();
         loop {
             let counter = match &*status.borrow_and_update() {
@@ -237,6 +249,92 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             open.look().await?;
         }
         Ok(open)
+    }
+
+    /// Waits until `path` is as wanted, or says why it will not be.
+    pub async fn wait_path(
+        &self,
+        path: &RelPath,
+        want: Want,
+        ctx: &CancellationToken,
+    ) -> Result<(), WaitRefused> {
+        let mut events = self.events.subscribe();
+        loop {
+            events.borrow_and_update();
+            let mut opened = self.open.subscribe();
+            let open = match &*opened.borrow_and_update() {
+                Opened::NotYet => None,
+                Opened::No(why) => return Err(WaitRefused::Error(why.clone())),
+                Opened::Yes(open) => Some(open.clone()),
+            };
+            let look = async {
+                // If it cannot look, the folder has stopped, and `opened` says so soon.
+                let view = open?.newest().await.ok()?;
+                self.look_for(path, want, &view)
+            };
+            let answer = tokio::select! {
+                biased;
+                () = ctx.cancelled() => return Err(WaitRefused::Cancelled),
+                answer = look => answer,
+            };
+            if let Some(answer) = answer {
+                return answer;
+            }
+            tokio::select! {
+                () = ctx.cancelled() => return Err(WaitRefused::Cancelled),
+                _ = events.changed() => {}
+                _ = opened.changed() => {}
+            }
+        }
+    }
+
+    /// None if nothing is known yet.
+    fn look_for(&self, path: &RelPath, want: Want, view: &View) -> Option<Result<(), WaitRefused>> {
+        let holds = |row: &Row, wanted: Hash| matches!(&row.kind, Kind::File { hash, .. } if *hash == wanted);
+        let row = view.rows.get(path);
+        let is_so = match want {
+            Want::Hash(hash) => row.is_some_and(|row| holds(row, hash)),
+            Want::Gone => row.is_none(),
+        };
+        if is_so {
+            return Some(Ok(()));
+        }
+        if let Want::Hash(hash) = want {
+            let mut rows = view.rows.iter();
+            let copy = rows.find(|(_, r)| r.original.as_ref() == Some(path) && holds(r, hash));
+            if let Some((copy, _)) = copy {
+                let copy = copy.clone();
+                return Some(Err(WaitRefused::Conflict { copy }));
+            }
+        }
+        // A folder that cannot be made keeps out all that is in it.
+        let mut on_the_way = std::iter::successors(Some(path.clone()), RelPath::parent);
+        let peers = self.lock_peers();
+        on_the_way.find_map(|path| {
+            let what = peers
+                .values()
+                .find_map(|peer| match &*peer.status.borrow() {
+                    Some(Status::Busy { problems, .. }) => {
+                        let problem = problems.iter().find(|p| p.path.as_ref() == Some(&path));
+                        problem.map(|p| p.what.clone())
+                    }
+                    _ => None,
+                })?;
+            Some(Err(WaitRefused::Error(what)))
+        })
+    }
+
+    /// The conflict copies here.
+    pub async fn conflicts(&self) -> Result<Vec<ConflictCopy>, String> {
+        let view = self.opened()?.newest().await;
+        let view = view.map_err(|e| e.to_string())?;
+        let copies = view.rows.iter().filter(|(_, row)| row.is_conflict);
+        let copies = copies.map(|(path, row)| ConflictCopy {
+            path: path.clone(),
+            original: row.original.clone(),
+            kind: row.kind.clone(),
+        });
+        Ok(copies.collect())
     }
 
     /// Needs no wait and no disk.

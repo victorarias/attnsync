@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "land": "0.14.1",
+  "base": "610b3fe686cda00040cbe8e05c89f4df22069574",
+  "head": "1aa32232588b1a9bfcd126cfa5700d5588a1df65",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 25.246,
+    "ranOn": "1aa32232588b1a9bfcd126cfa5700d5588a1df65"
+  },
+  "noMediaReason": "no visible surface: a Rust library that no program calls yet",
+  "recordings": []
+}

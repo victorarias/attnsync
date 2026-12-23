@@ -1,0 +1,282 @@
+//! Two engines with real disks, and a runtime with several threads. The simulation has one
+//! thread and runs its tasks in the order in which they wake. Here two of them can run at
+//! once, and in every order.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "these tests are about real files, threads and time"
+)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use attnsync_clock::{Random, RealClock};
+use attnsync_disk::RealDisk;
+use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState};
+use attnsync_kernel::MachineTag;
+use attnsync_link::{Ended, Link};
+use tempfile::TempDir;
+use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+const FOLDER: &str = "notes";
+const HOME: &str = "home";
+const OUTPOST: &str = "outpost";
+
+/// What a socket holds here.
+const BUFFER: usize = 200 << 10;
+
+/// Far past the slowest run, so that a test that hangs says where.
+const TRIPWIRE: Duration = Duration::from_secs(300);
+
+struct Stream(DuplexStream);
+
+impl Link for Stream {
+    type Read = ReadHalf<DuplexStream>;
+    type Write = WriteHalf<DuplexStream>;
+
+    fn split(self) -> (Self::Read, Self::Write) {
+        tokio::io::split(self.0)
+    }
+}
+
+struct Machine {
+    root: PathBuf,
+    peer: &'static str,
+    engine: Engine<RealDisk, RealClock>,
+    _dir: TempDir,
+}
+
+impl Machine {
+    /// `fill` puts files into the folder before the engine starts.
+    fn new(two: &Tasks, name: &str, fill: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().expect("a folder");
+        let base = fs::canonicalize(dir.path()).expect("its real path");
+        let (data_dir, trash_dir, root) = (base.join("data"), base.join("trash"), base.join("f"));
+        for dir in [&data_dir, &trash_dir, &root.join(".attn")] {
+            fs::create_dir_all(dir).expect("a folder");
+        }
+        fs::write(root.join(".attn/marker"), "").expect("a marker");
+        fill(&root);
+        let (peer, role) = match name {
+            HOME => (OUTPOST, RoleSpec::Home),
+            _ => (HOME, RoleSpec::OutpostOf(HOME.into())),
+        };
+        let cfg = EngineConfig {
+            data_dir,
+            trash_dir,
+            machine: MachineTag::parse(name).expect("a machine tag"),
+            random: Random::system(),
+        };
+        let folder = FolderSpec {
+            id: FOLDER.into(),
+            root: root.clone(),
+            marker: ".attn/marker".into(),
+            ignores: Vec::new(),
+            role,
+        };
+        let disk = RealDisk::new();
+        let engine = Engine::open(&cfg, vec![folder], &disk, RealClock, &two.tracker, &two.ctx);
+        Self {
+            root,
+            peer,
+            engine,
+            _dir: dir,
+        }
+    }
+
+    fn tree(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path == self.root.join(".attn") {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    let name = path.strip_prefix(&self.root).expect("in the folder");
+                    files.insert(name.to_owned(), bytes);
+                }
+            }
+        }
+        files
+    }
+
+    /// Puts the new file there at once, as an editor does.
+    fn write(&self, path: &str, content: &str) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+        let new = self.root.join(".attn/new");
+        fs::write(&new, content).expect("a file");
+        fs::rename(new, path).expect("its name");
+    }
+
+    /// The folder closes, because its marker is gone, and opens again.
+    async fn reopen(&self) {
+        let is_open = || {
+            let status = self.engine.status(FOLDER, self.peer).expect("the folder");
+            !status.errors.iter().any(|e| e.path.is_none())
+        };
+        let mut events = self.engine.events();
+        let (marker, away) = (self.root.join(".attn/marker"), self.root.join(".attn/away"));
+        fs::rename(&marker, &away).expect("a marker");
+        self.write("this makes the engine look", "");
+        while is_open() {
+            events.changed().await.expect("the engine runs");
+        }
+        fs::rename(&away, &marker).expect("a marker");
+    }
+
+    fn is_in_sync(&self) -> bool {
+        let status = self.engine.status(FOLDER, self.peer).expect("the folder");
+        status.state == SyncState::InSync
+    }
+}
+
+#[derive(Default)]
+struct Tasks {
+    tracker: TaskTracker,
+    ctx: CancellationToken,
+}
+
+impl Tasks {
+    async fn stop(self) {
+        self.ctx.cancel();
+        self.tracker.close();
+        self.tracker.wait().await;
+    }
+
+    /// Connects the two until `ctx` ends.
+    fn connect(&self, a: &Machine, b: &Machine, ctx: &CancellationToken) -> [JoinHandle<Ended>; 2] {
+        let (one, other) = tokio::io::duplex(BUFFER);
+        [(a, one), (b, other)].map(|(machine, end)| {
+            let (engine, peer, ctx) = (machine.engine.clone(), machine.peer, ctx.clone());
+            let serve = async move { engine.serve(peer, Stream(end), &ctx).await };
+            self.tracker.spawn(serve)
+        })
+    }
+}
+
+/// Waits until both say that they are in sync, and have the same files.
+async fn in_sync(home: &Machine, outpost: &Machine) {
+    let (mut one, mut other) = (home.engine.events(), outpost.engine.events());
+    loop {
+        one.mark_unchanged();
+        other.mark_unchanged();
+        if home.is_in_sync() && outpost.is_in_sync() && home.tree() == outpost.tree() {
+            return;
+        }
+        tokio::select! {
+            changed = one.changed() => changed.expect("the home runs"),
+            changed = other.changed() => changed.expect("the outpost runs"),
+        }
+    }
+}
+
+fn with_threads(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let done = tokio::time::timeout(TRIPWIRE, test).await;
+        done.expect("the machines never end up in sync");
+    });
+}
+
+/// An outpost offers as many files at once as it may, and the next one as soon as the home
+/// has answered. The home never takes that for one too many.
+#[test]
+fn a_first_copy_needs_one_connection() {
+    with_threads(async {
+        let two = Tasks::default();
+        let home = Machine::new(&two, HOME, |_| {});
+        let outpost = Machine::new(&two, OUTPOST, |root| {
+            for i in 0..1_000 {
+                let path = root.join(format!("{}/{i}.md", i % 30));
+                fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+                fs::write(path, format!("note {i}")).expect("a note");
+            }
+        });
+        let connections = two.connect(&home, &outpost, &two.ctx);
+        for ended in connections {
+            tokio::select! {
+                ended = ended => panic!("a connection ended: {ended:?}"),
+                () = in_sync(&home, &outpost) => {}
+            }
+        }
+        two.stop().await;
+    });
+}
+
+/// People edit on both machines while connections end at any moment and folders close and
+/// open again. In the end both have the same files, and no edit is gone.
+#[test]
+fn connections_and_folders_can_come_and_go() {
+    with_threads(async {
+        const ROUNDS: usize = 24;
+        let two = Tasks::default();
+        let machines = [HOME, OUTPOST].map(|name| Machine::new(&two, name, |_| {}));
+        let [home, outpost] = &machines;
+        let mut notes = Vec::new();
+        for round in 0..ROUNDS {
+            let link = two.ctx.child_token();
+            let connections = two.connect(home, outpost, &link);
+            let mut events = outpost.engine.events();
+            for (machine, name) in [(home, HOME), (outpost, OUTPOST)] {
+                for i in 0..20 {
+                    let note = (
+                        format!("{round}/{name} {i}.md"),
+                        format!("{name} {round} {i}"),
+                    );
+                    machine.write(&note.0, &note.1);
+                    notes.push(note);
+                }
+                machine.write("both.md", &format!("{name} {round}"));
+            }
+            if round % 4 == 3 {
+                machines[round / 4 % 2].reopen().await;
+            }
+            // Each round ends at another point of the work.
+            for _ in 0..round * 3 {
+                if outpost.is_in_sync() {
+                    break;
+                }
+                events.changed().await.expect("the outpost runs");
+            }
+            link.cancel();
+            for ended in connections {
+                let ended = ended.await.expect("no panic");
+                assert!(
+                    !matches!(ended, Ended::Invalid(_)),
+                    "round {round}: {ended:?}"
+                );
+            }
+        }
+        // Both edit it while they are apart, so one of the two becomes a conflict copy.
+        home.write("both.md", "the home's last word");
+        outpost.write("both.md", "the outpost's last word");
+        let _connections = two.connect(home, outpost, &two.ctx);
+        in_sync(home, outpost).await;
+        let files = home.tree();
+        for (path, content) in notes {
+            let there = files.get(Path::new(&path)).map(|bytes| bytes.as_slice());
+            assert_eq!(there, Some(content.as_bytes()), "{path}");
+        }
+        for word in ["the home's last word", "the outpost's last word"] {
+            assert!(
+                files.values().any(|there| there == word.as_bytes()),
+                "{word} is gone"
+            );
+        }
+        two.stop().await;
+    });
+}

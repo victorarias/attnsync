@@ -148,6 +148,17 @@ pub(crate) async fn entry_meta_with_exact_spelling<D: Disk>(
     }
 }
 
+/// Whether the row was made from this very entry, so its hash needs no reading.
+pub(crate) fn row_is_of(row: &PathRow, meta: &Meta) -> bool {
+    matches!(row.kind, EntryKind::File { exec, .. } if exec == meta.exec)
+        && !row.racy
+        && row.inode == meta.inode
+        && row.device == meta.device
+        && row.size == meta.len
+        && row.mtime == meta.mtime
+        && row.ctime == meta.ctime
+}
+
 pub(crate) fn build_path_row(
     rel: &NfcPath,
     kind: EntryKind,

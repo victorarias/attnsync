@@ -9,7 +9,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_store::{
     AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
-    IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store, StoreError,
+    IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow, Role,
+    Store, StoreError,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -50,6 +51,42 @@ async fn poll_once_drop<F: std::future::Future>(f: F) -> bool {
         _ = f => true,
         () = std::future::ready(()) => false,
     }
+}
+
+fn folder(path: &str) -> AgreedRow {
+    AgreedRow {
+        path: NfcPath::parse(path).unwrap(),
+        kind: EntryKind::Folder,
+    }
+}
+
+/// One offer of each kind.
+fn sample_offers() -> Vec<NotedOffer> {
+    let path = |path| NfcPath::parse(path).unwrap();
+    let link = AgreedRow {
+        path: path("notes/latest"),
+        kind: EntryKind::Symlink {
+            target: "café.md".into(),
+        },
+    };
+    let renamed = OfferedChange::RenameCase {
+        from: path("notes/readme"),
+        to: path("notes/README"),
+    };
+    vec![
+        NotedOffer {
+            op_id: 9,
+            change: OfferedChange::Put(link),
+        },
+        NotedOffer {
+            op_id: 4,
+            change: OfferedChange::Delete(path("notes/café.md")),
+        },
+        NotedOffer {
+            op_id: i64::MAX as u64,
+            change: renamed,
+        },
+    ]
 }
 
 async fn populate_fixture(db_path: &Path) {
@@ -133,13 +170,16 @@ async fn populate_fixture(db_path: &Path) {
         .unwrap();
     store
         .record_agreed_batch(AgreedBatch {
-            upserts: vec![AgreedRow {
-                path: NfcPath::parse("notes/café.md").unwrap(),
-                kind: EntryKind::File {
-                    hash: hash_byte(0x11),
-                    exec: true,
+            upserts: vec![
+                folder("notes"),
+                AgreedRow {
+                    path: NfcPath::parse("notes/café.md").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(0x11),
+                        exec: true,
+                    },
                 },
-            }],
+            ],
             deletes: vec![],
             stamp: AgreedStamp {
                 term: "term-alpha".into(),
@@ -148,9 +188,10 @@ async fn populate_fixture(db_path: &Path) {
         })
         .await
         .unwrap();
+    store.note_offers(sample_offers()).await.unwrap();
 
     // Complete one intent to seed the `accepted` table, then insert one live
-    // pending intent (at most one pending intent per folder) so all 6 tables
+    // pending intent (at most one pending intent per folder) so all tables
     // in the fixture have representative rows.
     let done_id = store
         .insert_intent(NewIntent {
@@ -170,6 +211,7 @@ async fn populate_fixture(db_path: &Path) {
             agreed_stamp: None,
             accepted: Some(("outpost-a".into(), 7)),
             bump_counter: false,
+            original: None,
         })
         .await
         .unwrap();
@@ -208,6 +250,7 @@ async fn populate_fixture(db_path: &Path) {
             }),
             accepted: Some(("outpost-a".into(), 8)),
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap();
@@ -298,8 +341,10 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     let (full_meta, full_paths, agreed) = store.full_snapshot().await.unwrap();
     assert_eq!(full_meta, meta);
     assert_eq!(full_paths, paths);
-    assert_eq!(agreed.len(), 1);
-    assert_eq!(agreed[0].path.as_str(), "notes/café.md");
+    assert_eq!(agreed.len(), 2);
+    assert_eq!(agreed[0], folder("notes"));
+    assert_eq!(agreed[1].path.as_str(), "notes/café.md");
+    assert_eq!(store.list_offers().await.unwrap(), sample_offers());
 
     let intents = store.list_intents().await.unwrap();
     assert_eq!(intents.len(), 1);
@@ -611,19 +656,7 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
         .unwrap();
     store
         .record_agreed_batch(AgreedBatch {
-            upserts: vec![
-                AgreedRow {
-                    path: NfcPath::parse("a/b").unwrap(),
-                    kind: EntryKind::File {
-                        hash: hash_byte(2),
-                        exec: false,
-                    },
-                },
-                AgreedRow {
-                    path: NfcPath::parse("a/b/c").unwrap(),
-                    kind: EntryKind::Folder,
-                },
-            ],
+            upserts: vec![folder("a"), folder("a/b"), folder("a/b/c")],
             deletes: vec![],
             stamp: AgreedStamp {
                 term: "term-1".into(),
@@ -632,7 +665,7 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
         })
         .await
         .unwrap();
-    assert_eq!(store.list_agreed().await.unwrap().len(), 2);
+    assert_eq!(store.list_agreed().await.unwrap().len(), 3);
     assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
     assert_eq!(store.meta().await.unwrap().agreed_counter, 5);
     // Out-of-order completion at lower counter 3 keeps agreed_counter = 5 (MAX).
@@ -647,7 +680,7 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
         })
         .await
         .unwrap();
-    assert_eq!(store.list_agreed().await.unwrap().len(), 1);
+    assert_eq!(store.list_agreed().await.unwrap().len(), 2);
     assert_eq!(store.meta().await.unwrap().agreed_term, "term-1");
     assert_eq!(store.meta().await.unwrap().agreed_counter, 5);
 
@@ -669,8 +702,36 @@ async fn paths_prefix_range_conflicts_agreed_and_zero_write_empty_batch() {
     store.close().await.unwrap();
 }
 
+/// Notes a rename of a folder and completes it. Returns the counter after it.
+async fn rename(
+    store: &Store,
+    from: &NfcPath,
+    to: &NfcPath,
+    agreed: Option<(NfcPath, AgreedStamp)>,
+) -> u64 {
+    let (agreed_from, agreed_stamp) = agreed.unzip();
+    let intent = NewIntent {
+        op: IntentOp::Rename,
+        path: from.clone(),
+        to_path: Some(to.clone()),
+        agreed_from,
+        stage_path: String::new(),
+        stage_inode: 1,
+        parent_was_ro: false,
+        target_was_ro: false,
+        expected: None,
+        new_entry: None,
+        agreed_stamp,
+        accepted: None,
+        bump_counter: true,
+        original: None,
+    };
+    let id = store.insert_intent(intent).await.unwrap();
+    store.complete_rename_intent(id, 10).await.unwrap()
+}
+
 #[tokio::test]
-async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_without_poison() {
+async fn a_rename_moves_all_that_is_below_the_name() {
     let (_tmp, root) = temp_root();
     let db_path = root.join("rename.db");
     let store = Store::open(
@@ -712,13 +773,17 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         .unwrap();
     store
         .record_agreed_batch(AgreedBatch {
-            upserts: vec![AgreedRow {
-                path: NfcPath::parse("café/sub/note.md").unwrap(),
-                kind: EntryKind::File {
-                    hash: hash_byte(1),
-                    exec: false,
+            upserts: vec![
+                folder("café"),
+                folder("café/sub"),
+                AgreedRow {
+                    path: NfcPath::parse("café/sub/note.md").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(1),
+                        exec: false,
+                    },
                 },
-            }],
+            ],
             deletes: vec![],
             stamp: AgreedStamp {
                 term: "term-r".into(),
@@ -730,80 +795,10 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
 
     let from = NfcPath::parse("café").unwrap();
     let to = NfcPath::parse("Café").unwrap();
+    // Without a stamp only the paths are renamed, and what is agreed stays.
+    assert_eq!(rename(&store, &from, &to, None).await, 1);
     assert_eq!(
-        store
-            .rename_path_prefix(&from, &from, None, true)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .rename_path_prefix(
-                &NfcPath::parse("missing").unwrap(),
-                &NfcPath::parse("other").unwrap(),
-                None,
-                true
-            )
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(matches!(
-        store
-            .rename_path_prefix(&from, &NfcPath::parse("café/child").unwrap(), None, true)
-            .await,
-        Err(StoreError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store
-            .rename_path_prefix(&NfcPath::parse("café/child").unwrap(), &from, None, true)
-            .await,
-        Err(StoreError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store
-            .rename_path_prefix(&from, &NfcPath::parse("taken").unwrap(), None, true)
-            .await,
-        Err(StoreError::InvalidArgument(_))
-    ));
-
-    // Pending intent under `café/sub/note.md` blocks renaming `café` -> `Café`.
-    let blocking_id = store
-        .insert_intent(NewIntent {
-            op: IntentOp::Replace,
-            path: NfcPath::parse("café/sub/note.md").unwrap(),
-            to_path: None,
-            agreed_from: None,
-            stage_path: "st-block".into(),
-            stage_inode: 7,
-            parent_was_ro: false,
-            target_was_ro: false,
-            expected: None,
-            new_entry: None,
-            agreed_stamp: None,
-            accepted: None,
-            bump_counter: false,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        store.rename_path_prefix(&from, &to, None, true).await,
-        Err(StoreError::InvalidArgument(_))
-    ));
-    store.clear_intent(blocking_id).await.unwrap();
-    assert!(!store.is_poisoned());
-
-    // Local rename (`agreed_rename: None`) renames `paths` but leaves `agreed` intact.
-    assert_eq!(
-        store
-            .rename_path_prefix(&from, &to, None, true)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store.list_agreed().await.unwrap()[0].path.as_str(),
+        store.list_agreed().await.unwrap()[2].path.as_str(),
         "café/sub/note.md",
         "local rename must not rewrite agreed"
     );
@@ -829,6 +824,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
             }),
             accepted: Some(("o-ren".into(), 9)),
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap();
@@ -848,7 +844,7 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
     assert_eq!(acc_ren[0].path.as_str(), "CAFÉ");
     assert_eq!(acc_ren[0].kind, Some(EntryKind::Folder));
     assert_eq!(
-        store.list_agreed().await.unwrap()[0].path.as_str(),
+        store.list_agreed().await.unwrap()[2].path.as_str(),
         "CAFÉ/sub/note.md",
         "three-way agreed_from rename must update agreed rows"
     );
@@ -899,13 +895,16 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         .unwrap();
     store
         .record_agreed_batch(AgreedBatch {
-            upserts: vec![AgreedRow {
-                path: NfcPath::parse("STRASSE/map.txt").unwrap(),
-                kind: EntryKind::File {
-                    hash: hash_byte(8),
-                    exec: false,
+            upserts: vec![
+                folder("STRASSE"),
+                AgreedRow {
+                    path: NfcPath::parse("STRASSE/map.txt").unwrap(),
+                    kind: EntryKind::File {
+                        hash: hash_byte(8),
+                        exec: false,
+                    },
                 },
-            }],
+            ],
             deletes: vec![],
             stamp: AgreedStamp {
                 term: "term-r".into(),
@@ -914,21 +913,17 @@ async fn rename_path_prefix_handles_unicode_conflicts_overlap_and_collision_with
         })
         .await
         .unwrap();
-    store
-        .rename_path_prefix(
-            &NfcPath::parse("straße").unwrap(),
-            &NfcPath::parse("Strasse").unwrap(),
-            Some((
-                NfcPath::parse("STRASSE").unwrap(),
-                AgreedStamp {
-                    term: "term-r".into(),
-                    counter: 4,
-                },
-            )),
-            true,
-        )
-        .await
-        .unwrap();
+    let stamp = AgreedStamp {
+        term: "term-r".into(),
+        counter: 4,
+    };
+    rename(
+        &store,
+        &NfcPath::parse("straße").unwrap(),
+        &NfcPath::parse("Strasse").unwrap(),
+        Some((NfcPath::parse("STRASSE").unwrap(), stamp)),
+    )
+    .await;
     assert!(
         store
             .get_path(&NfcPath::parse("Strasse/map.txt").unwrap())
@@ -1009,6 +1004,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             agreed_stamp: None,
             accepted: None,
             bump_counter: false,
+            original: None,
         })
         .await
         .unwrap();
@@ -1042,6 +1038,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
                 }),
                 accepted: Some(("outpost-1".into(), op_id)),
                 bump_counter: true,
+                original: None,
             })
             .await
             .unwrap();
@@ -1496,6 +1493,7 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
                 }),
                 accepted: None,
                 bump_counter: false,
+                original: None,
             })
             .await,
         Err(StoreError::InvalidArgument(_))
@@ -1621,6 +1619,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             }),
             accepted: None,
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap();
@@ -1642,6 +1641,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             agreed_stamp: None,
             accepted: None,
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap_err();
@@ -1702,6 +1702,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             agreed_stamp: None,
             accepted: Some(("o-check".into(), 42)),
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap();
@@ -1762,5 +1763,101 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
     );
 
     assert!(!store.is_poisoned());
+    store.close().await.unwrap();
+}
+
+/// An outpost dies between an offer and its answer. The home answers after the
+/// restart, and in any order.
+#[tokio::test]
+async fn an_answer_after_a_restart_still_means_something() {
+    let (_tmp, root) = temp_root();
+    let db_path = root.join("offers.db");
+    let open = async || {
+        let cancel = CancellationToken::new();
+        Store::open(&db_path, DbBackend::Native, Role::Outpost, cancel)
+            .await
+            .unwrap()
+    };
+    let stamp = |counter| AgreedStamp {
+        term: "t".into(),
+        counter,
+    };
+    let path = |path| NfcPath::parse(path).unwrap();
+    let file = |path: &str, byte| AgreedRow {
+        path: NfcPath::parse(path).unwrap(),
+        kind: EntryKind::File {
+            hash: hash_byte(byte),
+            exec: false,
+        },
+    };
+    let put = |op_id, row| NotedOffer {
+        op_id,
+        change: OfferedChange::Put(row),
+    };
+
+    let store = open().await;
+    let discard = || AgreedTermMode::DiscardRows;
+    store
+        .switch_agreed_term("t".into(), 0, discard())
+        .await
+        .unwrap();
+    let old = AgreedBatch {
+        upserts: vec![file("gone.md", 1), file("note.md", 2), file("same.md", 3)],
+        deletes: vec![],
+        stamp: stamp(1),
+    };
+    store.record_agreed_batch(old.clone()).await.unwrap();
+    // The folder's id is the highest one.
+    let refused = put(7, file("same.md", 9));
+    let unanswered = put(6, file("late.md", 5));
+    let renamed = OfferedChange::RenameCase {
+        from: path("note.md"),
+        to: path("Note.md"),
+    };
+    let offers = vec![
+        put(90, folder("d")),
+        put(5, file("d/a.md", 4)),
+        refused,
+        NotedOffer {
+            op_id: 8,
+            change: OfferedChange::Delete(path("gone.md")),
+        },
+        NotedOffer {
+            op_id: 3,
+            change: renamed,
+        },
+        unanswered.clone(),
+    ];
+    store.note_offers(offers.clone()).await.unwrap();
+    drop(store);
+
+    let store = open().await;
+    assert_eq!(store.list_offers().await.unwrap(), offers);
+    assert_eq!(store.list_agreed().await.unwrap(), old.upserts);
+    // 1000 is no offer of this machine, or one with an answer already.
+    for _ in 0..2 {
+        store
+            .settle_offers(vec![3, 5, 8, 90, 1000], vec![7], stamp(4))
+            .await
+            .unwrap();
+        let agreed = vec![
+            file("Note.md", 2),
+            folder("d"),
+            file("d/a.md", 4),
+            file("same.md", 3),
+        ];
+        assert_eq!(store.list_agreed().await.unwrap(), agreed);
+        assert_eq!(
+            store.list_offers().await.unwrap(),
+            std::slice::from_ref(&unanswered)
+        );
+        assert_eq!(store.meta().await.unwrap().agreed_counter, 4);
+    }
+    // Another home does not know this machine's offers.
+    store
+        .switch_agreed_term("u".into(), 0, discard())
+        .await
+        .unwrap();
+    assert!(store.list_offers().await.unwrap().is_empty());
     store.close().await.unwrap();
 }

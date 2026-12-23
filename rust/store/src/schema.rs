@@ -52,7 +52,8 @@ CREATE TABLE follows (
 
 CREATE TABLE intents (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    op               TEXT NOT NULL CHECK (op IN ('replace', 'create', 'delete', 'rename')),
+    op               TEXT NOT NULL
+                     CHECK (op IN ('replace', 'create', 'delete', 'rename', 'conflict_copy')),
     path             TEXT NOT NULL,
     to_path          TEXT,
     stage_path       TEXT NOT NULL,
@@ -67,14 +68,16 @@ CREATE TABLE intents (
     new_hash         BLOB,
     new_target       TEXT,
     new_exec         INTEGER CHECK (new_exec IS NULL OR new_exec IN (0, 1)),
+    original         TEXT,
     agreed_from      TEXT,
     agreed_term      TEXT,
     agreed_counter   INTEGER CHECK (agreed_counter IS NULL OR agreed_counter >= 0),
     accepted_outpost TEXT,
     accepted_op_id   INTEGER CHECK (accepted_op_id IS NULL OR accepted_op_id >= 0),
     bump_counter     INTEGER NOT NULL DEFAULT 0 CHECK (bump_counter IN (0, 1)),
-    CHECK ((op = 'rename') = (to_path IS NOT NULL)),
-    CHECK (op != 'rename' OR stage_path = ''),
+    CHECK ((op IN ('rename', 'conflict_copy')) = (to_path IS NOT NULL)),
+    CHECK (to_path IS NULL OR stage_path = ''),
+    CHECK (op != 'conflict_copy' OR original IS NOT NULL),
     CHECK (agreed_from IS NULL OR (op = 'rename' AND agreed_term IS NOT NULL)),
     CHECK ((agreed_term IS NULL AND agreed_counter IS NULL) OR (agreed_term != '' AND agreed_counter IS NOT NULL)),
     CHECK ((accepted_outpost IS NULL) = (accepted_op_id IS NULL))
@@ -93,6 +96,18 @@ CREATE TABLE accepted (
 ) STRICT;
 
 CREATE INDEX idx_accepted_outpost_seq ON accepted(outpost, seq);
+
+CREATE TABLE offers (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id   INTEGER NOT NULL UNIQUE CHECK (op_id >= 0),
+    path    TEXT NOT NULL,
+    to_path TEXT,
+    kind    INTEGER CHECK (kind IS NULL OR kind IN (0, 1, 2)),
+    hash    BLOB,
+    target  TEXT,
+    exec    INTEGER CHECK (exec IS NULL OR exec IN (0, 1)),
+    CHECK (to_path IS NULL OR kind IS NULL)
+) STRICT;
 "#;
 
 pub(crate) fn init_schema_v1(

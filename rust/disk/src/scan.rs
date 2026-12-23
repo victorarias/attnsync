@@ -29,6 +29,7 @@ use attnsync_store::{EntryKind, Hash, NfcPath, PathRow, Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
+use crate::entry::row_is_of;
 use crate::{
     Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, Watch, is_special_file_error,
     is_symlink_error,
@@ -468,6 +469,16 @@ impl ScanAcc {
         }
     }
 
+    /// [`conflict_fields`], but the table's word on the original counts first.
+    fn conflict_fields(&self, path: &NfcPath) -> (bool, Option<NfcPath>) {
+        let (is_conflict, by_name) = conflict_fields(path);
+        let known = self.existing.get(path).filter(|_| is_conflict);
+        (
+            is_conflict,
+            known.and_then(|row| row.original.clone()).or(by_name),
+        )
+    }
+
     fn protect_entry(&mut self, path: NfcPath, file_type: FileType) {
         self.present_on_disk.insert(path.clone());
         if file_type == FileType::Dir {
@@ -780,7 +791,7 @@ async fn scan_single_entry<D: Disk, C: Clock>(
         FileType::Symlink => match disk.read_link(entry_abs).await {
             Ok(target_path) => match target_path.to_str() {
                 Some(target_str) => {
-                    let (is_conflict, original) = conflict_fields(rel_nfc);
+                    let (is_conflict, original) = acc.conflict_fields(rel_nfc);
                     let row = PathRow {
                         path: rel_nfc.clone(),
                         kind: EntryKind::Symlink {
@@ -819,16 +830,7 @@ async fn scan_single_entry<D: Disk, C: Clock>(
         FileType::File => {
             // Fast-path skip: skip hashing ONLY when all 6 stat facts match AND
             // the row was not racy when last hashed.
-            let can_skip = acc.existing.get(rel_nfc).is_some_and(|ex| {
-                matches!(ex.kind, EntryKind::File { exec, .. } if exec == meta.exec)
-                    && !ex.racy
-                    && ex.inode == meta.inode
-                    && ex.device == meta.device
-                    && ex.size == meta.len
-                    && ex.mtime == meta.mtime
-                    && ex.ctime == meta.ctime
-            });
-            if can_skip {
+            if (acc.existing.get(rel_nfc)).is_some_and(|ex| row_is_of(ex, meta)) {
                 return Ok(());
             }
 
@@ -837,7 +839,7 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                     acc.hashed_files += 1;
                     let now = clock.now();
                     let racy = is_racy_ctime(m.ctime, acc.scan_start, now);
-                    let (is_conflict, original) = conflict_fields(rel_nfc);
+                    let (is_conflict, original) = acc.conflict_fields(rel_nfc);
                     let row = PathRow {
                         path: rel_nfc.clone(),
                         kind: EntryKind::File { hash, exec: m.exec },
@@ -996,7 +998,7 @@ async fn normalize_entry_on_disk<D: Disk>(
 }
 
 fn record_dir_row(rel_nfc: &NfcPath, meta: &Meta, acc: &mut ScanAcc) {
-    let (is_conflict, original) = conflict_fields(rel_nfc);
+    let (is_conflict, original) = acc.conflict_fields(rel_nfc);
     // Folders do not use `mtime`/`ctime` for hash-skipping, so when a folder
     // row already exists with identical `(Folder, is_conflict, original)`, do
     // not emit a metadata-only SQLite write just because an ignored file (e.g.
@@ -1258,6 +1260,8 @@ pub(crate) fn is_racy_ctime(ctime: SystemTime, scan_start: SystemTime, now: Syst
     ctime >= cutoff || ctime > now
 }
 
+/// Whether `path` is a conflict copy, and of what, as far as its name says. A
+/// name that was too long was cut, and then only the table knows the original.
 pub(crate) fn conflict_fields(path: &NfcPath) -> (bool, Option<NfcPath>) {
     if !path.file_name().contains(CONFLICT_MARKER) {
         return (false, None);

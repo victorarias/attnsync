@@ -17,7 +17,8 @@ use attnsync_disk::{
 use attnsync_kernel::MachineTag;
 use attnsync_sim::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, block_on};
 use attnsync_store::{
-    AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent, NfcPath, Role, Store,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent,
+    NfcPath, Role, Store,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -50,10 +51,31 @@ impl Rig {
 
     async fn with_pending_replace_of(rel: &str, cfg: &StorageConfig, seed: u64) -> Self {
         let rig = Self::new(cfg, seed).await;
+        let path = NfcPath::parse(rel).unwrap();
+        // A path is agreed only in a folder that is.
+        let folders = std::iter::successors(path.parent(), NfcPath::parent);
+        let mut folders: Vec<_> = folders
+            .map(|path| AgreedRow {
+                path,
+                kind: EntryKind::Folder,
+            })
+            .collect();
+        folders.reverse();
+        rig.store
+            .record_agreed_batch(AgreedBatch {
+                upserts: folders,
+                deletes: vec![],
+                stamp: AgreedStamp {
+                    term: "T1".into(),
+                    counter: 1,
+                },
+            })
+            .await
+            .unwrap();
         rig.store
             .insert_intent(NewIntent {
                 op: IntentOp::Replace,
-                path: NfcPath::parse(rel).unwrap(),
+                path,
                 to_path: None,
                 agreed_from: None,
                 stage_path: "stage-1".into(),
@@ -68,6 +90,7 @@ impl Rig {
                 }),
                 accepted: Some(("outpost-1".into(), 55)),
                 bump_counter: true,
+                original: None,
             })
             .await
             .unwrap();
@@ -317,7 +340,7 @@ fn a_save_between_the_check_and_the_swap_back_is_kept() {
                 &rig.store,
                 &ctx,
                 NfcPath::parse("doc.md").unwrap(),
-                Some(file_kind(b"OLD")),
+                file_kind(b"OLD"),
                 StagedContent::Bytes {
                     bytes: b"NEW".to_vec(),
                     hash: Hash(*blake3::hash(b"NEW").as_bytes()),
@@ -382,6 +405,7 @@ fn a_file_left_under_two_names_is_one_file_again() {
                     agreed: None,
                     accepted: Some(("outpost-1".into(), 55)),
                     bump_counter: true,
+                    original: None,
                 },
             )
             .await;

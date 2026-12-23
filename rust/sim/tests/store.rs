@@ -90,6 +90,21 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .switch_agreed_term("term-0".into(), 0, AgreedTermMode::DiscardRows)
                 .await
                 .unwrap();
+            let folder = AgreedRow {
+                path: NfcPath::parse("café").unwrap(),
+                kind: EntryKind::Folder,
+            };
+            store
+                .record_agreed_batch(AgreedBatch {
+                    upserts: vec![folder],
+                    deletes: vec![],
+                    stamp: AgreedStamp {
+                        term: "term-0".into(),
+                        counter: 1,
+                    },
+                })
+                .await
+                .unwrap();
             let id = store
                 .insert_intent(NewIntent {
                     op: IntentOp::Replace,
@@ -111,6 +126,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     }),
                     accepted: Some(("o1".into(), 1)),
                     bump_counter: true,
+                    original: None,
                 })
                 .await
                 .unwrap();
@@ -140,15 +156,26 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 )
                 .await
                 .unwrap();
-            store
-                .rename_path_prefix(
-                    &NfcPath::parse("café").unwrap(),
-                    &NfcPath::parse("Café").unwrap(),
-                    None,
-                    true,
-                )
+            let id = store
+                .insert_intent(NewIntent {
+                    op: IntentOp::Rename,
+                    path: NfcPath::parse("café").unwrap(),
+                    to_path: Some(NfcPath::parse("Café").unwrap()),
+                    agreed_from: None,
+                    stage_path: String::new(),
+                    stage_inode: 1,
+                    parent_was_ro: false,
+                    target_was_ro: false,
+                    expected: None,
+                    new_entry: None,
+                    agreed_stamp: None,
+                    accepted: None,
+                    bump_counter: true,
+                    original: None,
+                })
                 .await
                 .unwrap();
+            store.complete_rename_intent(id, 5).await.unwrap();
             let extra_id = store
                 .insert_intent(NewIntent {
                     op: IntentOp::Delete,
@@ -164,6 +191,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     agreed_stamp: None,
                     accepted: None,
                     bump_counter: false,
+                    original: None,
                 })
                 .await
                 .unwrap();
@@ -302,7 +330,8 @@ fn vfs_opens_committed_schema_v1_fixture_loaded_into_memdisk() {
         assert_eq!(meta.counter, 1);
         assert_eq!(meta.follows, vec![("term-zero".to_owned(), 12)]);
         assert_eq!(paths.len(), 4);
-        assert_eq!(store.list_agreed().await.unwrap().len(), 1);
+        assert_eq!(store.list_agreed().await.unwrap().len(), 2);
+        assert_eq!(store.list_offers().await.unwrap().len(), 3);
         let intents = store.list_intents().await.unwrap();
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].op, IntentOp::Replace);
@@ -361,6 +390,7 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
                     }),
                     accepted: Some(("o1".into(), 1)),
                     bump_counter: true,
+                    original: None,
                 })
                 .await?;
             // Tx 3: atomic complete_intent (deletes intent + updates paths, agreed, accepted, counter=2)
@@ -678,6 +708,7 @@ fn vfs_dropped_mutating_future_exercises_both_committed_and_uncommitted_from_see
                 agreed_stamp: None,
                 accepted: None,
                 bump_counter: false,
+                original: None,
             }))
             .await;
             if !done {

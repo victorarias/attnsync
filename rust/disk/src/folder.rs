@@ -26,8 +26,8 @@ use std::time::Duration;
 use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::{MachineTag, fold_key};
 use attnsync_store::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedTermMode, EntryKind, FolderMeta, FollowsUpdate,
-    NfcPath, PathRow, Role, Store, StoreError,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
+    FollowsUpdate, NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -37,10 +37,10 @@ use tokio_util::task::TaskTracker;
 use crate::{
     ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, ScanError,
     ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
-    SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_create, apply_create_dir,
-    apply_delete, apply_delete_dir, apply_rename_case, apply_replace, check_folder_health,
-    fallback_trash_dir, prune_folder_trash, recover_intents, scan_full, scan_scoped,
-    settle_pending,
+    SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_conflict_copy, apply_create,
+    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
+    check_folder_health, fallback_trash_dir, prune_folder_trash, recover_intents, scan_full,
+    scan_scoped, settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
@@ -450,11 +450,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     pub async fn apply_replace(
         &self,
         path: NfcPath,
-        expected: Option<EntryKind>,
+        expected: EntryKind,
         content: StagedContent,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(path.clone(), move |a, ctx| {
+        self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_replace(
                     &a.disk, &a.clock, &a.store, &ctx, path, expected, content, meta,
@@ -471,7 +471,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         content: StagedContent,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(path.clone(), move |a, ctx| {
+        self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_create(&a.disk, &a.clock, &a.store, &ctx, path, content, meta).await
             })
@@ -484,7 +484,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         path: NfcPath,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(path.clone(), move |a, ctx| {
+        self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_create_dir(&a.disk, &a.clock, &a.store, &ctx, path, meta).await
             })
@@ -498,7 +498,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         expected: EntryKind,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(path.clone(), move |a, ctx| {
+        self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_delete(&a.disk, &a.clock, &a.store, &ctx, path, expected, meta).await
             })
@@ -511,7 +511,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         path: NfcPath,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(path.clone(), move |a, ctx| {
+        self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_delete_dir(&a.disk, &a.clock, &a.store, &ctx, path, meta).await
             })
@@ -526,7 +526,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         agreed_from: Option<NfcPath>,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply(to.clone(), move |a, ctx| {
+        self.apply([to.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_rename_case(
                     &a.disk,
@@ -544,6 +544,22 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         .await
     }
 
+    pub async fn apply_conflict_copy(
+        &self,
+        from: NfcPath,
+        to: NfcPath,
+        expected: EntryKind,
+        meta: ApplyMeta,
+    ) -> Result<SwapOutcome, FolderError> {
+        self.apply([from.clone(), to.clone()], move |a, ctx| {
+            Box::pin(async move {
+                apply_conflict_copy(&a.disk, &a.clock, &a.store, &ctx, from, to, expected, meta)
+                    .await
+            })
+        })
+        .await
+    }
+
     pub async fn switch_agreed_term(
         &self,
         new_term: String,
@@ -556,6 +572,25 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
 
     pub async fn record_agreed_batch(&self, batch: AgreedBatch) -> Result<(), FolderError> {
         self.with_store(move |s| Box::pin(s.record_agreed_batch(batch)))
+            .await
+    }
+
+    pub async fn note_offers(&self, offers: Vec<NotedOffer>) -> Result<(), FolderError> {
+        self.with_store(move |s| Box::pin(s.note_offers(offers)))
+            .await
+    }
+
+    pub async fn list_offers(&self) -> Result<Vec<NotedOffer>, FolderError> {
+        self.with_store(|s| Box::pin(s.list_offers())).await
+    }
+
+    pub async fn settle_offers(
+        &self,
+        accepted: Vec<u64>,
+        refused: Vec<u64>,
+        stamp: AgreedStamp,
+    ) -> Result<(), FolderError> {
+        self.with_store(move |s| Box::pin(s.settle_offers(accepted, refused, stamp)))
             .await
     }
 
@@ -597,7 +632,12 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         }
     }
 
-    async fn apply<F>(&self, path: NfcPath, op: F) -> Result<SwapOutcome, FolderError>
+    /// `paths` are those that `op` may change.
+    async fn apply<F, const N: usize>(
+        &self,
+        paths: [NfcPath; N],
+        op: F,
+    ) -> Result<SwapOutcome, FolderError>
     where
         F: for<'a> FnOnce(
                 &'a Actor<D, C>,
@@ -611,9 +651,13 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             Box::pin(async move {
                 a.ready().await?;
                 let place = a.place.clone();
+                // Before the change: from then on the table is behind the disk, and
+                // nobody may take it for current.
+                for path in paths {
+                    a.mark(path);
+                }
                 let done = op(a, place.swap_context()).await;
                 a.unsettled = done.is_err();
-                a.mark(path);
                 a.answer(tx, done)
             })
         }))

@@ -23,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use attnsync_clock::Clock;
-use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path, conflict_original_path};
+use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_store::{
     AgreedRow, EntryKind, Intent, IntentCompletion, IntentOp, NfcPath, PathRow, Store,
 };
@@ -33,6 +33,7 @@ use crate::entry::{
     is_exists_or_is_dir, is_missing_or_not_dir, join_rel_to_root, parent_of_target,
     racy_synthetic_row, read_entry_kind,
 };
+use crate::scan::conflict_fields;
 use crate::swap::{CrashPoint, SwapContext, SwapError, SwapOutcome};
 use crate::trash::{fallback_trash_dir, move_to_trash};
 use crate::{Disk, FileType, is_special_file_error};
@@ -120,7 +121,9 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                 self.settle_delete_dir(intent, change, parent_usable).await
             }
             IntentOp::Delete => self.settle_delete(intent, change, parent_usable).await,
-            IntentOp::Rename => self.settle_rename(intent, change, parent_usable).await,
+            IntentOp::Rename | IntentOp::ConflictCopy => {
+                self.settle_rename(intent, change, parent_usable).await
+            }
         }
     }
 
@@ -267,6 +270,9 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let done = parent_usable
             && !matches!(change, Change::NotMade(_))
             && match self.exact_meta(to).await? {
+                // The name was free, and nobody else makes one with this machine and
+                // this content in it. People may have saved under both names since.
+                Some(_) if intent.op == IntentOp::ConflictCopy => true,
                 Some(m) => {
                     m.inode == intent.stage_inode || self.exact_meta(&intent.path).await?.is_none()
                 }
@@ -307,6 +313,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         } else {
             None
         };
+        let original = self.original_for(intent).await?;
         let row = match &meta {
             Some(meta) => {
                 let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
@@ -347,9 +354,11 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         };
         // Someone may have saved over the new content already. The table still
         // says what the engine put there, so that save is an edit on top of it.
-        let recorded = row
-            .clone()
-            .unwrap_or_else(|| racy_synthetic_row(&intent.path, new_entry.clone()));
+        let row = row.map(|row| with_original(row, original.clone()));
+        let recorded = row.clone().unwrap_or_else(|| {
+            let row = racy_synthetic_row(&intent.path, new_entry.clone());
+            with_original(row, original)
+        });
         let counter = self
             .commit(
                 intent,
@@ -585,7 +594,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             if self.may_write_in(intent, &dir_abs).await? {
                 let place = format!("{dir}/{}", rel.file_name());
                 match self
-                    .place_conflict(rel, &place, &dir_abs, src_abs, kind)
+                    .place_conflict(intent, &place, &dir_abs, src_abs, kind)
                     .await
                 {
                     Err(SwapError::Io(e)) if is_no_place(&e) => {}
@@ -602,7 +611,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             self.disk.set_writable(root, true).await?;
         }
         let placed = self
-            .place_conflict(rel, rel.file_name(), root, src_abs, kind)
+            .place_conflict(intent, rel.file_name(), root, src_abs, kind)
             .await;
         self.restore_read_only(root, lift).await?;
         placed
@@ -610,23 +619,19 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
 
     async fn place_conflict(
         &self,
-        original: &NfcPath,
+        intent: &Intent,
         place: &str,
         dir_abs: &Path,
         src_abs: &Path,
         kind: Option<&EntryKind>,
     ) -> Result<Option<PathRow>, SwapError> {
+        let original = &intent.path;
         let invalid = |e: String| {
             SwapError::InvalidArgument(format!("no conflict copy name for {original}: {e}"))
         };
         let place = RelPath::parse(place).map_err(|e| invalid(e.to_string()))?;
         let short_hash = conflict_short_hash(kind, original);
-        // A copy of a conflict copy names the file both came from.
-        let copy_of = RelPath::parse(original.as_str())
-            .ok()
-            .and_then(|r| conflict_original_path(&r))
-            .and_then(|o| NfcPath::parse(o.as_str()).ok())
-            .unwrap_or_else(|| original.clone());
+        let copy_of = (self.original_for(intent).await?).unwrap_or_else(|| original.clone());
         let mut tried: BTreeSet<RelPath> = BTreeSet::new();
         for _ in 0..MAX_CONFLICT_PLACE_ATTEMPTS {
             let candidate = self.conflict_name(&place, short_hash, &tried);
@@ -670,6 +675,26 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             io::ErrorKind::AlreadyExists,
             format!("exhausted conflict copy names for {original}"),
         )))
+    }
+
+    /// What an entry at the intent's path is a copy of, if it is a conflict copy. A
+    /// peer that sent one says so, because the name can be cut.
+    async fn original_for(&self, intent: &Intent) -> Result<Option<NfcPath>, SwapError> {
+        match &intent.original {
+            Some(original) => Ok(Some(original.clone())),
+            None => self.original_of(&intent.path).await,
+        }
+    }
+
+    /// What `path` is a copy of, if it is a conflict copy. A copy of a conflict copy
+    /// names the file both came from.
+    pub(crate) async fn original_of(&self, path: &NfcPath) -> Result<Option<NfcPath>, SwapError> {
+        let (is_conflict, by_name) = conflict_fields(path);
+        if !is_conflict {
+            return Ok(None);
+        }
+        let row = self.store.get_path(path).await?;
+        Ok(row.and_then(|row| row.original).or(by_name))
     }
 
     fn conflict_name(
@@ -735,7 +760,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         .await?)
     }
 
-    async fn exact_meta(&self, rel: &NfcPath) -> Result<Option<crate::Meta>, SwapError> {
+    pub(crate) async fn exact_meta(&self, rel: &NfcPath) -> Result<Option<crate::Meta>, SwapError> {
         entry_meta_with_exact_spelling(self.disk, self.ctx.root, rel, self.ctx.fs_behavior).await
     }
 
@@ -825,6 +850,14 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         if let Some(hook) = self.ctx.hook {
             hook.on_point(point).await;
         }
+    }
+}
+
+/// The row of a conflict copy names its original. No other row has one.
+fn with_original(row: PathRow, original: Option<NfcPath>) -> PathRow {
+    PathRow {
+        original: original.filter(|_| row.is_conflict),
+        ..row
     }
 }
 

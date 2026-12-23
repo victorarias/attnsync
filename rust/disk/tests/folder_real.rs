@@ -193,7 +193,7 @@ async fn a_save_before_the_swap_is_a_conflict_copy() {
     let done = folder
         .apply_replace(
             path("a.md"),
-            Some(file_kind(b"OLD")),
+            file_kind(b"OLD"),
             bytes(b"NEW"),
             ApplyMeta::default(),
         )
@@ -246,7 +246,7 @@ async fn a_folder_that_appears_before_the_swap_is_swapped_back() {
     let done = folder
         .apply_replace(
             path("a.md"),
-            Some(file_kind(b"OLD")),
+            file_kind(b"OLD"),
             bytes(b"NEW"),
             ApplyMeta::default(),
         )
@@ -309,7 +309,7 @@ async fn a_symlink_that_takes_the_name_is_not_followed() {
     folder
         .apply_replace(
             path("a.md"),
-            Some(file_kind(b"OLD")),
+            file_kind(b"OLD"),
             bytes(b"NEW"),
             ApplyMeta::default(),
         )
@@ -380,7 +380,7 @@ async fn a_replace_keeps_the_permissions_of_the_file() {
                 }
             };
             let done = folder
-                .apply_replace(path(&rel), Some(expected), content, ApplyMeta::default())
+                .apply_replace(path(&rel), expected, content, ApplyMeta::default())
                 .await
                 .unwrap();
             assert!(
@@ -603,7 +603,7 @@ async fn killed_engine() {
         }
         _ => {
             folder
-                .apply_replace(path("a.md"), Some(old), bytes(b"NEW"), meta)
+                .apply_replace(path("a.md"), old, bytes(b"NEW"), meta)
                 .await
         }
     };

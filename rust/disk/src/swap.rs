@@ -23,15 +23,15 @@ use unicode_normalization::UnicodeNormalization;
 use crate::entry::{
     check_exact_spelling, collect_deletable_junk, folder_meta, is_deterministic_non_mutating_io,
     is_exists_or_is_dir, is_missing_or_not_dir, is_unreadable_err, join_rel_to_root,
-    parent_of_target, read_entry_kind,
+    parent_of_target, read_entry_kind, row_is_of,
 };
 use crate::ignore::IgnoreList;
-use crate::scan::{ScanError, check_folder_health};
+use crate::scan::{ScanError, check_folder_health, conflict_fields};
 use crate::settle::{Change, Env};
 use crate::stage::{
     PreparedStage, StageAllocator, StagedContent, find_free_stage_name, keep_mode_of, prepare_stage,
 };
-use crate::{Disk, FileType, FsBehavior, is_special_file_error, is_swap_unsupported};
+use crate::{Disk, FileType, FsBehavior, Meta, is_special_file_error, is_swap_unsupported};
 
 /// Deterministic hook points for C420 real-disk race and `kill -9` tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +47,9 @@ pub enum CrashPoint {
     AfterDeleteRenameBeforeDispose,
     BeforeRenameCase,
     AfterRenameCaseBeforeComplete,
+    /// The entry was checked and is about to move to its conflict copy's name.
+    BeforeConflictCopy,
+    AfterConflictCopyBeforeComplete,
 }
 
 /// Optional async hook invoked at [`CrashPoint`]s (zero overhead when `None`).
@@ -141,6 +144,9 @@ pub struct ApplyMeta {
     pub agreed: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
     pub bump_counter: bool,
+    /// If the path is a conflict copy: what it is a copy of. Its name says so too,
+    /// but a long name was cut.
+    pub original: Option<NfcPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +162,8 @@ pub enum SwapOutcome {
     },
     UnexpectedDir,
     AlreadyExists,
+    /// The path does not hold what the caller expects. What a person wrote is
+    /// still there, or in `restored_as_conflict`.
     TargetChanged {
         restored_as_conflict: Option<PathRow>,
     },
@@ -166,6 +174,9 @@ pub enum SwapOutcome {
     },
 }
 
+/// Puts `content` where `expected` is. An edit that came first keeps its name: the
+/// answer is then [`SwapOutcome::TargetChanged`]. One that lands in the moment
+/// between that check and the swap becomes a conflict copy.
 #[expect(clippy::too_many_arguments, reason = "swap parameters are distinct")]
 pub async fn apply_replace<D: Disk, C: Clock>(
     disk: &D,
@@ -173,7 +184,7 @@ pub async fn apply_replace<D: Disk, C: Clock>(
     store: &Store,
     ctx: &SwapContext<'_>,
     path: NfcPath,
-    expected: Option<EntryKind>,
+    expected: EntryKind,
     content: StagedContent,
     meta: ApplyMeta,
 ) -> Result<SwapOutcome, SwapError> {
@@ -183,7 +194,8 @@ pub async fn apply_replace<D: Disk, C: Clock>(
         store,
         ctx,
     };
-    let (parent_was_ro, staged) = match env.check_and_stage(&path, content, true).await? {
+    let checked = env.check_and_stage(&path, content, Some(&expected));
+    let (parent_was_ro, staged) = match checked.await? {
         Ok(ready) => ready,
         Err(refused) => return Ok(refused),
     };
@@ -192,7 +204,7 @@ pub async fn apply_replace<D: Disk, C: Clock>(
         stage_path: staged.stage_name,
         stage_inode: staged.inode,
         parent_was_ro,
-        expected,
+        expected: Some(expected),
         new_entry: Some(staged.kind),
         ..new_intent(IntentOp::Replace, path, meta)
     };
@@ -225,7 +237,7 @@ pub async fn apply_create<D: Disk, C: Clock>(
         store,
         ctx,
     };
-    let (parent_was_ro, staged) = match env.check_and_stage(&path, content, false).await? {
+    let (parent_was_ro, staged) = match env.check_and_stage(&path, content, None).await? {
         Ok(ready) => ready,
         Err(refused) => return Ok(refused),
     };
@@ -309,18 +321,16 @@ pub async fn apply_delete<D: Disk, C: Clock>(
     let changed = SwapOutcome::TargetChanged {
         restored_as_conflict: None,
     };
-    let stage_inode = match disk.lstat(&target_abs).await {
-        Ok(m) if m.file_type == FileType::Dir => return Ok(changed),
-        Ok(m) => m.inode,
-        Err(e) if is_special_file_error(&e) => return Ok(changed),
-        Err(e) if is_missing_or_not_dir(&e) => return Ok(SwapOutcome::TargetMissing),
-        Err(e) => return Err(SwapError::Io(e)),
+    let found = match env.check_expected(&path, &expected).await? {
+        Ok(found) if found.file_type == FileType::Dir => return Ok(changed),
+        Ok(found) => found,
+        Err(refused) => return Ok(refused),
     };
     let (stage_path, stage_abs) =
         find_free_stage_name(disk, ctx.stage_dir, ctx.stage_alloc).await?;
     let intent = NewIntent {
         stage_path,
-        stage_inode,
+        stage_inode: found.inode,
         parent_was_ro,
         expected: Some(expected),
         ..new_intent(IntentOp::Delete, path, meta)
@@ -522,6 +532,71 @@ pub async fn apply_rename_case<D: Disk, C: Clock>(
     .await
 }
 
+/// Moves `from` aside to `to`, a conflict-copy name in the same folder, if it still
+/// is `expected`. For a folder, that it is one is enough. It never replaces what is
+/// at `to`. With `meta.agreed`, nothing at or below `from` is agreed any more, so
+/// the home's version arrives there as a new file.
+#[expect(clippy::too_many_arguments, reason = "swap parameters are distinct")]
+pub async fn apply_conflict_copy<D: Disk, C: Clock>(
+    disk: &D,
+    clock: &C,
+    store: &Store,
+    ctx: &SwapContext<'_>,
+    from: NfcPath,
+    to: NfcPath,
+    expected: EntryKind,
+    meta: ApplyMeta,
+) -> Result<SwapOutcome, SwapError> {
+    let env = Env {
+        disk,
+        clock,
+        store,
+        ctx,
+    };
+    if from.parent() != to.parent() || from == to || !conflict_fields(&to).0 {
+        return Err(SwapError::InvalidArgument(format!(
+            "{to} is no name for a conflict copy of {from}"
+        )));
+    }
+    let parent_was_ro = match env.check(&from).await? {
+        Ok(ro) => ro,
+        Err(refused) => return Ok(refused),
+    };
+    if let Err(refused) = env.check_new_name(&to).await? {
+        return Ok(refused);
+    }
+    if env.exact_meta(&to).await?.is_some() {
+        return Ok(SwapOutcome::AlreadyExists);
+    }
+    let found = match env.check_expected(&from, &expected).await? {
+        Ok(found) => found,
+        Err(refused) => return Ok(refused),
+    };
+    let from_abs = join_rel_to_root(ctx.root, &from);
+    let to_abs = join_rel_to_root(ctx.root, &to);
+    let intent = NewIntent {
+        original: Some(env.original_of(&from).await?.unwrap_or(from.clone())),
+        to_path: Some(to.clone()),
+        stage_inode: found.inode,
+        parent_was_ro,
+        expected: Some(expected),
+        ..new_intent(IntentOp::ConflictCopy, from, meta)
+    };
+    env.carry_out(intent, None, async {
+        env.fire(CrashPoint::BeforeConflictCopy).await;
+        match disk.rename_noreplace(&from_abs, &to_abs).await {
+            Ok(()) => {
+                env.fire(CrashPoint::AfterConflictCopyBeforeComplete).await;
+                Ok(Change::Made)
+            }
+            Err(e) if is_exists_or_is_dir(&e) => Ok(Change::NotMade(env.taken(&to).await)),
+            Err(e) if is_missing_or_not_dir(&e) => Ok(Change::NotMade(SwapOutcome::TargetMissing)),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+}
+
 fn new_intent(op: IntentOp, path: NfcPath, meta: ApplyMeta) -> NewIntent {
     NewIntent {
         op,
@@ -534,6 +609,7 @@ fn new_intent(op: IntentOp, path: NfcPath, meta: ApplyMeta) -> NewIntent {
         target_was_ro: false,
         expected: None,
         new_entry: None,
+        original: meta.original,
         agreed_stamp: meta.agreed,
         accepted: meta.accepted,
         bump_counter: meta.bump_counter,
@@ -568,43 +644,81 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         Ok(checked)
     }
 
-    /// [`Self::check`], then the content in the stage. A refusal sends a file
-    /// that was staged before the call to the trash.
+    /// Whether `path` still holds `expected`, and what a stat says of it. Reads the
+    /// file only if the table's row is not of this very entry.
+    async fn check_expected(
+        &self,
+        path: &NfcPath,
+        expected: &EntryKind,
+    ) -> Result<Result<Meta, SwapOutcome>, SwapError> {
+        let abs = join_rel_to_root(self.ctx.root, path);
+        let changed = SwapOutcome::TargetChanged {
+            restored_as_conflict: None,
+        };
+        let meta = match self.disk.lstat(&abs).await {
+            Ok(meta) => meta,
+            Err(e) if is_special_file_error(&e) => return Ok(Err(changed)),
+            Err(e) if is_missing_or_not_dir(&e) => return Ok(Err(SwapOutcome::TargetMissing)),
+            Err(e) => return Err(SwapError::Io(e)),
+        };
+        if meta.file_type == FileType::Dir {
+            let is_folder = *expected == EntryKind::Folder;
+            return Ok(if is_folder { Ok(meta) } else { Err(changed) });
+        }
+        let row = self.store.get_path(path).await?;
+        let holds = match row.filter(|row| row_is_of(row, &meta)) {
+            Some(row) => row.kind == *expected,
+            None => {
+                let read = tokio::select! {
+                    read = read_entry_kind(self.disk, &abs, &meta) => read,
+                    () = self.ctx.cancel.cancelled() => return Err(StoreError::Cancelled.into()),
+                };
+                match read {
+                    Ok(kind) => kind == *expected,
+                    Err(SwapError::Io(e)) if is_missing_or_not_dir(&e) => {
+                        return Ok(Err(SwapOutcome::TargetMissing));
+                    }
+                    // A folder took its name between the two calls.
+                    Err(SwapError::Io(e))
+                        if is_unreadable_err(&e) || e.kind() == io::ErrorKind::IsADirectory =>
+                    {
+                        false
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        Ok(if holds { Ok(meta) } else { Err(changed) })
+    }
+
+    /// [`Self::check`], then the content in the stage. With `replaces`, the target
+    /// must still be that. A refusal sends a file that was staged before the call
+    /// to the trash.
     async fn check_and_stage(
         &self,
         path: &NfcPath,
         content: StagedContent,
-        target_must_exist: bool,
+        replaces: Option<&EntryKind>,
     ) -> Result<Result<(bool, PreparedStage), SwapOutcome>, SwapError> {
-        let checked = if target_must_exist {
-            self.check(path).await
-        } else {
-            self.check_new_name(path).await
+        let checked = async {
+            let Some(expected) = replaces else {
+                return Ok((self.check_new_name(path).await?).map(|ro| (ro, None)));
+            };
+            let parent_was_ro = match self.check(path).await? {
+                Ok(ro) => ro,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            let found = self.check_expected(path, expected).await?;
+            Ok(found.map(|meta| (parent_was_ro, Some(meta))))
         };
-        let refusal = match checked {
-            Ok(Ok(parent_was_ro)) => {
-                let target_abs = join_rel_to_root(self.ctx.root, path);
-                match self.disk.lstat(&target_abs).await {
-                    Err(e) if target_must_exist && is_missing_or_not_dir(&e) => {
-                        Ok(SwapOutcome::TargetMissing)
-                    }
-                    Err(e) if target_must_exist && !is_special_file_error(&e) => {
-                        Err(SwapError::Io(e))
-                    }
-                    target => {
-                        let staged = prepare_stage(
-                            self.disk,
-                            self.ctx.stage_dir,
-                            self.ctx.stage_alloc,
-                            content,
-                        )
-                        .await?;
-                        if let Ok(replaced) = target {
-                            keep_mode_of(self.disk, &replaced, &staged).await?;
-                        }
-                        return Ok(Ok((parent_was_ro, staged)));
-                    }
+        let refusal = match checked.await {
+            Ok(Ok((parent_was_ro, replaced))) => {
+                let (stage_dir, alloc) = (self.ctx.stage_dir, self.ctx.stage_alloc);
+                let staged = prepare_stage(self.disk, stage_dir, alloc, content).await?;
+                if let Some(replaced) = replaced {
+                    keep_mode_of(self.disk, &replaced, &staged).await?;
                 }
+                return Ok(Ok((parent_was_ro, staged)));
             }
             Ok(Err(outcome)) => Ok(outcome),
             Err(e) => Err(e),
@@ -722,6 +836,7 @@ fn noted(id: i64, new: NewIntent) -> Intent {
         target_was_ro: new.target_was_ro,
         expected: new.expected,
         new_entry: new.new_entry,
+        original: new.original,
         agreed_from: new.agreed_from,
         agreed_stamp: new.agreed_stamp,
         accepted: new.accepted,

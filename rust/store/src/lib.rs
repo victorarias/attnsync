@@ -1,5 +1,5 @@
 //! Per-folder SQLite store for attnsync (`paths`, `agreed`, `meta`, `intents`,
-//! `accepted` — schema v1).
+//! `accepted`, `offers` — schema v1).
 //!
 //! Production runs SQLite's native OS VFS on one dedicated OS thread per folder
 //! ([`DbBackend::Native`]). The simulation runs SQLite inline on its single
@@ -17,7 +17,7 @@ pub use schema::CURRENT_SCHEMA_VERSION;
 pub use store::Store;
 pub use types::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
-    FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role,
-    StoreError,
+    FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer,
+    OfferedChange, PathRow, Role, StoreError,
 };
 pub use vfs::{DbBackend, VfsAccess, VfsDisk, VfsFile};

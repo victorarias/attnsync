@@ -99,6 +99,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             }),
             accepted: None,
             bump_counter: true,
+            original: None,
         },
     )
     .await
@@ -129,6 +130,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             }),
             accepted: None,
             bump_counter: true,
+            original: None,
         },
     )
     .await
@@ -146,10 +148,10 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
         &store,
         &ctx,
         NfcPath::parse("ro/a.txt").unwrap(),
-        Some(EntryKind::File {
+        EntryKind::File {
             hash: blake3_hash(b"hello world"),
             exec: true,
-        }),
+        },
         StagedContent::Bytes {
             bytes: b"v2".to_vec(),
             hash: blake3_hash(b"v2"),
@@ -163,6 +165,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             }),
             accepted: None,
             bump_counter: true,
+            original: None,
         },
     )
     .await
@@ -194,6 +197,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             }),
             accepted: None,
             bump_counter: true,
+            original: None,
         },
     )
     .await
@@ -236,18 +240,17 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     );
     assert!(std::fs::symlink_metadata(&fifo_path).is_ok());
 
-    // 4b. `apply_replace` displacing a FIFO places it at a conflict path
-    //     without blocking and installs the new file cleanly.
+    // 4b. A replace leaves a FIFO where it is, and does not block on it.
     let r_rep_fifo = apply_replace(
         &disk,
         &clock,
         &store,
         &ctx,
         NfcPath::parse("pipe.txt").unwrap(),
-        Some(EntryKind::File {
+        EntryKind::File {
             hash: blake3_hash(b"expected-regular"),
             exec: false,
-        }),
+        },
         StagedContent::Bytes {
             bytes: b"after-fifo".to_vec(),
             hash: blake3_hash(b"after-fifo"),
@@ -258,14 +261,9 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     )
     .await
     .unwrap();
-    assert!(matches!(
-        r_rep_fifo,
-        SwapOutcome::ReplacedWithConflict {
-            conflict_row: None,
-            ..
-        }
-    ));
-    assert_eq!(std::fs::read(&fifo_path).unwrap(), b"after-fifo");
+    assert_eq!(r_rep_fifo, r_del_fifo);
+    let left = std::fs::symlink_metadata(&fifo_path).unwrap();
+    assert!(!left.is_file());
 
     // 4c. Simulated crash recovery with a real FIFO sitting in stage MUST
     //     complete without wedging!
@@ -300,6 +298,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             agreed_from: None,
             accepted: None,
             bump_counter: true,
+            original: None,
         })
         .await
         .unwrap();
@@ -347,9 +346,9 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
             &store,
             &ctx,
             NfcPath::parse("badlink").unwrap(),
-            Some(EntryKind::Symlink {
+            EntryKind::Symlink {
                 target: "good".into(),
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"replaced-badlink".to_vec(),
                 hash: blake3_hash(b"replaced-badlink"),
@@ -360,14 +359,11 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            r_rep_bad,
-            SwapOutcome::ReplacedWithConflict {
-                conflict_row: None,
-                ..
-            }
-        ));
-        assert_eq!(std::fs::read(&link_path).unwrap(), b"replaced-badlink");
+        assert_eq!(r_rep_bad, r_del_bad);
+        assert_eq!(
+            std::fs::read_link(&link_path).unwrap().as_os_str(),
+            bad_target
+        );
     }
 
     // 6. Delete dir with `(?d)` junk + prune trash after 31 days + full scan.
@@ -487,10 +483,10 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
         &store,
         &ctx_hook,
         NfcPath::parse("doc.md").unwrap(),
-        Some(EntryKind::File {
+        EntryKind::File {
             hash: blake3_hash(b"OLD"),
             exec: false,
-        }),
+        },
         StagedContent::Folder,
         ApplyMeta::default(),
     )
@@ -531,10 +527,10 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
         &store,
         &ctx,
         NfcPath::parse("held.txt").unwrap(),
-        Some(EntryKind::File {
+        EntryKind::File {
             hash: blake3_hash(b"BEFORE-APPLY"),
             exec: false,
-        }),
+        },
         StagedContent::Bytes {
             bytes: b"REMOTE-REPLACED".to_vec(),
             hash: blake3_hash(b"REMOTE-REPLACED"),

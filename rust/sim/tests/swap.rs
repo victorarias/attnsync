@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
     ApplyMeta, CrashPoint, DEFAULT_TRASH_MAX_AGE, Disk, IgnoreList, IgnoreRule, RACY_WINDOW,
     ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
-    SwapError, SwapHook, SwapOutcome, apply_create, apply_create_dir, apply_delete,
-    apply_delete_dir, apply_rename_case, apply_replace, fallback_trash_dir, move_to_trash,
-    prune_folder_trash, prune_trash, recover_intents, settle_pending,
+    SwapError, SwapHook, SwapOutcome, apply_conflict_copy, apply_create, apply_create_dir,
+    apply_delete, apply_delete_dir, apply_rename_case, apply_replace, fallback_trash_dir,
+    move_to_trash, prune_folder_trash, prune_trash, recover_intents, settle_pending,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
@@ -114,6 +115,72 @@ impl SwapHook for FnHook {
         }
         Box::pin(async {})
     }
+}
+
+/// The user saves `path` between the last check and the swap.
+fn saves_before_swap(st: &Storage, path: &str, body: &'static [u8]) -> FnHook {
+    let (st, path) = (st.clone(), Path::new(FOLDER).join(path));
+    FnHook {
+        target_point: CrashPoint::BeforeSwap,
+        action: Box::new(move || {
+            st.user_write(&path, body, false).unwrap();
+        }),
+    }
+}
+
+/// The user saves `path` between the last check and the delete.
+fn saves_before_delete(st: &Storage, path: &str, body: &'static [u8]) -> FnHook {
+    FnHook {
+        target_point: CrashPoint::BeforeDeleteRename,
+        ..saves_before_swap(st, path, body)
+    }
+}
+
+/// The user's save, if there is one, comes first at every point.
+struct SaveFirst<H>(Option<FnHook>, H);
+
+impl<H: SwapHook> SwapHook for SaveFirst<H> {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(save) = &self.0 {
+                save.on_point(point).await;
+            }
+            self.1.on_point(point).await;
+        })
+    }
+}
+
+/// The name of a conflict copy of `path` with this content.
+fn copy_name(path: &str, body: &[u8]) -> NfcPath {
+    let hash = blake3_hash(body).0;
+    let short = [hash[0], hash[1], hash[2], hash[3]];
+    let path = RelPath::parse(path).unwrap();
+    let name = conflict_copy_path(&path, &machine_tag(), short, |_| false);
+    NfcPath::parse(name.as_str()).unwrap()
+}
+
+/// A path is agreed only in a folder that is.
+async fn agree(store: &Store, folders: &[&str], files: &[(&str, &[u8])]) {
+    let folders = folders.iter().map(|path| (*path, EntryKind::Folder));
+    let files = files.iter().map(|(path, body)| {
+        let (hash, exec) = (blake3_hash(body), false);
+        (*path, EntryKind::File { hash, exec })
+    });
+    let rows = folders.chain(files).map(|(path, kind)| AgreedRow {
+        path: NfcPath::parse(path).unwrap(),
+        kind,
+    });
+    store
+        .record_agreed_batch(attnsync_store::AgreedBatch {
+            upserts: rows.collect(),
+            deletes: vec![],
+            stamp: AgreedStamp {
+                term: "T1".into(),
+                counter: 1,
+            },
+        })
+        .await
+        .unwrap();
 }
 
 fn tree_contains_file_bytes(tree: &BTreeMap<String, Item>, expected: &[u8]) -> bool {
@@ -378,6 +445,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
                 }),
                 accepted: None,
                 bump_counter: true,
+                original: None,
             },
         )
         .await
@@ -405,6 +473,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
                 }),
                 accepted: None,
                 bump_counter: true,
+                original: None,
             },
         )
         .await
@@ -487,10 +556,10 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             &store,
             &ctx_rep_race,
             NfcPath::parse("sub/a.txt").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"hello"),
                 exec: true,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"remote-v2".to_vec(),
                 hash: blake3_hash(b"remote-v2"),
@@ -504,6 +573,7 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
                 }),
                 accepted: None,
                 bump_counter: true,
+                original: None,
             },
         )
         .await
@@ -562,10 +632,10 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             &store,
             &ctx_dir_race,
             NfcPath::parse("dir_race.txt").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"old"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"new".to_vec(),
                 hash: blake3_hash(b"new"),
@@ -698,10 +768,10 @@ fn swap_replace_create_delete_dirs_rename_case_and_races() {
             &store,
             &ctx,
             NfcPath::parse("ro/a.txt").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"orig"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"new".to_vec(),
                 hash: blake3_hash(b"new"),
@@ -764,9 +834,10 @@ enum SwapScenario {
     DeleteDirWithJunk,
     RenameCaseApfs3WayRo,
     ReplaceCrossFsTrash,
+    ConflictCopyRo,
 }
 
-const ALL_SCENARIOS: [SwapScenario; 12] = [
+const ALL_SCENARIOS: [SwapScenario; 13] = [
     SwapScenario::ReplaceMatchRo,
     SwapScenario::ReplaceConflict,
     SwapScenario::ReplaceUnexpectedDir,
@@ -779,6 +850,7 @@ const ALL_SCENARIOS: [SwapScenario; 12] = [
     SwapScenario::DeleteDirWithJunk,
     SwapScenario::RenameCaseApfs3WayRo,
     SwapScenario::ReplaceCrossFsTrash,
+    SwapScenario::ConflictCopyRo,
 ];
 
 #[test]
@@ -832,7 +904,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                     // Initial fixture per scenario.
                     let mut expect_ro_parent: Option<&str> = None;
                     match scenario {
-                        SwapScenario::ReplaceMatchRo => {
+                        SwapScenario::ReplaceMatchRo | SwapScenario::ConflictCopyRo => {
                             st.user_mkdir(Path::new("/folder/ro")).unwrap();
                             st.user_write(Path::new("/folder/ro/doc.md"), b"OLD-V1", false)
                                 .unwrap();
@@ -840,6 +912,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                             expect_ro_parent = Some("/folder/ro");
                         }
                         SwapScenario::ReplaceConflict
+                        | SwapScenario::DeleteChangedTarget
                         | SwapScenario::ReplaceUnexpectedDir
                         | SwapScenario::ReplaceFileWithFolder
                         | SwapScenario::ReplaceFileWithSymlink
@@ -859,10 +932,6 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 .unwrap();
                             st.user_set_mode(Path::new("/folder/ro"), 0o555).unwrap();
                             expect_ro_parent = Some("/folder/ro");
-                        }
-                        SwapScenario::DeleteChangedTarget => {
-                            st.user_write(Path::new("/folder/doc.md"), b"USER-EDITED", false)
-                                .unwrap();
                         }
                         SwapScenario::DeleteDirWithJunk => {
                             st.user_mkdir(Path::new("/folder/olddir")).unwrap();
@@ -902,24 +971,19 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
                         .await
                         .unwrap();
-                    if matches!(scenario, SwapScenario::RenameCaseApfs3WayRo) {
-                        store
-                            .record_agreed_batch(attnsync_store::AgreedBatch {
-                                upserts: vec![AgreedRow {
-                                    path: NfcPath::parse("ro/notes.md").unwrap(),
-                                    kind: EntryKind::File {
-                                        hash: blake3_hash(b"CASE-BODY"),
-                                        exec: false,
-                                    },
-                                }],
-                                deletes: vec![],
-                                stamp: AgreedStamp {
-                                    term: "T1".into(),
-                                    counter: 1,
-                                },
-                            })
-                            .await
-                            .unwrap();
+                    match scenario {
+                        SwapScenario::RenameCaseApfs3WayRo => {
+                            agree(&store, &["ro"], &[("ro/notes.md", b"CASE-BODY")]).await;
+                        }
+                        SwapScenario::ConflictCopyRo => {
+                            agree(&store, &["ro"], &[("ro/doc.md", b"AGREED")]).await;
+                        }
+                        SwapScenario::ReplaceMatchRo
+                        | SwapScenario::CreateRo
+                        | SwapScenario::DeleteMatchRo => {
+                            agree(&store, &["ro"], &[]).await;
+                        }
+                        _ => {}
                     }
 
                     // For ReplaceUnexpectedDir, swap the target for a directory
@@ -939,9 +1003,14 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                             }
                         }),
                     };
-                    let hook_ref: Option<&dyn SwapHook> =
-                        matches!(scenario, SwapScenario::ReplaceUnexpectedDir)
-                            .then_some(&dir_hook as &dyn SwapHook);
+                    let edit_hook = saves_before_swap(&st, "doc.md", b"EDITED");
+                    let delete_hook = saves_before_delete(&st, "doc.md", b"EDITED");
+                    let hook_ref: Option<&dyn SwapHook> = match scenario {
+                        SwapScenario::ReplaceUnexpectedDir => Some(&dir_hook),
+                        SwapScenario::ReplaceConflict => Some(&edit_hook),
+                        SwapScenario::DeleteChangedTarget => Some(&delete_hook),
+                        _ => None,
+                    };
                     let alloc = StageAllocator::new(1);
                     let ctx = make_ctx(beh, &ignores, &machine, &alloc, hook_ref);
                     let now = clock.now();
@@ -952,6 +1021,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         }),
                         accepted: Some(("outpost-1".into(), 7)),
                         bump_counter: true,
+                        original: None,
                     };
 
                     // Arm the crash fault at write `after`.
@@ -969,10 +1039,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("ro/doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -990,10 +1060,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
-                                    hash: blake3_hash(b"DIFFERENT-EXPECTED"),
+                                EntryKind::File {
+                                    hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1011,10 +1081,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1032,10 +1102,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Folder,
                                 meta,
                             )
@@ -1048,10 +1118,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Symlink {
                                     target: "other.md".into(),
                                 },
@@ -1110,7 +1180,7 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
                                 EntryKind::File {
-                                    hash: blake3_hash(b"STALE-EXPECTED"),
+                                    hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
                                 },
                                 meta,
@@ -1124,6 +1194,22 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("olddir").unwrap(),
+                                meta,
+                            )
+                            .await
+                        }
+                        SwapScenario::ConflictCopyRo => {
+                            apply_conflict_copy(
+                                &disk,
+                                &clock,
+                                &store,
+                                &ctx,
+                                NfcPath::parse("ro/doc.md").unwrap(),
+                                copy_name("ro/doc.md", b"OLD-V1"),
+                                EntryKind::File {
+                                    hash: blake3_hash(b"OLD-V1"),
+                                    exec: false,
+                                },
                                 meta,
                             )
                             .await
@@ -1148,10 +1234,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1164,6 +1250,10 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         }
                     };
 
+                    if let Ok(res) = &res {
+                        let conflict = matches!(res, SwapOutcome::ReplacedWithConflict { .. });
+                        assert_eq!(conflict, matches!(scenario, SwapScenario::ReplaceConflict));
+                    }
                     crashed = st.fired().crashes > 0;
                     st.disarm();
                     if !crashed {
@@ -1237,10 +1327,15 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                             );
                         }
                         SwapScenario::ReplaceConflict => {
-                            // Unmatched OLD-V1 must remain in folder (either at target or as conflict copy!).
+                            // The edit stays in the folder, if the user got to make it.
+                            let edited = tree_contains_file_bytes(&folder_tree, b"EDITED");
+                            let unchanged = matches!(
+                                folder_tree.get("doc.md"),
+                                Some(Item::File { content, .. }) if content == b"OLD-V1"
+                            );
                             assert!(
-                                tree_contains_file_bytes(&folder_tree, b"OLD-V1"),
-                                "LOST conflicted OLD-V1 ({scenario:?}, {kind:?}, after={after}) folder={folder_tree:?}"
+                                edited || unchanged,
+                                "LOST the edit ({scenario:?}, {kind:?}, after={after}) folder={folder_tree:?}"
                             );
                         }
                         SwapScenario::ReplaceUnexpectedDir => {
@@ -1260,7 +1355,9 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                         }
                         SwapScenario::DeleteChangedTarget => {
                             assert!(
-                                tree_contains_file_bytes(&folder_tree, b"USER-EDITED"),
+                                // The user saves only if the crash has not come first.
+                                tree_contains_file_bytes(&folder_tree, b"EDITED")
+                                    || tree_contains_file_bytes(&folder_tree, b"OLD-V1"),
                                 "LOST changed delete target ({scenario:?}, {kind:?}, after={after})"
                             );
                         }
@@ -1268,6 +1365,16 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                             assert!(
                                 tree_contains_file_bytes(&folder_tree, b"CASE-BODY"),
                                 "LOST renamed file ({scenario:?}, {kind:?}, after={after})"
+                            );
+                        }
+                        SwapScenario::ConflictCopyRo => {
+                            let copy = copy_name("ro/doc.md", b"OLD-V1");
+                            let names = ["ro/doc.md", copy.as_str()];
+                            let held = names.map(|name| folder_tree.contains_key(name));
+                            assert!(
+                                held[0] ^ held[1]
+                                    && tree_contains_file_bytes(&folder_tree, b"OLD-V1"),
+                                "not under one name ({kind:?}, after={after}): {folder_tree:?}"
                             );
                         }
                         SwapScenario::CreateRo
@@ -1381,6 +1488,21 @@ fn c421_crash_at_every_disk_write_of_every_swap_kind_preserves_ledger_and_recove
                                 );
                             }
                         }
+                        SwapScenario::ConflictCopyRo => {
+                            // The name is free for the home's version only with the move.
+                            let moved = !folder_tree.contains_key("ro/doc.md");
+                            let agreed: Vec<_> =
+                                agreed_rows.iter().map(|r| r.path.as_str()).collect();
+                            let expected: &[&str] =
+                                if moved { &["ro"] } else { &["ro", "ro/doc.md"] };
+                            assert_eq!(agreed, expected, "{kind:?}, after={after}");
+                            assert_eq!(moved, accepted_committed);
+                            if moved {
+                                let copy = copy_name("ro/doc.md", b"OLD-V1");
+                                let row = store2.get_path(&copy).await.unwrap().unwrap();
+                                assert_eq!(row.original.unwrap().as_str(), "ro/doc.md");
+                            }
+                        }
                         SwapScenario::DeleteDirWithJunk => {
                             if accepted_committed {
                                 assert!(!folder_tree.contains_key("olddir"));
@@ -1449,18 +1571,18 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
     enum DbFailOp {
         ReplaceMatch,
         ReplaceConflict,
-        ReplaceExpectedNone,
         Create,
         Delete,
         RenameCase,
+        ConflictCopy,
     }
     let ops = [
         DbFailOp::ReplaceMatch,
         DbFailOp::ReplaceConflict,
-        DbFailOp::ReplaceExpectedNone,
         DbFailOp::Create,
         DbFailOp::Delete,
         DbFailOp::RenameCase,
+        DbFailOp::ConflictCopy,
     ];
 
     for (op_idx, op) in ops.into_iter().enumerate() {
@@ -1516,11 +1638,15 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                     under: Some(PathBuf::from(DB_DIR)),
                 });
                 let alloc = StageAllocator::new(1);
-                let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+                let edit = saves_before_swap(&st, "doc.md", b"EDIT-DB-FAIL");
+                let hook: Option<&dyn SwapHook> =
+                    matches!(op, DbFailOp::ReplaceConflict).then_some(&edit);
+                let ctx = make_ctx(beh, &ignores, &machine, &alloc, hook);
                 let meta = ApplyMeta {
                     agreed: None,
                     accepted: Some(("o1".into(), 1)),
                     bump_counter: true,
+                    original: None,
                 };
                 let res = match op {
                     DbFailOp::ReplaceMatch => {
@@ -1530,10 +1656,10 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                             &store,
                             &ctx,
                             NfcPath::parse("doc.md").unwrap(),
-                            Some(EntryKind::File {
+                            EntryKind::File {
                                 hash: blake3_hash(b"OLD-DB-FAIL"),
                                 exec: false,
-                            }),
+                            },
                             StagedContent::Bytes {
                                 bytes: b"NEW-DB-FAIL".to_vec(),
                                 hash: blake3_hash(b"NEW-DB-FAIL"),
@@ -1551,28 +1677,10 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                             &store,
                             &ctx,
                             NfcPath::parse("doc.md").unwrap(),
-                            Some(EntryKind::File {
-                                hash: blake3_hash(b"OTHER-EXPECTED"),
+                            EntryKind::File {
+                                hash: blake3_hash(b"OLD-DB-FAIL"),
                                 exec: false,
-                            }),
-                            StagedContent::Bytes {
-                                bytes: b"NEW-DB-FAIL".to_vec(),
-                                hash: blake3_hash(b"NEW-DB-FAIL"),
-                                exec: false,
-                                mtime: clock.now(),
                             },
-                            meta,
-                        )
-                        .await
-                    }
-                    DbFailOp::ReplaceExpectedNone => {
-                        apply_replace(
-                            &disk,
-                            &clock,
-                            &store,
-                            &ctx,
-                            NfcPath::parse("doc.md").unwrap(),
-                            None,
                             StagedContent::Bytes {
                                 bytes: b"NEW-DB-FAIL".to_vec(),
                                 hash: blake3_hash(b"NEW-DB-FAIL"),
@@ -1607,6 +1715,22 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                             &store,
                             &ctx,
                             NfcPath::parse("doc.md").unwrap(),
+                            EntryKind::File {
+                                hash: blake3_hash(b"OLD-DB-FAIL"),
+                                exec: false,
+                            },
+                            meta,
+                        )
+                        .await
+                    }
+                    DbFailOp::ConflictCopy => {
+                        apply_conflict_copy(
+                            &disk,
+                            &clock,
+                            &store,
+                            &ctx,
+                            NfcPath::parse("doc.md").unwrap(),
+                            copy_name("doc.md", b"OLD-DB-FAIL"),
                             EntryKind::File {
                                 hash: blake3_hash(b"OLD-DB-FAIL"),
                                 exec: false,
@@ -1672,13 +1796,18 @@ fn c421_db_write_failures_during_swap_poison_store_and_recover_cleanly() {
                             "OLD-DB-FAIL lost after DB failure ({op:?}, after={after})"
                         );
                     }
-                    DbFailOp::ReplaceConflict | DbFailOp::ReplaceExpectedNone => {
+                    DbFailOp::ReplaceConflict => {
+                        // The user saves only if the op gets that far.
                         assert!(
-                            tree_contains_file_bytes(&folder_tree, b"OLD-DB-FAIL"),
-                            "conflicted OLD-DB-FAIL lost after DB failure ({op:?}, after={after})"
+                            tree_contains_file_bytes(&folder_tree, b"EDIT-DB-FAIL")
+                                || matches!(
+                                    folder_tree.get("doc.md"),
+                                    Some(Item::File { content, .. }) if content == b"OLD-DB-FAIL"
+                                ),
+                            "the edit is lost after DB failure ({op:?}, after={after})"
                         );
                     }
-                    DbFailOp::RenameCase => {
+                    DbFailOp::RenameCase | DbFailOp::ConflictCopy => {
                         assert!(
                             tree_contains_file_bytes(&folder_tree, b"OLD-DB-FAIL"),
                             "renamed OLD-DB-FAIL lost after DB failure ({op:?}, after={after})"
@@ -1707,6 +1836,7 @@ fn c421_crash_inside_recover_intents() {
         DeleteMatchRo,
         DeleteChangedTarget,
         RenameCaseApfs3WayRo,
+        ConflictCopyRo,
     }
     let cases = [
         RecCase::ReplaceMatchRo,
@@ -1716,6 +1846,7 @@ fn c421_crash_inside_recover_intents() {
         RecCase::DeleteMatchRo,
         RecCase::DeleteChangedTarget,
         RecCase::RenameCaseApfs3WayRo,
+        RecCase::ConflictCopyRo,
     ];
     let rec_faults = [
         FaultKind::CrashBefore {
@@ -1755,14 +1886,18 @@ fn c421_crash_inside_recover_intents() {
 
                     let mut expect_ro_parent: Option<&str> = None;
                     match case {
-                        RecCase::ReplaceMatchRo | RecCase::DeleteMatchRo => {
+                        RecCase::ReplaceMatchRo
+                        | RecCase::DeleteMatchRo
+                        | RecCase::ConflictCopyRo => {
                             st.user_mkdir(Path::new("/folder/ro")).unwrap();
                             st.user_write(Path::new("/folder/ro/doc.md"), b"OLD-V1", false)
                                 .unwrap();
                             st.user_set_mode(Path::new("/folder/ro"), 0o555).unwrap();
                             expect_ro_parent = Some("/folder/ro");
                         }
-                        RecCase::ReplaceConflict | RecCase::ReplaceUnexpectedDir => {
+                        RecCase::ReplaceConflict
+                        | RecCase::DeleteChangedTarget
+                        | RecCase::ReplaceUnexpectedDir => {
                             st.user_write(Path::new("/folder/doc.md"), b"OLD-V1", false)
                                 .unwrap();
                         }
@@ -1770,10 +1905,6 @@ fn c421_crash_inside_recover_intents() {
                             st.user_mkdir(Path::new("/folder/ro")).unwrap();
                             st.user_set_mode(Path::new("/folder/ro"), 0o555).unwrap();
                             expect_ro_parent = Some("/folder/ro");
-                        }
-                        RecCase::DeleteChangedTarget => {
-                            st.user_write(Path::new("/folder/doc.md"), b"USER-EDITED", false)
-                                .unwrap();
                         }
                         RecCase::RenameCaseApfs3WayRo => {
                             st.user_mkdir(Path::new("/folder/ro")).unwrap();
@@ -1808,24 +1939,17 @@ fn c421_crash_inside_recover_intents() {
                         .switch_agreed_term("T1".into(), 0, AgreedTermMode::DiscardRows)
                         .await
                         .unwrap();
-                    if matches!(case, RecCase::RenameCaseApfs3WayRo) {
-                        store
-                            .record_agreed_batch(attnsync_store::AgreedBatch {
-                                upserts: vec![AgreedRow {
-                                    path: NfcPath::parse("ro/notes.md").unwrap(),
-                                    kind: EntryKind::File {
-                                        hash: blake3_hash(b"CASE-BODY"),
-                                        exec: false,
-                                    },
-                                }],
-                                deletes: vec![],
-                                stamp: AgreedStamp {
-                                    term: "T1".into(),
-                                    counter: 1,
-                                },
-                            })
-                            .await
-                            .unwrap();
+                    match case {
+                        RecCase::RenameCaseApfs3WayRo => {
+                            agree(&store, &["ro"], &[("ro/notes.md", b"CASE-BODY")]).await;
+                        }
+                        RecCase::ConflictCopyRo => {
+                            agree(&store, &["ro"], &[("ro/doc.md", b"AGREED")]).await;
+                        }
+                        RecCase::ReplaceMatchRo | RecCase::CreateRo | RecCase::DeleteMatchRo => {
+                            agree(&store, &["ro"], &[]).await;
+                        }
+                        _ => {}
                     }
 
                     // First crash: deterministically drop into recovery right
@@ -1873,6 +1997,7 @@ fn c421_crash_inside_recover_intents() {
                             CrashPoint::AfterDeleteRenameBeforeDispose
                         }
                         RecCase::RenameCaseApfs3WayRo => CrashPoint::AfterRenameCaseBeforeComplete,
+                        RecCase::ConflictCopyRo => CrashPoint::AfterConflictCopyBeforeComplete,
                     };
                     let hook = CrashAtHook {
                         st: st.clone(),
@@ -1880,6 +2005,16 @@ fn c421_crash_inside_recover_intents() {
                         crash_at,
                     };
                     let alloc = StageAllocator::new(1);
+                    let edit = match case {
+                        RecCase::ReplaceConflict => {
+                            Some(saves_before_swap(&st, "doc.md", b"EDITED"))
+                        }
+                        RecCase::DeleteChangedTarget => {
+                            Some(saves_before_delete(&st, "doc.md", b"EDITED"))
+                        }
+                        _ => None,
+                    };
+                    let hook = SaveFirst(edit, hook);
                     let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
                     let meta = ApplyMeta {
                         agreed: Some(AgreedStamp {
@@ -1888,6 +2023,7 @@ fn c421_crash_inside_recover_intents() {
                         }),
                         accepted: Some(("outpost-1".into(), 9)),
                         bump_counter: true,
+                        original: None,
                     };
                     let now = clock.now();
                     let _ = match case {
@@ -1898,10 +2034,10 @@ fn c421_crash_inside_recover_intents() {
                                 &store,
                                 &ctx,
                                 NfcPath::parse("ro/doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1919,10 +2055,10 @@ fn c421_crash_inside_recover_intents() {
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
-                                    hash: blake3_hash(b"DIFFERENT"),
+                                EntryKind::File {
+                                    hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1940,10 +2076,10 @@ fn c421_crash_inside_recover_intents() {
                                 &store,
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
-                                Some(EntryKind::File {
+                                EntryKind::File {
                                     hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
-                                }),
+                                },
                                 StagedContent::Bytes {
                                     bytes: b"NEW-V2".to_vec(),
                                     hash: blake3_hash(b"NEW-V2"),
@@ -1994,7 +2130,23 @@ fn c421_crash_inside_recover_intents() {
                                 &ctx,
                                 NfcPath::parse("doc.md").unwrap(),
                                 EntryKind::File {
-                                    hash: blake3_hash(b"STALE"),
+                                    hash: blake3_hash(b"OLD-V1"),
+                                    exec: false,
+                                },
+                                meta,
+                            )
+                            .await
+                        }
+                        RecCase::ConflictCopyRo => {
+                            apply_conflict_copy(
+                                &disk,
+                                &clock,
+                                &store,
+                                &ctx,
+                                NfcPath::parse("ro/doc.md").unwrap(),
+                                copy_name("ro/doc.md", b"OLD-V1"),
+                                EntryKind::File {
+                                    hash: blake3_hash(b"OLD-V1"),
                                     exec: false,
                                 },
                                 meta,
@@ -2104,7 +2256,7 @@ fn c421_crash_inside_recover_intents() {
                             }
                         }
                         RecCase::ReplaceConflict => {
-                            assert!(tree_contains_file_bytes(&folder_tree, b"OLD-V1"));
+                            assert!(tree_contains_file_bytes(&folder_tree, b"EDITED"));
                             assert!(agreed.iter().all(|r| r.path.as_str() == "doc.md"));
                         }
                         RecCase::ReplaceUnexpectedDir => {
@@ -2124,9 +2276,15 @@ fn c421_crash_inside_recover_intents() {
                             );
                         }
                         RecCase::DeleteChangedTarget => {
-                            assert!(tree_contains_file_bytes(&folder_tree, b"USER-EDITED"));
+                            assert!(tree_contains_file_bytes(&folder_tree, b"EDITED"));
                             assert!(agreed.is_empty());
                             assert!(!accepted);
+                        }
+                        RecCase::ConflictCopyRo => {
+                            assert!(tree_contains_file_bytes(&folder_tree, b"OLD-V1"));
+                            let moved = !folder_tree.contains_key("ro/doc.md");
+                            assert_eq!(moved, accepted);
+                            assert_eq!(moved, agreed.iter().all(|r| r.path.as_str() == "ro"));
                         }
                         RecCase::RenameCaseApfs3WayRo => {
                             assert!(tree_contains_file_bytes(&folder_tree, b"CASE-BODY"));
@@ -2226,10 +2384,10 @@ fn recover_trash_warm_sigkill_then_power_loss_preserves_trashed_file() {
                         &store,
                         &ctx,
                         NfcPath::parse("sub/doc.md").unwrap(),
-                        Some(EntryKind::File {
+                        EntryKind::File {
                             hash: blake3_hash(b"TRASH-ME"),
                             exec: false,
-                        }),
+                        },
                         StagedContent::Bytes {
                             bytes: b"NEW-CONTENT".to_vec(),
                             hash: blake3_hash(b"NEW-CONTENT"),
@@ -2330,10 +2488,10 @@ fn swap_concurrent_stage_writer_and_user_races() {
             &store,
             &ctx,
             NfcPath::parse("a.txt").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"v1"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"v2".to_vec(),
                 hash: blake3_hash(b"v2"),
@@ -2438,10 +2596,10 @@ fn swap_concurrent_stage_writer_and_user_races() {
                 &store,
                 &ctx,
                 NfcPath::parse("doc.md").unwrap(),
-                Some(EntryKind::File {
+                EntryKind::File {
                     hash: blake3_hash(b"orig"),
                     exec: false,
-                }),
+                },
                 StagedContent::Bytes {
                     bytes: b"remote".to_vec(),
                     hash: blake3_hash(b"remote"),
@@ -2513,9 +2671,9 @@ fn swap_concurrent_stage_writer_and_user_races() {
         .await
         .unwrap();
 
-        // 3a. Concurrent user create at `AfterDeleteRenameBeforeDispose` ->
+        // 3a. Edit before the delete, and create at `AfterDeleteRenameBeforeDispose` ->
         //     `TargetChanged { restored_as_conflict: Some(_) }`, both survive!
-        st.user_write(Path::new("/folder/delrace.md"), b"USER-EDITED-OLD", false)
+        st.user_write(Path::new("/folder/delrace.md"), b"OLD", false)
             .unwrap();
         let st_h = st.clone();
         let del_create_hook = FnHook {
@@ -2525,7 +2683,9 @@ fn swap_concurrent_stage_writer_and_user_races() {
                     .unwrap();
             }),
         };
-        let ctx_dc = make_ctx(beh, &ignores, &machine, &alloc, Some(&del_create_hook));
+        let edit = saves_before_delete(&st, "delrace.md", b"USER-EDITED-OLD");
+        let hook = SaveFirst(Some(edit), del_create_hook);
+        let ctx_dc = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
         let r_dc = apply_delete(
             &disk,
             &clock,
@@ -2533,7 +2693,7 @@ fn swap_concurrent_stage_writer_and_user_races() {
             &ctx_dc,
             NfcPath::parse("delrace.md").unwrap(),
             EntryKind::File {
-                hash: blake3_hash(b"STALE-EXPECTED"),
+                hash: blake3_hash(b"OLD"),
                 exec: false,
             },
             ApplyMeta::default(),
@@ -2569,10 +2729,10 @@ fn swap_concurrent_stage_writer_and_user_races() {
             &store,
             &ctx_ed,
             NfcPath::parse("editrace.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"old"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"remote-v2".to_vec(),
                 hash: blake3_hash(b"remote-v2"),
@@ -2650,10 +2810,10 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
             &store,
             &ctx,
             NfcPath::parse("secret.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"000-data"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"replacement".to_vec(),
                 hash: blake3_hash(b"replacement"),
@@ -2664,13 +2824,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            r_rep_000,
-            SwapOutcome::ReplacedWithConflict {
-                conflict_row: None,
-                ..
-            }
-        ));
+        assert_eq!(r_rep_000, r_del_000);
         assert!(tree_contains_file_bytes(
             &st.tree(Path::new(FOLDER), &[".attn"]),
             b"000-data"
@@ -2871,7 +3025,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                     &store,
                     &ctx,
                     p.clone(),
-                    None,
+                    EntryKind::Folder,
                     StagedContent::Folder,
                     ApplyMeta::default()
                 )
@@ -2916,10 +3070,10 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
             &store,
             &ctx,
             NfcPath::parse("term.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"untouched"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"should-not-write".to_vec(),
                 hash: blake3_hash(b"should-not-write"),
@@ -2933,6 +3087,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                 }),
                 accepted: None,
                 bump_counter: true,
+                original: None,
             },
         )
         .await
@@ -2975,6 +3130,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                 agreed_stamp: None,
                 accepted: None,
                 bump_counter: true,
+                original: None,
             })
             .await
             .unwrap();
@@ -3093,7 +3249,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         // 1c. APFS conflict-copy dedup with differently-cased existing conflict
         //     copy (same content, different case on disk) MUST advance to `-2`
         //     and NEVER create a ghost row with wrong case!
-        st.user_write(Path::new("/folder/doc.md"), b"local-v1", false)
+        st.user_write(Path::new("/folder/doc.md"), b"SEEN", false)
             .unwrap();
         let local_hash = blake3_hash(b"local-v1");
         let short_hash = [
@@ -3112,16 +3268,18 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         assert_ne!(base_conflict.as_str(), upper_conflict);
         st.user_write(&Path::new(FOLDER).join(&upper_conflict), b"local-v1", false)
             .unwrap();
+        let edit = saves_before_swap(&st, "doc.md", b"local-v1");
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&edit));
         let r_dedup = apply_replace(
             &disk,
             &clock,
             &store,
             &ctx,
             NfcPath::parse("doc.md").unwrap(),
-            Some(EntryKind::File {
-                hash: blake3_hash(b"DIFFERENT"),
+            EntryKind::File {
+                hash: blake3_hash(b"SEEN"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"remote-v2".to_vec(),
                 hash: blake3_hash(b"remote-v2"),
@@ -3154,18 +3312,20 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
         // 1d. 255-byte filename conflict copy preserves full `original` path.
         let long_name = format!("{}.md", "a".repeat(252));
         assert_eq!(long_name.len(), 255);
-        st.user_write(&Path::new(FOLDER).join(&long_name), b"long-local", false)
+        st.user_write(&Path::new(FOLDER).join(&long_name), b"SEEN", false)
             .unwrap();
+        let edit = saves_before_swap(&st, &long_name, b"long-local");
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&edit));
         let r_long = apply_replace(
             &disk,
             &clock,
             &store,
             &ctx,
             NfcPath::parse(&long_name).unwrap(),
-            Some(EntryKind::File {
-                hash: blake3_hash(b"DIFFERENT"),
+            EntryKind::File {
+                hash: blake3_hash(b"SEEN"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"long-remote".to_vec(),
                 hash: blake3_hash(b"long-remote"),
@@ -3262,6 +3422,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
                 }),
                 accepted: Some(("o1".into(), 5)),
                 bump_counter: true,
+                original: None,
             })
             .await
             .unwrap();
@@ -3413,10 +3574,10 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                     &store,
                     &ctx,
                     NfcPath::parse("doc.md").unwrap(),
-                    Some(EntryKind::File {
+                    EntryKind::File {
                         hash: blake3_hash(b"OLD"),
                         exec: false,
-                    }),
+                    },
                     content,
                     ApplyMeta::default(),
                 )
@@ -3484,7 +3645,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             let ignores = attn_ignores();
             let machine = machine_tag();
             let alloc = StageAllocator::new(1);
-            st.user_write(Path::new("/folder/keep.md"), b"USER-EDITED", false)
+            st.user_write(Path::new("/folder/keep.md"), b"OLD", false)
                 .unwrap();
             let store = Store::open(
                 Path::new(DB_PATH),
@@ -3494,7 +3655,8 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             )
             .await
             .unwrap();
-            let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
+            let edit = saves_before_delete(&st, "keep.md", b"USER-EDITED");
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&edit));
             st.arm(Fault {
                 after,
                 kind: FaultKind::CrashAfter {
@@ -3509,7 +3671,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 &ctx,
                 NfcPath::parse("keep.md").unwrap(),
                 EntryKind::File {
-                    hash: blake3_hash(b"STALE"),
+                    hash: blake3_hash(b"OLD"),
                     exec: false,
                 },
                 ApplyMeta::default(),
@@ -3550,7 +3712,9 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             st.disarm();
             let _disk3 = st.restart();
             assert!(
-                content_survives_anywhere(&st, b"USER-EDITED"),
+                // The user saves only if the crash has not come first.
+                content_survives_anywhere(&st, b"USER-EDITED")
+                    || content_survives_anywhere(&st, b"OLD"),
                 "Probe B: lost USER-EDITED on power cut after recovery (after={after})"
             );
         });
@@ -3571,7 +3735,12 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 let ignores = attn_ignores();
                 let machine = machine_tag();
                 let alloc = StageAllocator::new(1);
-                st.user_write(Path::new("/folder/a/b/doc.md"), b"PRECIOUS-C", false)
+                let before: &[u8] = if is_conflict {
+                    b"BEFORE-C"
+                } else {
+                    b"PRECIOUS-C"
+                };
+                st.user_write(Path::new("/folder/a/b/doc.md"), before, false)
                     .unwrap();
                 let store = Store::open(
                     Path::new(DB_PATH),
@@ -3594,22 +3763,19 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                         });
                     }),
                 };
+                let edit = is_conflict.then(|| saves_before_swap(&st, "a/b/doc.md", b"PRECIOUS-C"));
+                let hook = SaveFirst(edit, hook);
                 let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
-                let expected = if is_conflict {
-                    blake3_hash(b"DIFFERENT")
-                } else {
-                    blake3_hash(b"PRECIOUS-C")
-                };
                 let _ = apply_replace(
                     &disk,
                     &clock,
                     &store,
                     &ctx,
                     NfcPath::parse("a/b/doc.md").unwrap(),
-                    Some(EntryKind::File {
-                        hash: expected,
+                    EntryKind::File {
+                        hash: blake3_hash(before),
                         exec: false,
-                    }),
+                    },
                     StagedContent::Bytes {
                         bytes: b"NEW-C".to_vec(),
                         hash: blake3_hash(b"NEW-C"),
@@ -3760,6 +3926,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                     }),
                     accepted: Some(("outpost-1".into(), 55)),
                     bump_counter: true,
+                    original: None,
                 })
                 .await
                 .unwrap();
@@ -3986,10 +4153,10 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             &store,
             &ctx,
             NfcPath::parse("doc.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"OLD-G"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"NEW-G".to_vec(),
                 hash: blake3_hash(b"NEW-G"),
@@ -4003,6 +4170,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 }),
                 accepted: None,
                 bump_counter: true,
+                original: None,
             },
         )
         .await
@@ -4077,10 +4245,10 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             &store,
             &ctx,
             NfcPath::parse("ro/big.bin").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(&big),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"small".to_vec(),
                 hash: blake3_hash(b"small"),
@@ -4252,6 +4420,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 }),
                 accepted: Some(("o1".into(), 12)),
                 bump_counter: true,
+                original: None,
             },
         )
         .await;
@@ -4321,10 +4490,10 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             &store,
             &ctx,
             NfcPath::parse("a.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"OLD-A"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"NEW-A".to_vec(),
                 hash: blake3_hash(b"NEW-A"),
@@ -4346,10 +4515,10 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             &store,
             &ctx,
             NfcPath::parse("b.md").unwrap(),
-            Some(EntryKind::File {
+            EntryKind::File {
                 hash: blake3_hash(b"OLD-B"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"NEW-B".to_vec(),
                 hash: blake3_hash(b"NEW-B"),
@@ -4400,7 +4569,6 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         )
         .await
         .unwrap();
-        let ctx = make_ctx(beh, &ignores, &machine, &alloc, None);
 
         // Pre-populate the EXACT candidate-1 conflict filename for `OLD-ORIG`
         // with DIFFERENT content (`EDITED-CONFLICT`)!
@@ -4410,7 +4578,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             conflict_copy_path(&RelPath::parse("note.md").unwrap(), &machine, short, |_| {
                 false
             });
-        st.user_write(Path::new("/folder/note.md"), b"OLD-ORIG", false)
+        st.user_write(Path::new("/folder/note.md"), b"SEEN", false)
             .unwrap();
         st.user_write(
             &Path::new(FOLDER).join(cand1.as_str()),
@@ -4419,16 +4587,18 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         )
         .unwrap();
 
+        let edit = saves_before_swap(&st, "note.md", b"OLD-ORIG");
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&edit));
         let r = apply_replace(
             &disk,
             &clock,
             &store,
             &ctx,
             NfcPath::parse("note.md").unwrap(),
-            Some(EntryKind::File {
-                hash: blake3_hash(b"WRONG-EXPECTED"),
+            EntryKind::File {
+                hash: blake3_hash(b"SEEN"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"REMOTE-NEW".to_vec(),
                 hash: blake3_hash(b"REMOTE-NEW"),
@@ -4459,7 +4629,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
 
         // Now repeat when an identical conflict copy DOES exist: deduplicates
         // to the existing conflict path AND moves the duplicate to trash (never unlinking!).
-        st.user_write(Path::new("/folder/note2.md"), b"OLD-ORIG", false)
+        st.user_write(Path::new("/folder/note2.md"), b"SEEN", false)
             .unwrap();
         let cand2 = conflict_copy_path(
             &RelPath::parse("note2.md").unwrap(),
@@ -4469,16 +4639,18 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         );
         st.user_write(&Path::new(FOLDER).join(cand2.as_str()), b"OLD-ORIG", false)
             .unwrap();
+        let edit = saves_before_swap(&st, "note2.md", b"OLD-ORIG");
+        let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&edit));
         let r2 = apply_replace(
             &disk,
             &clock,
             &store,
             &ctx,
             NfcPath::parse("note2.md").unwrap(),
-            Some(EntryKind::File {
-                hash: blake3_hash(b"WRONG-EXPECTED"),
+            EntryKind::File {
+                hash: blake3_hash(b"SEEN"),
                 exec: false,
-            }),
+            },
             StagedContent::Bytes {
                 bytes: b"REMOTE-NEW2".to_vec(),
                 hash: blake3_hash(b"REMOTE-NEW2"),
@@ -4506,14 +4678,16 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
     });
 }
 
-/// A download that ends at every crash point of the apply beside it: it syncs
-/// the stage.
-struct DownloadEnds(MemDisk);
+/// A download that ends at every crash point of the apply beside it, if there is
+/// one: it syncs the stage.
+struct DownloadEnds(Option<MemDisk>);
 
 impl SwapHook for DownloadEnds {
     fn on_point(&self, _: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
-            let _ = self.0.sync_dir(Path::new(STAGE)).await;
+            if let Some(disk) = &self.0 {
+                let _ = disk.sync_dir(Path::new(STAGE)).await;
+            }
         })
     }
 }
@@ -4523,7 +4697,13 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
     // Item 11: random apply -> crash at random write -> random user action while
     // down -> crash or failing write inside recovery -> clean recovery ->
     // immediate power loss -> verify ledger + store/disk + RO invariants!
-    for_each_seed("swap", 500, |seed| {
+    for_each_seed("swap", 500, |seed| crash_and_recover(seed, false));
+    // The same for an entry that moves aside as a conflict copy.
+    for_each_seed("conflict-copy", 200, |seed| crash_and_recover(seed, true));
+}
+
+fn crash_and_recover(seed: u64, moves_aside: bool) {
+    {
         let round = seed;
         block_on(seed, async move {
             let mut rng = Rng::new(seed);
@@ -4590,10 +4770,12 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 cancel: &cancel,
             };
             scan_full(&disk, &clock, &store, &scan_opts).await.unwrap();
+            agree(&store, &["d", "d/e", "jd", "ro"], &[]).await;
 
             // Pick a random apply op + crash fault at a random write.
-            let op_choice = rng.below(8);
+            let op_choice = if moves_aside { 8 } else { rng.below(8) };
             let target_rel = match op_choice {
+                8 => ["a.md", "d/c1.md", "d/e/f.md", "ro/r1.md", "d/e", "ro"][rng.index(6)],
                 0..=2 => ["a.md", "d/c1.md", "d/e/f.md", "ro/r1.md"][rng.index(4)],
                 3 => "ro/new.md",
                 4 => "d/newdir",
@@ -4622,10 +4804,6 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 },
             };
             let alloc = StageAllocator::new(1);
-            let download = DownloadEnds(disk.clone());
-            // Not drawn from `rng`, which would change what the corpus seeds do.
-            let hook: Option<&dyn SwapHook> = Rng::new(!seed).chance(40).then_some(&download);
-            let ctx = make_ctx(beh, &ignores, &machine, &alloc, hook);
             let meta = ApplyMeta {
                 agreed: Some(AgreedStamp {
                     term: "T1".into(),
@@ -4633,30 +4811,55 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 }),
                 accepted: Some(("o1".into(), 1)),
                 bump_counter: true,
+                original: None,
             };
 
-            let target_expected = |rel: &str, stale: bool| {
-                let body: &[u8] = if stale {
-                    b"STALE-EXPECT"
-                } else {
-                    initial_files
-                        .iter()
-                        .find(|(p, _)| *p == rel)
-                        .map_or(b"STALE", |(_, b)| *b)
-                };
+            let target_expected = |rel: &str| {
+                let body: &[u8] = initial_files
+                    .iter()
+                    .find(|(p, _)| *p == rel)
+                    .map_or(b"STALE", |(_, b)| *b);
                 EntryKind::File {
                     hash: blake3_hash(body),
                     exec: false,
                 }
             };
             let stale = rng.chance(35);
+            // An apply finds what it expects. Then the user saves.
+            let raced = Arc::new(AtomicBool::new(false));
+            let saves = stale && matches!(op_choice, 0..=2 | 5 | 8);
+            let is_dir = matches!(target_rel, "d/e" | "ro");
+            let raced_abs = Path::new(FOLDER).join(target_rel);
+            let raced_abs = if is_dir {
+                raced_abs.join("raced.md")
+            } else {
+                raced_abs
+            };
+            let save = saves.then(|| {
+                let (st, raced) = (st.clone(), raced.clone());
+                FnHook {
+                    target_point: match op_choice {
+                        5 => CrashPoint::BeforeDeleteRename,
+                        8 => CrashPoint::BeforeConflictCopy,
+                        _ => CrashPoint::BeforeSwap,
+                    },
+                    action: Box::new(move || {
+                        let saved = st.user_write(&raced_abs, b"U-RACED", false).is_ok();
+                        raced.store(saved, Ordering::Relaxed);
+                    }),
+                }
+            });
+            // Not drawn from `rng`, which would change what the corpus seeds do.
+            let syncs = Rng::new(!seed).chance(40);
+            let hook = SaveFirst(save, DownloadEnds(syncs.then(|| disk.clone())));
+            let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
 
             st.arm(Fault {
                 after: crash_after,
                 kind: crash_kind,
                 under: None,
             });
-            let _ = match op_choice {
+            let done = match op_choice {
                 0 => {
                     apply_replace(
                         &disk,
@@ -4664,7 +4867,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         &store,
                         &ctx,
                         NfcPath::parse(target_rel).unwrap(),
-                        Some(target_expected(target_rel, stale)),
+                        target_expected(target_rel),
                         StagedContent::Bytes {
                             bytes: b"R-NEW".to_vec(),
                             hash: blake3_hash(b"R-NEW"),
@@ -4682,7 +4885,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         &store,
                         &ctx,
                         NfcPath::parse(target_rel).unwrap(),
-                        Some(target_expected(target_rel, stale)),
+                        target_expected(target_rel),
                         StagedContent::Folder,
                         meta,
                     )
@@ -4695,7 +4898,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         &store,
                         &ctx,
                         NfcPath::parse(target_rel).unwrap(),
-                        Some(target_expected(target_rel, stale)),
+                        target_expected(target_rel),
                         StagedContent::Symlink {
                             target: "sym-t".into(),
                         },
@@ -4738,7 +4941,7 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         &store,
                         &ctx,
                         NfcPath::parse(target_rel).unwrap(),
-                        target_expected(target_rel, stale),
+                        target_expected(target_rel),
                         meta,
                     )
                     .await
@@ -4753,6 +4956,14 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                         meta,
                     )
                     .await
+                }
+                8 => {
+                    let body = target_expected(target_rel);
+                    let copy = copy_name(target_rel, b"U-ASIDE");
+                    let expected = if is_dir { EntryKind::Folder } else { body };
+                    let from = NfcPath::parse(target_rel).unwrap();
+                    apply_conflict_copy(&disk, &clock, &store, &ctx, from, copy, expected, meta)
+                        .await
                 }
                 _ => {
                     apply_rename_case(
@@ -4769,6 +4980,18 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
                 }
             };
             st.disarm();
+            // No op here is one that the store or the disk code refuses.
+            assert!(!matches!(
+                done,
+                Err(SwapError::InvalidArgument(_)
+                    | SwapError::Store(StoreError::InvalidArgument(_)))
+            ));
+            if raced.load(Ordering::Relaxed) {
+                if let Some((_, old)) = initial_files.iter().find(|(p, _)| *p == target_rel) {
+                    ledger.remove(*old);
+                }
+                ledger.insert(b"U-RACED".to_vec());
+            }
             if st.death().is_none() && !store.is_poisoned() {
                 settle_pending(&disk, &clock, &store, &ctx)
                     .await
@@ -5072,5 +5295,5 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
             }
             store4.close().await.unwrap();
         });
-    });
+    }
 }

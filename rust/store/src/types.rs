@@ -205,6 +205,9 @@ pub struct AgreedRow {
 
 /// Home `(term, counter)` pair stamping an `agreed` update.
 ///
+/// An agreed row always has the row of its folder: every write that would leave
+/// one without it is refused, and deleting a folder's row deletes those below it.
+///
 /// Every mutation of `agreed` rows requires `stamp.term == current.agreed_term`
 /// (changing term uses [`crate::Store::switch_agreed_term`] first) and updates
 /// `meta.agreed_counter = MAX(agreed_counter, stamp.counter)`.
@@ -314,15 +317,23 @@ pub enum IntentOp {
     Create,
     Delete,
     Rename,
+    /// Moves an entry aside, to the name of a conflict copy.
+    ConflictCopy,
 }
 
 impl IntentOp {
+    /// Whether the entry stays on the disk under another name.
+    pub fn moves(self) -> bool {
+        matches!(self, IntentOp::Rename | IntentOp::ConflictCopy)
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             IntentOp::Replace => "replace",
             IntentOp::Create => "create",
             IntentOp::Delete => "delete",
             IntentOp::Rename => "rename",
+            IntentOp::ConflictCopy => "conflict_copy",
         }
     }
 
@@ -332,6 +343,7 @@ impl IntentOp {
             "create" => Ok(IntentOp::Create),
             "delete" => Ok(IntentOp::Delete),
             "rename" => Ok(IntentOp::Rename),
+            "conflict_copy" => Ok(IntentOp::ConflictCopy),
             other => Err(StoreError::Sqlite(format!("invalid intent op {other:?}"))),
         }
     }
@@ -342,17 +354,19 @@ impl IntentOp {
 pub struct NewIntent {
     pub op: IntentOp,
     pub path: NfcPath,
-    /// Target path when `op == IntentOp::Rename`; must be `None` otherwise.
+    /// Target path when [`IntentOp::moves`]; must be `None` otherwise.
     pub to_path: Option<NfcPath>,
-    /// Stage filename relative to `.attn/stage/`; empty when `op == IntentOp::Rename`
+    /// Stage filename relative to `.attn/stage/`; empty when [`IntentOp::moves`]
     /// or for unstaged ops (such as `Create` of a folder/symlink).
     pub stage_path: String,
-    /// Stage file inode (or source `from` inode for `IntentOp::Rename`).
+    /// Stage file inode (or source `from` inode when [`IntentOp::moves`]).
     pub stage_inode: u64,
     pub parent_was_ro: bool,
     pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    /// For a conflict copy: the path that it is a copy of.
+    pub original: Option<NfcPath>,
     /// Source prefix in `agreed` when `op == IntentOp::Rename` and `agreed`
     /// held a third spelling (`Action::RenameCase { agreed_from }`).
     pub agreed_from: Option<NfcPath>,
@@ -374,10 +388,26 @@ pub struct Intent {
     pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    pub original: Option<NfcPath>,
     pub agreed_from: Option<NfcPath>,
     pub agreed_stamp: Option<AgreedStamp>,
     pub accepted: Option<(String, u64)>,
     pub bump_counter: bool,
+}
+
+/// What an outpost has offered to its home and has no answer for yet
+/// (`offers` table). It says only what the two agree on if the home accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotedOffer {
+    pub op_id: u64,
+    pub change: OfferedChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfferedChange {
+    Put(AgreedRow),
+    Delete(NfcPath),
+    RenameCase { from: NfcPath, to: NfcPath },
 }
 
 /// Idempotency record of an accepted outpost operation (`accepted` table).

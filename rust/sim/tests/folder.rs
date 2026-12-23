@@ -10,6 +10,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use attnsync_clock::{Clock, Random};
@@ -17,12 +18,14 @@ use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, IgnoreRule,
     LocalFolder, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
 };
-use attnsync_kernel::MachineTag;
+use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
     Fault, FaultKind, Item, MemDisk, Rng, SimClock, Storage, StorageConfig, Tree, block_on,
     for_each_seed,
 };
-use attnsync_store::{AgreedStamp, AgreedTermMode, EntryKind, Hash, NfcPath, Role, Store};
+use attnsync_store::{
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, NfcPath, Role, Store,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -341,7 +344,7 @@ fn a_disk_without_swap_stops_the_folder() {
         let done = folder
             .apply_replace(
                 path("a.md"),
-                Some(file_kind(b"old")),
+                file_kind(b"old"),
                 bytes(b"new", &m.clock),
                 ApplyMeta::default(),
             )
@@ -474,7 +477,7 @@ fn a_second_failure_stops_the_folder() {
                 });
             };
             fail(after);
-            let old = Some(file_kind(b"old"));
+            let old = file_kind(b"old");
             let new = bytes(b"new", &m.clock);
             let first = folder
                 .apply_replace(path("a.md"), old, new, ApplyMeta::default())
@@ -525,12 +528,7 @@ fn a_failed_apply_is_settled_before_the_next_scan_or_apply() {
                 under: Some(FOLDER.into()),
             });
             let first = folder
-                .apply_replace(
-                    path("a.md"),
-                    Some(file_kind(b"old")),
-                    new,
-                    ApplyMeta::default(),
-                )
+                .apply_replace(path("a.md"), file_kind(b"old"), new, ApplyMeta::default())
                 .await;
             m.st.disarm();
             // Time for the folder to tidy up its stage, before anyone asks.
@@ -578,7 +576,7 @@ fn a_replace_cut_by_a_power_loss_never_changes_the_permissions() {
             let _ = folder
                 .apply_replace(
                     path("a.md"),
-                    Some(file_kind(b"old")),
+                    file_kind(b"old"),
                     bytes(b"new", &m.clock),
                     ApplyMeta::default(),
                 )
@@ -629,7 +627,7 @@ fn a_scan_waits_for_the_apply_even_when_its_caller_gave_up() {
         tokio::select! {
             _ = folder.apply_replace(
                 path("a.md"),
-                Some(file_kind(b"old")),
+                file_kind(b"old"),
                 bytes(b"new", &m.clock),
                 ApplyMeta::default(),
             ) => panic!("the apply was not held"),
@@ -650,6 +648,41 @@ fn a_scan_waits_for_the_apply_even_when_its_caller_gave_up() {
                 ("b.md".into(), file_kind(b"edit")),
             ])
         );
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Once the disk holds the peer's change, the table behind it is old, and nobody
+/// may read from the status that the two agree.
+#[test]
+fn a_table_is_not_current_while_an_apply_is_ahead_of_it() {
+    block_on(49, async {
+        let m = Machine::new(&StorageConfig::default(), 49);
+        m.write("a.md", b"old");
+        let hold = Arc::new(Hold::default());
+        let folder = m.open_with(m.st.disk(), Some(hold.clone())).await.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        let apply = folder.apply_replace(
+            path("a.md"),
+            file_kind(b"old"),
+            bytes(b"new", &m.clock),
+            ApplyMeta::default(),
+        );
+        let look = async {
+            hold.reached.notified().await;
+            let (_, _, current) = generation(&folder);
+            assert_eq!(kinds(&m.tree())["a.md"], file_kind(b"new"));
+            assert!(
+                !current,
+                "the table is current, and still holds the old file"
+            );
+            hold.go_on.notify_one();
+        };
+        let (applied, ()) = tokio::join!(apply, look);
+        applied.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         folder.close().await.unwrap();
         m.all_tasks_end().await;
     });
@@ -751,7 +784,8 @@ fn a_wait_finds_what_a_silent_watcher_does_not_report() {
 }
 
 /// The peer's change arrives as soon as the folder opens, for a file that was
-/// edited while the engine was not running.
+/// edited while the engine was not running. The edit keeps its name: the peer
+/// hears that its change came too late.
 #[test]
 fn an_edit_made_while_the_engine_was_down_survives_the_first_apply() {
     block_on(10, async {
@@ -768,14 +802,14 @@ fn an_edit_made_while_the_engine_was_down_survives_the_first_apply() {
         let replaced = folder
             .apply_replace(
                 path("a.md"),
-                Some(file_kind(b"old")),
+                file_kind(b"old"),
                 bytes(b"new", &m.clock),
                 ApplyMeta::default(),
             )
             .await
             .unwrap();
         assert!(
-            matches!(replaced, SwapOutcome::ReplacedWithConflict { .. }),
+            matches!(replaced, SwapOutcome::TargetChanged { .. }),
             "{replaced:?}"
         );
         let deleted = folder
@@ -787,11 +821,98 @@ fn an_edit_made_while_the_engine_was_down_survives_the_first_apply() {
             "{deleted:?}"
         );
         let on_disk = kinds(&m.tree());
-        assert_eq!(on_disk["a.md"], file_kind(b"new"));
-        assert_eq!(on_disk["b.md"], file_kind(b"edit of b"));
-        assert!(on_disk.values().any(|k| *k == file_kind(b"edit of a")));
+        let edits = [("a.md", b"edit of a"), ("b.md", b"edit of b")];
+        let edits = edits.map(|(name, edit)| (name.to_owned(), file_kind(edit)));
+        assert_eq!(on_disk, BTreeMap::from(edits));
         folder.wait_scan_current().await.unwrap();
         assert_eq!(table(&folder).await.unwrap(), on_disk);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Does something at one point of a change.
+struct At<F>(CrashPoint, F);
+
+impl<F: Fn() + Send + Sync + 'static> SwapHook for At<F> {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == self.0 {
+            (self.1)();
+        }
+        Box::pin(async {})
+    }
+}
+
+/// The table has not seen the edit, and still says what the peer expects.
+#[test]
+fn an_edit_that_no_scan_has_seen_keeps_its_name() {
+    block_on(57, async {
+        let m = Machine::new(&StorageConfig::default(), 57);
+        m.write("a.md", b"old");
+        m.write("b.md", b"old");
+        // Long enough that the table can tell an edit by its time.
+        m.sleep(Duration::from_secs(5)).await;
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.write("a.md", b"wed");
+        m.write("b.md", b"wed");
+        let edited = m.tree();
+        let old = || file_kind(b"old");
+        let new = bytes(b"new", &m.clock);
+        let meta = ApplyMeta::default;
+        let refused = [
+            folder.apply_replace(path("a.md"), old(), new, meta()).await,
+            folder
+                .apply_conflict_copy(path("b.md"), copy_name("b.md"), old(), meta())
+                .await,
+        ];
+        for refused in refused {
+            let refused = refused.unwrap();
+            assert!(
+                matches!(refused, SwapOutcome::TargetChanged { .. }),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(m.tree(), edited);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Whether `a.md` held the edit at every point of a change.
+struct KeepsTheEdit(Storage, AtomicBool);
+
+impl SwapHook for KeepsTheEdit {
+    fn on_point(&self, _: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let tree = self.0.tree(Path::new(FOLDER), &[".attn"]);
+        if kinds(&tree).get("a.md") != Some(&file_kind(b"edit")) {
+            self.1.store(false, Ordering::SeqCst);
+        }
+        Box::pin(async {})
+    }
+}
+
+/// An editor that looks for its file while a delete of an older content is refused
+/// has to find it.
+#[test]
+fn a_refused_delete_never_takes_the_edit_away() {
+    block_on(53, async {
+        let m = Machine::new(&StorageConfig::default(), 53);
+        m.write("a.md", b"old");
+        let hook = Arc::new(KeepsTheEdit(m.st.clone(), AtomicBool::new(true)));
+        let folder = m.open_with(m.st.disk(), Some(hook.clone())).await.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        m.write("a.md", b"edit");
+        let refused = folder
+            .apply_delete(path("a.md"), file_kind(b"old"), ApplyMeta::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, SwapOutcome::TargetChanged { .. }),
+            "{refused:?}"
+        );
+        assert!(hook.1.load(Ordering::SeqCst), "the edit was taken away");
+        assert_eq!(kinds(&m.tree())["a.md"], file_kind(b"edit"));
         folder.close().await.unwrap();
         m.all_tasks_end().await;
     });
@@ -814,7 +935,7 @@ fn the_engines_own_writes_are_not_announced_as_changes() {
         let old = || file_kind(b"old");
         let new = || bytes(b"new", &m.clock);
         folder
-            .apply_replace(path("a.md"), Some(old()), new(), meta())
+            .apply_replace(path("a.md"), old(), new(), meta())
             .await
             .unwrap();
         folder.apply_create_dir(path("d"), meta()).await.unwrap();
@@ -1304,6 +1425,415 @@ fn agreed(counter: u64) -> ApplyMeta {
     }
 }
 
+/// An agreed file in a folder that is not agreed would make every later rename of
+/// that folder fail. The change is refused while the disk is as it was, and the
+/// folder goes on.
+#[test]
+fn nothing_is_agreed_in_a_folder_that_is_not() {
+    block_on(50, async {
+        let m = Machine::new(&StorageConfig::default(), 50);
+        m.first_sync().await;
+        m.write("d/old.md", b"old");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let before = m.tree();
+        let new = || bytes(b"new", &m.clock);
+        let done = folder.apply_create(path("d/a.md"), new(), agreed(1)).await;
+        assert!(done.is_err(), "{done:?}");
+        assert_eq!(m.tree(), before);
+
+        let batch = |paths: &[&str], deletes: &[&str]| AgreedBatch {
+            stamp: agreed(2).agreed.unwrap(),
+            upserts: paths
+                .iter()
+                .map(|p| AgreedRow {
+                    path: path(p),
+                    kind: kinds(&before)[*p].clone(),
+                })
+                .collect(),
+            deletes: deletes.iter().map(|p| path(p)).collect(),
+        };
+        let orphan = folder.record_agreed_batch(batch(&["d/old.md"], &[])).await;
+        assert!(orphan.is_err());
+        let both = batch(&["d/old.md", "d"], &[]);
+        folder.record_agreed_batch(both).await.unwrap();
+        folder
+            .apply_create(path("d/a.md"), new(), agreed(3))
+            .await
+            .unwrap();
+        let agreed_paths = async || -> Vec<String> {
+            let (_, _, agreed) = folder.snapshot().await.unwrap();
+            agreed.iter().map(|r| r.path.as_str().to_owned()).collect()
+        };
+        assert_eq!(agreed_paths().await, ["d", "d/a.md", "d/old.md"]);
+
+        folder
+            .record_agreed_batch(batch(&[], &["d"]))
+            .await
+            .unwrap();
+        assert!(agreed_paths().await.is_empty());
+
+        // The folder is agreed under another spelling only.
+        let row = |p: &str, kind| AgreedRow {
+            path: path(p),
+            kind,
+        };
+        let rows = |upserts| AgreedBatch {
+            upserts,
+            ..batch(&[], &[])
+        };
+        let file = || file_kind(b"old");
+        let spelled = vec![row("D", EntryKind::Folder), row("D/old.md", file())];
+        folder.record_agreed_batch(rows(spelled)).await.unwrap();
+        let before = m.tree();
+        let from = Some(path("D/old.md"));
+        let renamed = folder.apply_rename_case(path("d/old.md"), path("d/Old.md"), from, agreed(4));
+        assert!(renamed.await.is_err());
+        assert_eq!(m.tree(), before);
+
+        // Once the peer has a file there, nothing below it is agreed, or can be.
+        let now_a_file = rows(vec![row("D", file())]);
+        folder.record_agreed_batch(now_a_file).await.unwrap();
+        assert_eq!(agreed_paths().await, ["D"]);
+        let below = rows(vec![row("D/old.md", file())]);
+        assert!(folder.record_agreed_batch(below).await.is_err());
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+fn copy_name(of: &str) -> NfcPath {
+    copy_name_with(of, [1, 2, 3, 4])
+}
+
+fn copy_name_with(of: &str, hash: [u8; 4]) -> NfcPath {
+    let of = RelPath::parse(of).unwrap();
+    let machine = MachineTag::parse("mac").unwrap();
+    let name = conflict_copy_path(&of, &machine, hash, |_| false);
+    path(name.as_str())
+}
+
+/// The conflict copies in the table, each with what it is a copy of.
+async fn copies(folder: &Folder) -> BTreeMap<NfcPath, NfcPath> {
+    let rows = folder.snapshot().await.unwrap().1;
+    let copies = rows.into_iter().filter(|row| row.is_conflict);
+    copies.map(|r| (r.path, r.original.unwrap())).collect()
+}
+
+/// The local version steps aside for the home's. The name is then free, nothing at
+/// or below it is agreed any more, and every copy still says what it is a copy of.
+#[test]
+fn a_file_or_a_folder_steps_aside_as_a_conflict_copy() {
+    block_on(51, async {
+        let m = Machine::new(&StorageConfig::default(), 51);
+        m.first_sync().await;
+        let long = format!("{}.md", "n".repeat(252));
+        let copy = copy_name("a.md");
+        let older = copy_name_with("a.md", [7; 4]);
+        let inside = copy_name("d/sub/b.md");
+        m.write("a.md", b"mine");
+        m.write(older.as_str(), b"older");
+        m.write(&long, b"long");
+        m.write("d/sub/b.md", b"below");
+        m.write(inside.as_str(), b"inside");
+        m.write(copy.as_str(), b"deleted just before");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.remove(copy.as_str());
+        let rows = ["a.md", "d", "d/sub", "d/sub/b.md"].map(|p| AgreedRow {
+            path: path(p),
+            kind: kinds(&m.tree())[p].clone(),
+        });
+        let batch = AgreedBatch {
+            stamp: agreed(1).agreed.unwrap(),
+            upserts: rows.into(),
+            deletes: vec![],
+        };
+        folder.record_agreed_batch(batch).await.unwrap();
+
+        let aside = async |from: &str, to: &NfcPath, expected: EntryKind| {
+            let meta = agreed(2);
+            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, meta);
+            done.await.unwrap()
+        };
+        let moved = |done| matches!(done, SwapOutcome::Applied { .. });
+        assert!(moved(aside("a.md", &copy, file_kind(b"mine")).await));
+        assert!(moved(aside("d", &copy_name("d"), EntryKind::Folder).await));
+        assert!(moved(
+            aside(&long, &copy_name(&long), file_kind(b"long")).await
+        ));
+        // A copy that steps aside itself names the first file.
+        let second = copy_name_with(copy.as_str(), [5; 4]);
+        assert!(moved(
+            aside(copy.as_str(), &second, file_kind(b"mine")).await
+        ));
+
+        let now_in = |rel: &str| rel.replacen('d', copy_name("d").as_str(), 1);
+        let (below, inside) = (now_in("d/sub/b.md"), now_in(inside.as_str()));
+        let expected = BTreeMap::from([
+            (older.to_string(), b"older".to_vec()),
+            (inside.clone(), b"inside".to_vec()),
+            (second.to_string(), b"mine".to_vec()),
+            (copy_name(&long).to_string(), b"long".to_vec()),
+            (below.clone(), b"below".to_vec()),
+        ]);
+        let mut on_disk = m.under(FOLDER);
+        on_disk.retain(|path, _| !path.starts_with(".attn"));
+        assert_eq!(on_disk, expected);
+        assert!(folder.snapshot().await.unwrap().2.is_empty());
+
+        let originals = BTreeMap::from([
+            (older, path("a.md")),
+            (path(&inside), path(&below)),
+            (second, path("a.md")),
+            (copy_name(&long), path(&long)),
+            (copy_name("d"), path("d")),
+        ]);
+        assert_eq!(copies(&folder).await, originals);
+        // The name of a long file is cut, so only the table knows the whole of it. It
+        // still does after the next scans, and after an edit of the copy.
+        m.write(copy_name(&long).as_str(), b"long, edited");
+        for _ in 0..2 {
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            assert_eq!(copies(&folder).await, originals);
+            m.sleep(Duration::from_secs(5)).await;
+        }
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A crash or a power loss at any write of the move leaves all of it or none, also in
+/// what is agreed. Once it is recorded, a power loss does not undo it.
+#[test]
+fn a_folder_steps_aside_whole_or_not_at_all() {
+    let mut moved = BTreeSet::new();
+    let cases = [(false, false), (true, false), (false, true)];
+    let cases = cases.map(|case| (0..40).map(move |after| (after, case)));
+    for (after, (lose_unsynced, is_taken)) in cases.into_iter().flatten() {
+        let moves = block_on(54, async move {
+            let m = Machine::new(&StorageConfig::default(), 54);
+            m.first_sync().await;
+            m.write("d/b.md", b"below");
+            let to = copy_name("d");
+            if is_taken {
+                m.write(to.as_str(), b"someone's");
+            }
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let rows = ["d", "d/b.md"].map(|p| AgreedRow {
+                path: path(p),
+                kind: kinds(&m.tree())[p].clone(),
+            });
+            let batch = AgreedBatch {
+                stamp: agreed(1).agreed.unwrap(),
+                upserts: rows.into(),
+                deletes: vec![],
+            };
+            folder.record_agreed_batch(batch).await.unwrap();
+            let kind = FaultKind::CrashAfter { lose_unsynced };
+            let crash = |after| Fault {
+                after,
+                kind,
+                under: None,
+            };
+            m.st.arm(crash(after));
+            let to = copy_name("d");
+            let done =
+                folder.apply_conflict_copy(path("d"), to.clone(), EntryKind::Folder, agreed(2));
+            let _ = done.await;
+            let _ = folder.close().await;
+
+            m.st.disarm();
+            let folder = m.open_on(m.st.restart()).await.unwrap();
+            let is_agreed = !folder.snapshot().await.unwrap().2.is_empty();
+            m.st.arm(Fault {
+                after: 0,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                under: None,
+            });
+            let _ = folder
+                .apply_create_dir(path("z"), ApplyMeta::default())
+                .await;
+            let _ = folder.close().await;
+            m.st.disarm();
+            let folder = m.open_on(m.st.restart()).await.unwrap();
+            folder.wait_scan_current().await.unwrap();
+            let on_disk = kinds(&m.tree());
+            let names = [to.as_str(), "d"].map(|name| on_disk.contains_key(name));
+            assert_eq!(names, [!is_agreed || is_taken, is_agreed], "after={after}");
+            assert_eq!(
+                m.under(FOLDER).values().filter(|b| *b == b"below").count(),
+                1
+            );
+            assert_eq!(table(&folder).await.unwrap(), on_disk);
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+            !is_agreed
+        });
+        moved.insert(moves);
+    }
+    assert_eq!(moved, BTreeSet::from([false, true]));
+}
+
+/// A program makes the old name again and saves the copy too, before the table hears
+/// of the move. The move still counts, or the name would stay agreed.
+#[test]
+fn a_move_aside_counts_whatever_people_save_after_it() {
+    block_on(55, async {
+        let m = Machine::new(&StorageConfig::default(), 55);
+        let long = format!("{}.md", "n".repeat(252));
+        let copy = copy_name(&long);
+        m.first_sync().await;
+        m.write(&long, b"mine");
+        let (st, names) = (
+            m.st.clone(),
+            [(long.clone(), "new"), (copy.to_string(), "mine, saved")],
+        );
+        let saves = At(CrashPoint::AfterConflictCopyBeforeComplete, move || {
+            for (name, content) in &names {
+                let name = Path::new(FOLDER).join(name);
+                st.user_write(&name, content.as_bytes(), true).unwrap();
+            }
+        });
+        let folder = m
+            .open_with(m.st.disk(), Some(Arc::new(saves)))
+            .await
+            .unwrap();
+        folder.wait_scan_current().await.unwrap();
+        let batch = AgreedBatch {
+            stamp: agreed(1).agreed.unwrap(),
+            upserts: vec![AgreedRow {
+                path: path(&long),
+                kind: file_kind(b"mine"),
+            }],
+            deletes: vec![],
+        };
+        folder.record_agreed_batch(batch).await.unwrap();
+        let done = folder
+            .apply_conflict_copy(path(&long), copy.clone(), file_kind(b"mine"), agreed(2))
+            .await
+            .unwrap();
+        assert!(matches!(done, SwapOutcome::Applied { .. }), "{done:?}");
+        assert!(folder.snapshot().await.unwrap().2.is_empty());
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(copies(&folder).await, BTreeMap::from([(copy, path(&long))]));
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// A peer says what its copy is a copy of, because the name can be cut. That survives
+/// a crash at any write, and a copy that an edit here makes of it says the same.
+#[test]
+fn a_copy_that_arrives_keeps_its_original() {
+    let long = format!("{}.md", "n".repeat(252));
+    let copy = copy_name(&long);
+    let mut arrived = BTreeSet::new();
+    for (after, replaces) in (0..40).flat_map(|after| [(after, false), (after, true)]) {
+        let (long, copy) = (long.clone(), copy.clone());
+        arrived.insert(block_on(56, async move {
+            let m = Machine::new(&StorageConfig::default(), 56);
+            if replaces {
+                m.write(copy.as_str(), b"old");
+            }
+            let (st, edited) = (m.st.clone(), Path::new(FOLDER).join(copy.as_str()));
+            let edit = At(CrashPoint::BeforeSwap, move || {
+                st.user_write(&edited, b"edited here", false).unwrap();
+            });
+            let folder = m
+                .open_with(m.st.disk(), Some(Arc::new(edit)))
+                .await
+                .unwrap();
+            folder.wait_scan_current().await.unwrap();
+            m.st.arm(Fault {
+                after,
+                kind: FaultKind::CrashAfter {
+                    lose_unsynced: false,
+                },
+                under: None,
+            });
+            let meta = ApplyMeta {
+                original: Some(path(&long)),
+                ..ApplyMeta::default()
+            };
+            let new = bytes(b"new", &m.clock);
+            let done = if replaces {
+                let old = file_kind(b"old");
+                folder.apply_replace(copy.clone(), old, new, meta).await
+            } else {
+                folder.apply_create(copy.clone(), new, meta).await
+            };
+            let _ = folder.close().await;
+            m.st.disarm();
+            let folder = m.open_on(m.st.restart()).await.unwrap();
+            folder.wait_scan_current().await.unwrap();
+            let on_disk = kinds(&m.tree());
+            let is_new = on_disk.get(copy.as_str()) == Some(&file_kind(b"new"));
+            if is_new {
+                let copies = copies(&folder).await;
+                assert_eq!(copies[&copy], path(&long), "after={after}");
+                // A crash can forget it for the edit that made way.
+                if done.is_ok() {
+                    assert_eq!(copies.len(), 1 + usize::from(replaces));
+                    assert!(copies.values().all(|o| *o == path(&long)), "{copies:?}");
+                }
+            }
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+            (replaces, is_new)
+        }));
+    }
+    let all = [(false, false), (false, true), (true, false), (true, true)];
+    assert_eq!(arrived, BTreeSet::from(all));
+}
+
+/// What does not step aside stays as it is.
+#[test]
+fn nothing_steps_aside_that_changed_or_whose_new_name_is_taken() {
+    block_on(52, async {
+        let m = Machine::new(&StorageConfig::default(), 52);
+        let copy = copy_name("a.md");
+        m.write("a.md", b"edited");
+        m.write("b.md", b"b");
+        m.write(copy_name("b.md").as_str(), b"an older copy");
+        m.write("d/c.md", b"c");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let before = m.tree();
+        let aside = async |from: &str, to: &NfcPath, expected: EntryKind| {
+            let meta = ApplyMeta::default();
+            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, meta);
+            done.await
+        };
+        let changed = SwapOutcome::TargetChanged {
+            restored_as_conflict: None,
+        };
+        let done = aside("a.md", &copy, file_kind(b"seen")).await.unwrap();
+        assert_eq!(done, changed);
+        let done = aside("a.md", &copy, EntryKind::Folder).await.unwrap();
+        assert_eq!(done, changed);
+        let done = aside("d", &copy_name("d"), file_kind(b"c")).await.unwrap();
+        assert_eq!(done, changed);
+        let done = aside("gone.md", &copy_name("gone.md"), file_kind(b"x")).await;
+        assert_eq!(done.unwrap(), SwapOutcome::TargetMissing);
+        let done = aside("b.md", &copy_name("b.md"), file_kind(b"b")).await;
+        assert_eq!(done.unwrap(), SwapOutcome::AlreadyExists);
+        // No name for a copy, or one in another folder.
+        for to in [path("z.md"), copy_name("d/a.md")] {
+            let done = aside("a.md", &to, file_kind(b"edited")).await;
+            assert!(done.is_err(), "{to}: {done:?}");
+        }
+        assert_eq!(m.tree(), before);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// The other machines may not tell `Note.md` from `note.md`, so a peer's change
 /// never makes the one beside the other, also on a disk that could hold both.
 #[test]
@@ -1553,7 +2083,7 @@ fn a_read_only_folder_keeps_the_write_bits_of_the_others() {
         folder
             .apply_replace(
                 path("ro/a.md"),
-                Some(file_kind(b"one")),
+                file_kind(b"one"),
                 new,
                 ApplyMeta::default(),
             )
@@ -2171,7 +2701,7 @@ fn an_apply_that_has_begun_its_change_finishes_when_stopped() {
         let done = folder
             .apply_replace(
                 path("a.md"),
-                Some(file_kind(b"old")),
+                file_kind(b"old"),
                 bytes(b"new", &m.clock),
                 ApplyMeta::default(),
             )
@@ -2240,7 +2770,7 @@ fn deletes_during_an_apply_put_off_the_one_that_was_due() {
                 .unwrap();
             let apply = folder.apply_replace(
                 path("replaced.md"),
-                Some(file_kind(b"old")),
+                file_kind(b"old"),
                 bytes(b"new", &m.clock),
                 ApplyMeta::default(),
             );
@@ -2451,6 +2981,20 @@ impl Run {
                     done
                 }
                 Some(expected @ EntryKind::File { .. }) => {
+                    if rng.chance(20) {
+                        // It stays in the folder, so nothing may move it to the trash.
+                        let EntryKind::File { hash, .. } = expected else {
+                            unreachable!()
+                        };
+                        let short = [hash.0[0], hash.0[1], hash.0[2], hash.0[3]];
+                        let copy = copy_name_with(rel, short);
+                        let aside =
+                            folder.apply_conflict_copy(path(rel), copy, expected.clone(), meta);
+                        if matches!(aside.await, Err(FolderError::Stopped(_))) {
+                            return;
+                        }
+                        continue;
+                    }
                     // Remember the bytes the table speaks of, if they are there.
                     if let Some(b) = self.at(rel)
                         && file_kind(&b) == *expected
@@ -2461,7 +3005,7 @@ impl Run {
                         folder.apply_delete(path(rel), expected.clone(), meta).await
                     } else {
                         folder
-                            .apply_replace(path(rel), Some(expected.clone()), new, meta)
+                            .apply_replace(path(rel), expected.clone(), new, meta)
                             .await
                     }
                 }

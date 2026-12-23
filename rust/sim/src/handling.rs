@@ -41,13 +41,25 @@ pub const OPENED: Duration = Duration::from_secs(2);
 pub struct Handling {
     /// On each machine, what an engine took away and nobody had replaced, and when.
     away: Vec<BTreeMap<Value, Instant>>,
+    /// Of these, what the engine had swapped in just before, over something that a person
+    /// had put there in that moment. It swapped it out again, and the person's is back. So
+    /// nobody misses it.
+    swapped_out: Vec<BTreeSet<Value>>,
+    /// On each machine, what an engine swapped in like that, and what the person had there.
+    swapped_in: Vec<BTreeMap<Value, SwappedIn>>,
+    /// On each machine, when a person last changed each name.
+    touched: Vec<BTreeMap<String, Instant>>,
     /// On each machine, until when a write that failed may hold its engine up.
     held_up: Vec<Option<Instant>>,
     /// On each machine, the names that an engine emptied while the home has something
     /// there: when, and where the conflict copy is, if it made one.
     freed: Vec<BTreeMap<String, (Instant, Option<String>)>>,
+    /// When the last connection of each outpost began. None on the home.
+    connected: Vec<Option<Instant>>,
     /// Since when the home has something at each name, without a break.
     at_home: BTreeMap<String, Instant>,
+    /// When the home last had nothing more at a name that it had something at.
+    emptied_at_home: BTreeMap<String, Instant>,
     /// On each machine, since when each name holds what it holds. A new spelling changes
     /// nothing about that.
     held: Vec<BTreeMap<String, Instant>>,
@@ -66,6 +78,26 @@ pub struct Handling {
     taken: Vec<BTreeSet<Value>>,
 }
 
+#[derive(Clone, Debug)]
+struct SwappedIn {
+    at: Instant,
+    path: String,
+    persons: Tree,
+}
+
+/// Whether one of the two is the other or a folder above it.
+fn are_related(a: &str, b: &str) -> bool {
+    let is_above = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'));
+    a == b || is_above(a, b) || is_above(b, a)
+}
+
+/// What `tree` has at `path` and below it.
+fn part_at(tree: &Tree, path: &str) -> Tree {
+    let is_in = |p: &str| p.starts_with(path) && are_related(p, path);
+    let part = tree.iter().filter(|(p, _)| is_in(p));
+    part.map(|(p, item)| (p.clone(), item.clone())).collect()
+}
+
 /// Whether `tree` has something at `path`, in any spelling.
 fn is_there(tree: &Tree, path: &str) -> bool {
     let key = fold_key(path);
@@ -76,9 +108,14 @@ impl Handling {
     pub fn new(machines: usize) -> Self {
         Self {
             away: vec![BTreeMap::new(); machines],
+            swapped_out: vec![BTreeSet::new(); machines],
+            swapped_in: vec![BTreeMap::new(); machines],
+            touched: vec![BTreeMap::new(); machines],
             held_up: vec![None; machines],
             freed: vec![BTreeMap::new(); machines],
+            connected: vec![None; machines],
             at_home: BTreeMap::new(),
+            emptied_at_home: BTreeMap::new(),
             held: vec![BTreeMap::new(); machines],
             named: BTreeMap::new(),
             came: vec![BTreeMap::new(); machines],
@@ -108,6 +145,23 @@ impl Handling {
         if !by_person {
             for v in holds.difference(&had) {
                 self.came[m].insert(v.clone(), now());
+                self.swapped_out[m].remove(v);
+                self.swapped_in[m].remove(v);
+            }
+            for (path, item) in after {
+                if before.get(path).is_none_or(|old| old == item) {
+                    continue;
+                }
+                let is_new =
+                    |(p, at): (&String, &Instant)| now() <= *at + LOOKED && are_related(p, path);
+                if self.touched[m].iter().any(is_new) {
+                    let swapped_in = SwappedIn {
+                        at: now(),
+                        path: path.clone(),
+                        persons: part_at(before, path),
+                    };
+                    self.swapped_in[m].insert(value(path, item), swapped_in);
+                }
             }
             for (path, item) in before {
                 if after.contains_key(path) || *item == Item::Dir || is_there(after, path) {
@@ -116,11 +170,19 @@ impl Handling {
                 let v = value(path, item);
                 let mut new = after.iter().filter(|(p, _)| !before.contains_key(*p));
                 let copy = new.find(|(p, item)| value(p, item) == v);
-                // Otherwise the home may have deleted what was here.
-                let home_had_it = self.held[m].get(&fold_key(path)).is_some_and(|here| {
-                    let at_home = self.at_home.get(&fold_key(path));
-                    at_home.is_some_and(|since| since <= here)
+                // Otherwise the home may have deleted what was here. If that was since this
+                // connection began, the home can have something there again, and the news
+                // of that can still be on its way.
+                let key = fold_key(path);
+                let was_deleted = self.connected[m].is_some_and(|since| {
+                    let emptied = self.emptied_at_home.get(&key);
+                    emptied.is_some_and(|at| *at >= since - NOTED)
                 });
+                let home_had_it = !was_deleted
+                    && self.held[m].get(&key).is_some_and(|here| {
+                        let at_home = self.at_home.get(&key);
+                        at_home.is_some_and(|since| since <= here)
+                    });
                 if copy.is_some() || home_had_it {
                     let copy = copy.map(|(path, _)| path.clone());
                     self.freed[m].insert(path.clone(), (now(), copy));
@@ -129,10 +191,21 @@ impl Handling {
             for v in had.difference(&holds) {
                 if ledger.is_away(v, &holds) {
                     self.away[m].entry(v.clone()).or_insert_with(now);
+                    let swapped_in = self.swapped_in[m].remove(v);
+                    if swapped_in.is_some_and(|s| {
+                        now() <= s.at + PUT_BACK && part_at(after, &s.path) == s.persons
+                    }) {
+                        self.swapped_out[m].insert(v.clone());
+                    }
                 }
             }
         }
         if by_person {
+            for path in before.keys().chain(after.keys()) {
+                if before.get(path) != after.get(path) {
+                    self.touched[m].insert(path.clone(), now());
+                }
+            }
             // Whoever changes the copy at once stops the engine halfway. It looks again
             // before it goes on.
             let is_untouched = |copy: &String| before.get(copy) == after.get(copy);
@@ -150,7 +223,9 @@ impl Handling {
         if m != HOME {
             return None;
         }
-        self.at_home.retain(|path, _| there.contains(path));
+        for (path, _) in self.at_home.extract_if(.., |path, _| !there.contains(path)) {
+            self.emptied_at_home.insert(path, now());
+        }
         for path in there {
             self.at_home.entry(path).or_insert_with(now);
         }
@@ -231,6 +306,10 @@ impl Handling {
         }
     }
 
+    pub fn connects(&mut self, m: MachineId) {
+        self.connected[m] = Some(now());
+    }
+
     /// How much an engine took out of the folder of machine `m`.
     pub fn taken(&self, m: MachineId) -> usize {
         self.taken[m].len()
@@ -283,7 +362,10 @@ impl Handling {
         if self.held_up[m].is_some_and(|until| now() <= until) {
             return None;
         }
-        let ((path, item), _) = away.iter().find(|(_, at)| now() > **at + PUT_BACK)?;
+        let swapped_out = &self.swapped_out[m];
+        let is_missed =
+            |(v, at): &(&Value, &Instant)| now() > **at + PUT_BACK && !swapped_out.contains(*v);
+        let ((path, item), _) = away.iter().find(is_missed)?;
         let what = item.describe();
         Some(format!(
             "an engine took {path} ({what}) away on machine {m}"

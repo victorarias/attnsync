@@ -44,6 +44,10 @@ const TABLES_EVERY: usize = 5;
 /// it waits for convergence. Simulated time costs nothing.
 const CONVERGE_POLL: Duration = Duration::from_millis(100);
 
+/// How long the folders have to stay the same at the end. An engine waits up to 60 s
+/// before it tries again what failed.
+const QUIET: Duration = Duration::from_secs(65);
+
 /// How often, in simulated time, a person resolves a name error at the end. An
 /// engine that needs no person is done long before.
 const RESOLVE_NAMES_EVERY: Duration = Duration::from_secs(10);
@@ -510,6 +514,8 @@ struct Sim<'p, S: System> {
     ignores: Vec<Vec<String>>,
     /// When a table was lost, if the machines have not all agreed since.
     forgot: Option<Instant>,
+    /// In which step each machine lost its table, for as long.
+    lost_at: BTreeMap<MachineId, usize>,
     /// When each machine was first seen dead, while it is.
     died: Vec<Option<Instant>>,
     /// When the home's engine last started.
@@ -573,6 +579,7 @@ impl<'p, S: System> Sim<'p, S> {
             tables: vec![Tables::default(); slots.len()],
             ignores: vec![Vec::new(); slots.len()],
             forgot: None,
+            lost_at: BTreeMap::new(),
             died: vec![None; slots.len()],
             home_up: now(),
             unserved: vec![None; slots.len()],
@@ -729,6 +736,9 @@ impl<'p, S: System> Sim<'p, S> {
             // An outpost's last word is what lets the home delete what it kept for it.
             self.pass(CONVERGE_POLL, CONVERGE_POLL).await;
             self.check_stages();
+            if self.plan.everyone {
+                self.stay_as_they_are().await;
+            }
         }
         // First, because a task can still write while it ends.
         self.shutdown().await;
@@ -777,6 +787,24 @@ impl<'p, S: System> Sim<'p, S> {
             return None;
         }
         slot.running.as_ref()
+    }
+
+    /// Everyone holds the same, and nobody edits anything. So no engine has a reason to
+    /// change a folder. Something can still be waiting for its next try.
+    async fn stay_as_they_are(&mut self) {
+        let agreed = self.tree(HOME);
+        let end = now() + QUIET;
+        while now() < end {
+            self.recover().await;
+            sleep(Duration::from_secs(1)).await;
+        }
+        for m in 0..self.slots.len() {
+            let tree = self.tree(m);
+            if tree != agreed {
+                let detail = diff(&agreed, &tree, m);
+                self.fail(Kind::Diverged, format!("after all was in sync: {detail}"));
+            }
+        }
     }
 
     /// Starts every machine that is not running, and connects every outpost
@@ -876,6 +904,7 @@ impl<'p, S: System> Sim<'p, S> {
             self.note(format!("connect {o}"));
             self.stats.connections += 1;
             self.conns[o] = Some(Connection { conn, ended });
+            self.handling.connects(o);
             if let Some(s) = &mut self.silences[o] {
                 s.until.get_or_insert(now());
             }
@@ -952,17 +981,39 @@ impl<'p, S: System> Sim<'p, S> {
         self.handling.missed_by_table(m);
         self.handling.crashed(m, self.changes.tree(m));
         self.forgot = Some(now());
-        self.excuse_what_is_forgotten();
+        self.lost_at.insert(m, self.step);
+        self.excuse_what_is_forgotten(None);
     }
 
-    /// Nobody knows any more that a person replaced what one of the machines still
-    /// holds. An edit becomes a conflict copy then, and a deleted file comes back.
-    fn excuse_what_is_forgotten(&mut self) {
-        if self.forgot.is_some() {
-            for m in 0..self.slots.len() {
-                for v in values(self.changes.tree(m)) {
-                    self.ledger.forget(&v);
-                }
+    /// What a person replaced on a machine just before it lost its table can have been on
+    /// its way to the others. It comes back once it arrives.
+    fn excuse_what_was_on_its_way(&mut self, m: MachineId) {
+        if self.lost_at.is_empty() {
+            return;
+        }
+        for v in values(self.changes.tree(m)) {
+            let by = self.ledger.replaced_by(&v);
+            if by.is_some_and(|(step, by)| self.lost_at.get(&by).is_some_and(|lost| step < *lost)) {
+                self.ledger.excuse(&v);
+            }
+        }
+    }
+
+    /// A machine without its table does not know that a person replaced what it still holds,
+    /// nor that a person on it replaced what another one still holds. An edit becomes a
+    /// conflict copy then, and a deleted file comes back. Without the home's table, that is
+    /// so for every machine. `step` is the step in which a person did it, or None for all
+    /// that was done before.
+    fn excuse_what_is_forgotten(&mut self, step: Option<usize>) {
+        if self.forgot.is_none() {
+            return;
+        }
+        let lost = |m| self.lost_at.contains_key(&HOME) || self.lost_at.contains_key(&m);
+        for m in 0..self.slots.len() {
+            for v in values(self.changes.tree(m)) {
+                let is_now = |at| step.is_none_or(|step| at == step);
+                self.ledger
+                    .forget(&v, |at, by| is_now(at) && (lost(m) || lost(by)));
             }
         }
     }
@@ -1110,7 +1161,7 @@ impl<'p, S: System> Sim<'p, S> {
         self.excuse(&unnoted);
         self.handling.saw(m, &before, &after, true, &self.ledger);
         self.changes.saw(m, after, true);
-        self.excuse_what_is_forgotten();
+        self.excuse_what_is_forgotten(Some(self.step));
         self.acted_at = now();
         let Some(did) = did else { return };
         match did {
@@ -1285,6 +1336,7 @@ impl<'p, S: System> Sim<'p, S> {
                 }
             }
             self.changes.saw(m, tree, false);
+            self.excuse_what_was_on_its_way(m);
         }
         if !self.plan.everyone {
             return;
@@ -1335,6 +1387,9 @@ impl<'p, S: System> Sim<'p, S> {
                 let done = |o| self.alive(o).is_some_and(|r| S::is_done(&r.node));
                 if (1..self.slots.len()).all(done) {
                     self.forgot = self.forgot.filter(|at| now() <= *at + INSTANT);
+                    if self.forgot.is_none() {
+                        self.lost_at.clear();
+                    }
                 }
             }
         }

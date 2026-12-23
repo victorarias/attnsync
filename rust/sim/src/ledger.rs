@@ -47,6 +47,9 @@ pub struct Ledger {
     times: BTreeMap<Value, BTreeSet<SystemTime>>,
     /// When an engine stopped halfway, or tidied up after that.
     stops: Vec<RangeInclusive<SystemTime>>,
+    /// A machine lost its table. What it holds can become a conflict copy although others
+    /// have it too.
+    was_forgotten: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,11 +231,18 @@ impl Ledger {
 
     /// No engine knows any more what a person replaced by this, or this by. So it may
     /// come back, and a new executable bit can give way.
-    pub fn forget(&mut self, v: &Value) {
+    /// Only if it was made or replaced in a step and on a machine that is `forgotten`.
+    pub fn forget(&mut self, v: &Value, forgotten: impl Fn(usize, MachineId) -> bool) {
+        self.was_forgotten = true;
         if let Some(made) = self.made.get_mut(v) {
-            made.excused |= made.replaced.is_some();
-            made.from_twin = false;
+            made.excused |= made.replaced.is_some_and(|(step, by)| forgotten(step, by));
+            made.from_twin &= !forgotten(made.by.0, made.by.1);
         }
+    }
+
+    /// In which step and on which machine a person replaced this.
+    pub fn replaced_by(&self, v: &Value) -> Option<(usize, MachineId)> {
+        self.made.get(v)?.replaced
     }
 
     /// Whether a person replaced this, and it may come back all the same.
@@ -270,6 +280,8 @@ impl Ledger {
         for (made, (over, excused)) in self.made.values_mut().zip(states) {
             made.over |= over;
             made.excused |= excused;
+            // It is gone everywhere, so nobody can bring it back.
+            made.excused &= !made.over;
         }
         self.respelled.clear();
         self.spelled = spellings(tree)
@@ -351,6 +363,16 @@ impl Ledger {
                 found.renamed.push(format!(
                     "machine {m} holds {} only as a conflict copy, and nothing else was ever there",
                     v.0
+                ));
+            }
+        }
+        let copies = tree
+            .iter()
+            .filter(|(path, item)| !matches!(item, Item::Dir) && fold_key(path) != original(path));
+        for (path, item) in copies {
+            if !self.was_forgotten && named.contains(&value(path, item)) {
+                found.renamed.push(format!(
+                    "machine {m} holds {path}, and the file itself holds the same"
                 ));
             }
         }

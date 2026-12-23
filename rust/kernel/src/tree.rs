@@ -88,11 +88,8 @@ impl Tree {
         entries: impl IntoIterator<Item = (RelPath, Kind)>,
     ) -> Result<Self, TreeError> {
         let mut sorted: Vec<(RelPath, Kind)> = entries.into_iter().collect();
-        sorted.sort_by(|(a, _), (b, _)| {
-            let da = a.as_str().matches('/').count();
-            let db = b.as_str().matches('/').count();
-            da.cmp(&db).then_with(|| a.cmp(b))
-        });
+        // A folder's path is the start of the paths in it, so it comes before them.
+        sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
 
         let mut tree = Self::new();
         for (path, kind) in sorted {
@@ -250,40 +247,32 @@ impl Tree {
         path: &RelPath,
         create_parents: bool,
     ) -> Result<(&mut DirMap, Segment), TreeError> {
-        let segs: Vec<Segment> = path
-            .segments()
-            .map(|s| Segment::parse(s).expect("RelPath segments are pre-validated"))
-            .collect();
-        let (last, parents) = segs.split_last().expect("RelPath has at least one segment");
-
+        let parse = |s| Segment::parse(s).expect("RelPath segments are pre-validated");
         let mut dir = &mut self.root;
-        let mut walked: Option<RelPath> = None;
-        for seg in parents {
-            let cur_path = RelPath::join_opt(walked.as_ref(), seg);
-            if !dir.contains_key(seg) {
-                if create_parents {
-                    dir.insert(seg.clone(), Node::Folder(DirMap::new()));
-                } else {
-                    return Err(TreeError::MissingParent {
-                        path: path.clone(),
-                        parent: cur_path,
-                    });
-                }
+        for (at, _) in path.as_str().match_indices('/') {
+            let parent = &path.as_str()[..at];
+            let error_path = || RelPath::parse(parent).expect("the start of a valid path");
+            let seg = parse(parent.rsplit('/').next().expect("a segment"));
+            if create_parents && !dir.contains_key(&seg) {
+                dir.insert(seg.clone(), Node::Folder(DirMap::new()));
             }
-            match dir.get_mut(seg).expect("just verified present") {
-                Node::Folder(ch) => {
-                    dir = ch;
-                    walked = Some(cur_path);
-                }
-                _ => {
+            match dir.get_mut(&seg) {
+                Some(Node::Folder(ch)) => dir = ch,
+                Some(_) => {
                     return Err(TreeError::NonFolderParent {
                         path: path.clone(),
-                        parent: cur_path,
+                        parent: error_path(),
+                    });
+                }
+                None => {
+                    return Err(TreeError::MissingParent {
+                        path: path.clone(),
+                        parent: error_path(),
                     });
                 }
             }
         }
-        Ok((dir, last.clone()))
+        Ok((dir, parse(path.file_name())))
     }
 }
 

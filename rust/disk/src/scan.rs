@@ -1364,20 +1364,24 @@ async fn exact_chain_matches<D: Disk>(
 }
 
 /// Deduplicates and removes redundant descendant scopes so each subtree is
-/// scanned at most once. Sorts by path segments so `"notes/page.md"` always
-/// follows `"notes"` directly (never separated by `"notes.md"` where `'.' < '/'`).
+/// scanned at most once. A scope covers every spelling of its name, so `d` makes
+/// `D/x` redundant. If that one stayed, the scan would keep the row of `D`, as it
+/// does with every folder above a scope. Sorts by path segments so `"notes/page.md"`
+/// always follows `"notes"` directly (never separated by `"notes.md"` where
+/// `'.' < '/'`).
 fn collapse_scopes(scopes: &[NfcPath]) -> Vec<NfcPath> {
-    let mut sorted: Vec<NfcPath> = scopes.to_vec();
-    sorted.sort_by(|a, b| a.as_str().split('/').cmp(b.as_str().split('/')));
+    let mut sorted: Vec<(String, &NfcPath)> =
+        scopes.iter().map(|p| (fold_key(p.as_str()), p)).collect();
+    sorted.sort_by(|(a, p), (b, q)| a.split('/').cmp(b.split('/')).then_with(|| p.cmp(q)));
     sorted.dedup();
-    let mut out: Vec<NfcPath> = Vec::with_capacity(sorted.len());
-    for p in sorted {
-        if out.last().is_some_and(|prev| p.starts_with_dir(prev)) {
-            continue;
+    let mut out: Vec<(String, &NfcPath)> = Vec::with_capacity(sorted.len());
+    for (key, p) in sorted {
+        let is_below = |above: &str| key.strip_prefix(above).is_some_and(|r| r.starts_with('/'));
+        if !out.last().is_some_and(|(above, _)| is_below(above)) {
+            out.push((key, p));
         }
-        out.push(p);
     }
-    out
+    out.into_iter().map(|(_, p)| p.clone()).collect()
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), ScanError> {

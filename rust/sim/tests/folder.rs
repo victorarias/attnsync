@@ -3176,3 +3176,32 @@ fn concurrent_edits_applies_and_crashes_lose_nothing_and_the_table_matches() {
         });
     });
 }
+
+/// A folder is gone, and its rows still wait. Meanwhile a person makes a file whose
+/// name differs by case only, and a peer wants to delete what was in the folder.
+#[test]
+fn a_file_with_the_name_of_a_folder_just_moved_ends_the_folder() {
+    block_on(61, async {
+        let m = Machine::new(&StorageConfig::default(), 61);
+        // So many that their deletes wait for longer.
+        for i in 0..12 {
+            m.write(&format!("D/e/{i}"), b"x");
+        }
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.st.user_rename(Path::new("/folder/D"), Path::new("/folder/b"))
+            .unwrap();
+        m.sleep(Duration::from_secs(3)).await;
+        m.write("d", b"new");
+        let file = EntryKind::File {
+            hash: hash(b"x"),
+            exec: false,
+        };
+        let outcome = folder.apply_delete(path("D/e/3"), file, ApplyMeta::default());
+        assert!(matches!(outcome.await, Ok(SwapOutcome::TargetMissing)));
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}

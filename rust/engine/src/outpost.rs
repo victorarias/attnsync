@@ -158,9 +158,10 @@ pub async fn keep_calling<D: Disk, C: Clock>(
                 gets: Arc::clone(&gets),
                 role: InboxOf::Outpost(inbox.clone()),
             };
-            let Some(port) = conn.new_port(ports) else {
+            let Some(open_port) = conn.new_port(ports) else {
                 return;
             };
+            let port = open_port.port();
             let call = Call {
                 folder: &folder,
                 open: &open,
@@ -177,7 +178,7 @@ pub async fn keep_calling<D: Disk, C: Clock>(
             if let End::Closed(why) | End::Folder(why) = &end {
                 folder.set_trouble(Some(why.clone()));
             }
-            conn.close_port(port, end).await;
+            open_port.close(end).await;
             clock.sleep_until(clock.instant() + backoff.next()).await;
         }
     };

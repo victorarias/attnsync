@@ -217,7 +217,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
     ) -> Result<JoinHandle<()>, String> {
         let inbox = Arc::new(home::Inbox::default());
         let gets = Arc::default();
-        conn.open_port(
+        let open_port = conn.open_port(
             port,
             Inbox {
                 gets: Arc::clone(&gets),
@@ -242,7 +242,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
                     }
                 }
             };
-            conn.close_port(port, end).await;
+            open_port.close(end).await;
         };
         Ok(self.0.tracker.spawn(async move {
             tokio::select! {

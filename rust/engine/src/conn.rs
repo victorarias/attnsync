@@ -109,13 +109,13 @@ impl Conn {
 
     /// A port that no folder has had on this connection. What the home still sends to
     /// an old one must not reach the next. None ends the connection.
-    pub fn new_port(&self, inbox: Inbox) -> Option<Port> {
+    pub fn new_port(self: &Arc<Self>, inbox: Inbox) -> Option<OpenPort> {
         let port = self.next_port.fetch_add(1, Ordering::Relaxed);
         match u16::try_from(port) {
             Ok(port) => {
                 let port = Port::mine(port);
                 self.ports.lock().expect("ports lock").insert(port, inbox);
-                Some(port)
+                Some(self.opened(port))
             }
             Err(_) => {
                 self.ctx.cancel();
@@ -125,27 +125,19 @@ impl Conn {
     }
 
     /// The outpost has picked `port`.
-    pub fn open_port(&self, port: Port, inbox: Inbox) -> Result<(), String> {
+    pub fn open_port(self: &Arc<Self>, port: Port, inbox: Inbox) -> Result<OpenPort, String> {
         let mut ports = self.ports.lock().expect("ports lock");
         match ports.insert(port, inbox) {
-            None => Ok(()),
+            None => Ok(self.opened(port)),
+            // The connection ends.
             Some(_) => Err(format!("port {} is in use", port.number)),
         }
     }
 
-    /// The folder on `port` has ended here. Tells the peer, unless it knows.
-    pub async fn close_port(&self, port: Port, end: End) {
-        self.ports.lock().expect("ports lock").remove(&port);
-        self.transfers.closed(port);
-        match end {
-            End::Closed(_) | End::Gone => {}
-            End::Folder(why) => {
-                let _ = self.out.send(Frame::Closed(port, why)).await;
-            }
-            End::Broken(why) => {
-                self.broken.lock().expect("broken lock").get_or_insert(why);
-                self.ctx.cancel();
-            }
+    fn opened(self: &Arc<Self>, port: Port) -> OpenPort {
+        OpenPort {
+            conn: self.clone(),
+            port,
         }
     }
 
@@ -195,6 +187,44 @@ impl Conn {
         match inbox.role {
             InboxOf::Home(inbox) => inbox.hear(frame),
             InboxOf::Outpost(inbox) => inbox.hear(frame),
+        }
+    }
+}
+
+/// A folder's port on a connection. However the folder ends here, dropping this takes the
+/// port away and gives the places of the pieces that it waited for to others.
+pub struct OpenPort {
+    conn: Arc<Conn>,
+    port: Port,
+}
+
+impl Drop for OpenPort {
+    fn drop(&mut self) {
+        let mut ports = self.conn.ports.lock().expect("ports lock");
+        ports.remove(&self.port);
+        drop(ports);
+        self.conn.transfers.closed(self.port);
+    }
+}
+
+impl OpenPort {
+    pub fn port(&self) -> Port {
+        self.port
+    }
+
+    /// Tells the peer why the folder has ended here, unless it knows.
+    pub async fn close(self, end: End) {
+        let (conn, port) = (self.conn.clone(), self.port);
+        drop(self);
+        match end {
+            End::Closed(_) | End::Gone => {}
+            End::Folder(why) => {
+                let _ = conn.out.send(Frame::Closed(port, why)).await;
+            }
+            End::Broken(why) => {
+                conn.broken.lock().expect("broken lock").get_or_insert(why);
+                conn.ctx.cancel();
+            }
         }
     }
 }

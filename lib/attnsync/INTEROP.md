@@ -3,9 +3,10 @@
 The harness proves that two sync engines speak the same protocol and reach the
 same files. One engine runs in the test process (the Go engine, through
 `attnsync.New`); the other runs in a separate **peer program**. Today the peer is
-the Go one in `cmd/attnsync-peer`; the Rust engine will ship a peer that
-implements the interface below, and the same test then proves Go and Rust
-interoperate.
+the Go one in `cmd/attnsync-peer`. The Rust engine has a peer program too
+(`rust/attnsync-peer`). It takes the same settings and commands, but its engine
+has its own protocol, so it only speaks with itself. Its tests are in
+`rust/attnsync-peer/tests/`. "The Rust peer" below says what differs.
 
 ```
                       go test (lib/attnsync/interop_test.go)
@@ -165,6 +166,28 @@ peer> {"cmd":"disconnect","id":8,"kind":"reply"}
  you> {"id":9,"cmd":"connect","socket":"/home/victor/.cache/attnsync-interop/run-1/bep-1.sock"}
 peer> {"cmd":"connect","id":9,"kind":"reply"}
 ```
+
+### The Rust peer
+
+`rust/attnsync-peer` keeps the interface above, with these differences:
+
+| Part | Difference |
+|---|---|
+| `device_id`, `peer_device_id` | Any text. The first 7 characters of `device_id` name conflict copies, so they may not have what a file name may not have. |
+| `role` | Decides what the engine does: `home` or `outpost`. |
+| `more_folders` | Optional setting: a list of `{"folder_id", "folder_path"}`. All folders share one stream. |
+| `folder` | Optional in every command: the ID of the folder it is about. Without it, the command is about `folder_id`. |
+| fd 3 | Optional. If it is no socket, the peer waits for `connect`. |
+| `event` | Always `StateChanged` with an empty `folder` and no `time`: something in a snapshot may have changed. |
+| `conn_ended` | `error` is always there and says how the stream ended. |
+| `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `scan_complete`, `error` and `errors`. `idle` on the home means that both sides are in sync. |
+
+It has two more commands:
+
+| cmd | Arguments | Effect | Reply fields |
+|---|---|---|---|
+| `wait_path` | `path`, `hash` (64 hexadecimal digits, or absent) | Waits until this machine has the content `hash` at `path`, or nothing there if `hash` is absent. An `error` says why that will not happen. Without a stream it answers for what is here, and otherwise waits. Its reply can come after those of later commands. | `conflict`: the conflict copy that has the content, if somebody else changed the file |
+| `conflicts` | none | Lists the conflict copies in the folder | `conflicts`: a list of `{"path", "original"}` |
 
 ## Scenarios
 

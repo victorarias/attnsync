@@ -1,0 +1,24 @@
+[package]
+name = "attnsync-peer"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnsync-clock.workspace = true
+attnsync-disk.workspace = true
+attnsync-engine.workspace = true
+attnsync-kernel.workspace = true
+attnsync-link.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+blake3.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

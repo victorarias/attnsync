@@ -82,6 +82,7 @@ dependencies = [
  "attnsync-store",
  "blake3",
  "caseless",
+ "postcard",
  "proptest",
  "tempfile",
  "tokio",

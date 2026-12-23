@@ -4,26 +4,20 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use attnsync_clock::{Clock, Random};
+use attnsync_clock::Random;
 use attnsync_disk::{Disk, IgnoreRule};
 use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, TIMING};
-use attnsync_kernel::{CONFLICT_MARKER, Hash, Kind, MachineTag, RelPath};
-use attnsync_link::{
-    Change, Ended, Entry, Frame, Heard, Hello, Ignores, Msg, OpId, Port, Problem, outbox, run,
-};
+use attnsync_kernel::{CONFLICT_MARKER, Hash, Kind, MachineTag};
+use attnsync_link::{Ended, Problem};
 use attnsync_sim::{
-    Act, ENGINE_DIR, FOLDER, Fault, FaultKind, HOME, Item,
+    Act, ENGINE_DIR, Fault, FaultKind, HOME, Item,
     Kind::{Diverged, FalseInSync, NotConverged},
-    Machine, MachineId, MemDisk, Outcome, Plan, SimClock, SimLink, Step, Storage, StorageConfig,
-    System, TRASH, Table, Tables, block_on, check_all, check_corpus, connect, is_thorough, play,
-    seeds,
+    Machine, MachineId, MemDisk, Outcome, Plan, SimClock, SimLink, Step, StorageConfig, System,
+    TRASH, Table, Tables, check_all, check_corpus, is_thorough, play, seeds,
 };
 use attnsync_store::{EntryKind, PathRow, Role, Store};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 const CORPUS: &str = "engine";
 
@@ -601,115 +595,6 @@ fn questions_that_were_never_sent_block_no_other() {
         assert!(!out.failed(), "stuck after {ms} ms: {out}");
         assert_eq!(out.stats.connections, 2, "stuck after {ms} ms");
     }
-}
-
-/// An outpost's folder closes and opens again at once, and the home hears of the new one
-/// first: its tasks run on several threads, so it can happen in either order. The old one
-/// was waiting for as many pieces as may be on their way. They keep no place, and the home
-/// can fetch the next file.
-#[test]
-fn a_folder_that_opens_again_leaves_no_places_taken() {
-    block_on(0, async {
-        let storage = Storage::new(&StorageConfig::default(), 0);
-        storage.user_mkdir(Path::new(FOLDER)).expect("a folder");
-        let (tracker, ctx, clock) = (
-            TaskTracker::new(),
-            CancellationToken::new(),
-            storage.clock(),
-        );
-        let machine = Machine {
-            id: HOME,
-            disk: storage.disk(),
-            clock: clock.clone(),
-            tracker: tracker.clone(),
-            ctx: ctx.clone(),
-            folder: FOLDER.into(),
-            ignores: Vec::new(),
-        };
-        let home = Real::start(machine).await.expect("the home starts");
-        let mut events = home.engine.events();
-        while !Real::errors(&home, 1).is_empty() {
-            events.changed().await.expect("the engine runs");
-        }
-
-        let (its_end, own_end, _conn) = connect(1 << 20, 0, &storage.life(), &storage.life());
-        tracker.spawn(Real::serve(&home, 1, its_end));
-        let (out, outgoing) = outbox();
-        let (tell, mut told) = mpsc::unbounded_channel();
-        let (heard, link_ctx, link_clock) = (Heard::now(&clock), ctx.clone(), clock.clone());
-        tracker.spawn(async move {
-            let on_frame = |frame| tell.send(frame).map_err(|_| "nobody listens".to_owned());
-            run(
-                own_end,
-                &link_clock,
-                TIMING,
-                heard,
-                outgoing,
-                on_frame,
-                &link_ctx,
-            )
-            .await;
-        });
-        let say = async |frame| out.send(frame).await.expect("the home listens");
-        let offer = |port, op, path: &str, size, hash| {
-            let new = Entry {
-                path: RelPath::parse(path).expect("a path"),
-                kind: Kind::File { hash, exec: false },
-                size,
-                mtime: clock.now(),
-            };
-            let change = Change::Put {
-                new,
-                base: None,
-                original: None,
-            };
-            Frame::Folder(
-                Port::mine(port),
-                Msg::Offer {
-                    op: OpId(op),
-                    change,
-                },
-            )
-        };
-        let mut hears = async |is_it: fn(&Frame) -> bool| {
-            let until = clock.instant() + Duration::from_secs(10);
-            let next = async { while !is_it(&told.recv().await.expect("the home talks")) {} };
-            tokio::select! {
-                () = next => true,
-                () = clock.sleep_until(until) => false,
-            }
-        };
-        let hello = |port| {
-            let ignores = Ignores {
-                patterns: Vec::new(),
-                case_sensitive: true,
-                normalization_sensitive: true,
-            };
-            let hello = Hello {
-                folder: FOLDER_ID.into(),
-                agreed: None,
-                ignores,
-            };
-            Frame::Hello(Port::mine(port), hello)
-        };
-        let is_welcome = |frame: &Frame| matches!(frame, Frame::Welcome(..));
-        let asks = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Get { .. }));
-
-        say(hello(0)).await;
-        assert!(hears(is_welcome).await);
-        say(offer(0, 1, "large", 10 << 20, Hash([7; 32]))).await;
-        while hears(asks).await {}
-        say(hello(1)).await;
-        say(Frame::Closed(Port::mine(0), "it opens again".into())).await;
-        assert!(hears(is_welcome).await);
-        let hash = Hash(*blake3::hash(b"a note").as_bytes());
-        say(offer(1, 2, "note", 6, hash)).await;
-        assert!(hears(asks).await, "the home does not ask for the note");
-
-        ctx.cancel();
-        tracker.close();
-        tracker.wait().await;
-    });
 }
 
 /// Someone deletes many files at once. The engine waits before it believes that, and

@@ -245,20 +245,34 @@ pub struct Seat {
     free: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// A turn in the line for a seat.
+pub struct Turn {
+    mine: CancellationToken,
+    free: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl Seat {
-    /// Returns nothing if `ctx` ends first, or somebody else comes. The token ends
-    /// with `ctx` or when the next one comes.
-    pub async fn take(
-        &self,
-        ctx: &CancellationToken,
-    ) -> Option<(CancellationToken, OwnedMutexGuard<()>)> {
+    /// Ends whoever has the seat or waits for it. The order of these calls says who is the
+    /// newest, so a task that has yet to begin cannot make them.
+    pub fn claim(&self, ctx: &CancellationToken) -> Turn {
         let mine = ctx.child_token();
         let before = std::mem::replace(&mut *self.holder.lock().expect("seat lock"), mine.clone());
         before.cancel();
+        Turn {
+            mine,
+            free: self.free.clone(),
+        }
+    }
+}
+
+impl Turn {
+    /// Returns nothing if `ctx` ends first, or somebody else comes. The token ends
+    /// with `ctx` or when the next one comes.
+    pub async fn wait(self) -> Option<(CancellationToken, OwnedMutexGuard<()>)> {
         tokio::select! {
             biased;
-            () = mine.cancelled() => None,
-            held = self.free.clone().lock_owned() => Some((mine, held)),
+            () = self.mine.cancelled() => None,
+            held = self.free.lock_owned() => Some((self.mine.clone(), held)),
         }
     }
 }

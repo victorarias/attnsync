@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use conn::{Conn, Inbox, InboxOf, Seat};
+use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
 
 /// When a connection counts as dead.
@@ -157,14 +157,25 @@ impl<D: Disk, C: Clock> Engine<D, C> {
 
     /// Carries all folders shared with `peer` over `link`, until it ends or `ctx` does. A
     /// newer connection to the same peer ends this one. Cancel `ctx` to stop it: a
-    /// future that is only dropped leaves its tasks to end by themselves.
-    pub async fn serve<L: Link>(&self, peer: &str, link: L, ctx: &CancellationToken) -> Ended {
-        let shared = &self.0;
-        let seat = {
-            let mut seats = shared.seats.lock().expect("seats lock");
-            seats.entry(peer.to_owned()).or_default().clone()
+    /// future that is only dropped leaves its tasks to end by themselves. The order of
+    /// these calls says which connection is newer, not when each future first runs.
+    pub fn serve<L: Link>(
+        &self,
+        peer: &str,
+        link: L,
+        ctx: &CancellationToken,
+    ) -> impl Future<Output = Ended> + Send + use<L, D, C> {
+        let turn = {
+            let mut seats = self.0.seats.lock().expect("seats lock");
+            seats.entry(peer.to_owned()).or_default().claim(ctx)
         };
-        let Some((ctx, _held)) = seat.take(ctx).await else {
+        let (engine, peer) = (self.clone(), peer.to_owned());
+        async move { engine.carry(&peer, link, turn).await }
+    }
+
+    async fn carry<L: Link>(&self, peer: &str, link: L, turn: Turn) -> Ended {
+        let shared = &self.0;
+        let Some((ctx, _held)) = turn.wait().await else {
             return Ended::Cancelled;
         };
         let _ends_with_this = ctx.clone().drop_guard();
@@ -225,14 +236,16 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             },
         )?;
         let folder = self.0.folders.get(&hello.folder).cloned();
+        let folder = folder.filter(|f| f.spec.role == RoleSpec::Home);
+        // Here the hellos are still in their order.
+        let folder = folder.map(|f| (f.seat(&conn.peer).claim(&conn.ctx), f));
         let (conn, heard) = (conn.clone(), heard.clone());
         let ctx = conn.ctx.clone();
         let serve = async move {
-            let is_home = |f: &Arc<Folder<D, C>>| f.spec.role == RoleSpec::Home;
-            let end = match folder.filter(is_home) {
+            let end = match folder {
                 None => conn::End::Folder("this machine is not the folder's home".into()),
-                Some(folder) => {
-                    let Some((ctx, _held)) = folder.seat(&conn.peer).take(&conn.ctx).await else {
+                Some((turn, folder)) => {
+                    let Some((ctx, _held)) = turn.wait().await else {
                         return;
                     };
                     tokio::select! {

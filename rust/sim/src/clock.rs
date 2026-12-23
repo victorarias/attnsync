@@ -1,4 +1,6 @@
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use attnsync_clock::{Clock, Instant};
@@ -9,19 +11,27 @@ use attnsync_clock::{Clock, Instant};
 #[derive(Clone, Debug)]
 pub struct SimClock {
     start: Instant,
-    /// Milliseconds this machine's wall clock runs ahead (or behind).
-    skew_ms: i64,
+    /// Milliseconds this machine's wall clock runs ahead (or behind). All clones
+    /// are one machine's clock.
+    skew_ms: Arc<AtomicI64>,
 }
 
 /// 2027-01-15, so times look real in failure output.
 const EPOCH_SECS: u64 = 1_800_000_000;
 
 impl SimClock {
-    pub(crate) fn new(skew_ms: i64) -> Self {
+    pub fn new(skew_ms: i64) -> Self {
         Self {
             start: now(),
-            skew_ms,
+            skew_ms: Arc::new(skew_ms.into()),
         }
+    }
+
+    /// Only the wall clock moves. That is all a machine can tell of its own sleep,
+    /// where the monotonic clock stands still meanwhile. It also happens when
+    /// somebody sets the clock, ahead or back.
+    pub fn jump(&self, ms: i64) {
+        self.skew_ms.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -44,8 +54,9 @@ pub(crate) async fn sleep(d: Duration) {
 impl Clock for SimClock {
     fn now(&self) -> SystemTime {
         let base = UNIX_EPOCH + Duration::from_secs(EPOCH_SECS) + (now() - self.start);
-        let skew = Duration::from_millis(self.skew_ms.unsigned_abs());
-        if self.skew_ms >= 0 {
+        let skew_ms = self.skew_ms.load(Ordering::SeqCst);
+        let skew = Duration::from_millis(skew_ms.unsigned_abs());
+        if skew_ms >= 0 {
             base + skew
         } else {
             base - skew

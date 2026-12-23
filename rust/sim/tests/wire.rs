@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use attnsync_clock::{Clock, RealClock};
 use attnsync_kernel::{Hash, Kind, RelPath};
 use attnsync_link::{
-    Change, Ended, Entry, Frame, GetId, Hello, Ignores, Link, MAX_FRAME_BYTES, Msg, OpId, Outbox,
-    Outgoing, Port, Problem, Refusal, Status, TermId, Timing, Welcome, changes, outbox, run,
+    Change, Ended, Entry, Frame, GetId, Heard, Hello, Ignores, Link, MAX_FRAME_BYTES, Msg, OpId,
+    Outbox, Outgoing, Port, Problem, Refusal, Status, TermId, Timing, Welcome, changes, outbox,
+    run,
 };
-use attnsync_sim::{Conn, Life, SimLink, block_on, connect};
+use attnsync_sim::{Conn, Life, SimClock, SimLink, block_on, connect};
 use proptest::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -32,13 +33,18 @@ fn link(buffer: usize) -> (SimLink, SimLink, Arc<Conn>) {
 
 /// Runs one side until the connection ends: what arrived, and why it ended.
 async fn side(link: SimLink, outgoing: Outgoing) -> (Vec<Frame>, Ended) {
+    side_with(&RealClock, link, outgoing).await
+}
+
+async fn side_with<C: Clock>(clock: &C, link: SimLink, outgoing: Outgoing) -> (Vec<Frame>, Ended) {
     let got = RefCell::new(Vec::new());
     let on_frame = |frame| {
         got.borrow_mut().push(frame);
         Ok(())
     };
     let ctx = CancellationToken::new();
-    let ended = run(link, &RealClock, TIMING, outgoing, on_frame, &ctx).await;
+    let heard = Heard::now(clock);
+    let ended = run(link, clock, TIMING, heard, outgoing, on_frame, &ctx).await;
     (got.into_inner(), ended)
 }
 
@@ -513,6 +519,39 @@ fn an_idle_connection_lives_and_a_silent_one_ends_at_the_deadline() {
     });
 }
 
+/// This machine sleeps, and its monotonic clock and its timers stand still
+/// meanwhile. The peer was there before, so what it sent then may wait here.
+#[test]
+fn a_machine_that_slept_gives_up_the_connection() {
+    let slept = i64::try_from(TIMING.deadline.as_millis()).unwrap();
+    let before = greeting();
+    // How long a side lives after its wall clock jumped, and whether something from
+    // before the sleep waits for it.
+    let lives = |jump: i64, waits: bool| {
+        block_on(0, async {
+            let clock = SimClock::new(0);
+            let (near, far, _) = link(BUFFER);
+            let (_out, outgoing) = outbox();
+            let (_read, mut write) = far.split();
+            let start = clock.instant();
+            let wakes = async {
+                clock.sleep_until(start + Duration::from_secs(1)).await;
+                if waits {
+                    write.write_all(&before).await.unwrap();
+                }
+                clock.jump(jump);
+            };
+            let ((_, ended), ()) = tokio::join!(side_with(&clock, near, outgoing), wakes);
+            assert!(matches!(ended, Ended::Silent), "{ended}");
+            clock.instant() - start
+        })
+    };
+    assert_eq!(lives(slept, true), Duration::from_secs(1));
+    assert_eq!(lives(slept, false), TIMING.ping_every);
+    // Someone set the clock back.
+    assert_eq!(lives(-slept, false), TIMING.deadline);
+}
+
 /// One frame can take far longer than the deadline on a slow line.
 #[test]
 fn a_slow_peer_is_not_a_silent_one() {
@@ -557,8 +596,24 @@ fn two_sides_that_send_at_once_do_not_block_each_other() {
         };
         let start = RealClock.instant();
         tokio::join!(
-            run(near, &RealClock, TIMING, a_out, count, &all_arrived),
-            run(far, &RealClock, TIMING, b_out, count, &all_arrived),
+            run(
+                near,
+                &RealClock,
+                TIMING,
+                Heard::now(&RealClock),
+                a_out,
+                count,
+                &all_arrived
+            ),
+            run(
+                far,
+                &RealClock,
+                TIMING,
+                Heard::now(&RealClock),
+                b_out,
+                count,
+                &all_arrived
+            ),
             send_all(a.clone(), &frames),
             send_all(b.clone(), &frames),
         );
@@ -720,7 +775,15 @@ fn a_peer_that_never_stops_sending_still_hears_from_this_side() {
             ctx.cancel();
             taken.get()
         };
-        let near = run(near, &RealClock, TIMING, outgoing, count, &ctx);
+        let near = run(
+            near,
+            &RealClock,
+            TIMING,
+            Heard::now(&RealClock),
+            outgoing,
+            count,
+            &ctx,
+        );
         tokio::join!(near, peer).1
     });
     assert!(taken_before < many, "heard only after the last frame");
@@ -733,7 +796,15 @@ fn what_the_engine_refuses_ends_the_connection() {
         let ((out, outgoing), (_far_out, far_outgoing)) = (outbox(), outbox());
         let ctx = CancellationToken::new();
         let refuse = |_| Err("an answer to no offer".to_owned());
-        let far = run(far, &RealClock, TIMING, far_outgoing, refuse, &ctx);
+        let far = run(
+            far,
+            &RealClock,
+            TIMING,
+            Heard::now(&RealClock),
+            far_outgoing,
+            refuse,
+            &ctx,
+        );
         let frames = [at(1), at(2)];
         tokio::join!(far, side(near, outgoing), send_all(out, &frames)).0
     });

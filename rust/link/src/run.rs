@@ -2,9 +2,10 @@
 
 use std::fmt;
 use std::io;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
-use attnsync_clock::Clock;
+use attnsync_clock::{Clock, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -21,8 +22,34 @@ const READ_BYTES: usize = 64 << 10;
 pub struct Timing {
     /// Something is sent at least this often.
     pub ping_every: Duration,
-    /// The connection ends when not one byte arrives for this long.
+    /// The connection ends when not one byte arrives for this long, by [`Heard`].
     pub deadline: Duration,
+}
+
+/// When the last byte of a connection arrived. A machine that sleeps can stop its
+/// monotonic clock, and people set the wall clock back. So it is noted on both,
+/// and the longer silence counts.
+#[derive(Clone, Debug)]
+pub struct Heard(Arc<Mutex<(Instant, SystemTime)>>);
+
+impl Heard {
+    /// For a connection that starts now.
+    pub fn now<C: Clock>(clock: &C) -> Self {
+        Self(Arc::new(Mutex::new((clock.instant(), clock.now()))))
+    }
+
+    /// Something arrived.
+    pub fn note<C: Clock>(&self, clock: &C) {
+        *self.0.lock().expect("heard lock") = (clock.instant(), clock.now());
+    }
+
+    /// Whoever says something about the peer asks this first. After a sleep, the
+    /// connection itself may take until its next look to end.
+    pub fn silence<C: Clock>(&self, clock: &C) -> Duration {
+        let (instant, wall) = *self.0.lock().expect("heard lock");
+        let by_wall = clock.now().duration_since(wall).unwrap_or_default();
+        clock.instant().duration_since(instant).max(by_wall)
+    }
 }
 
 /// Why a connection ended.
@@ -115,6 +142,7 @@ pub async fn run<L: Link, C: Clock>(
     link: L,
     clock: &C,
     timing: Timing,
+    heard: Heard,
     outgoing: Outgoing,
     on_frame: impl FnMut(Frame) -> Result<(), String>,
     ctx: &CancellationToken,
@@ -122,7 +150,7 @@ pub async fn run<L: Link, C: Clock>(
     tokio::select! {
         biased;
         () = ctx.cancelled() => Ended::Cancelled,
-        ended = carry(link, clock, timing, outgoing, on_frame) => ended,
+        ended = carry(link, clock, timing, heard, outgoing, on_frame) => ended,
     }
 }
 
@@ -130,11 +158,12 @@ async fn carry<L: Link, C: Clock>(
     link: L,
     clock: &C,
     timing: Timing,
+    heard: Heard,
     outgoing: Outgoing,
     on_frame: impl FnMut(Frame) -> Result<(), String>,
 ) -> Ended {
     let (read, write) = link.split();
-    let receive = receive(read, clock, timing.deadline, on_frame);
+    let receive = receive(read, clock, timing, &heard, on_frame);
     tokio::pin!(receive);
     let all_sent = tokio::select! {
         biased;
@@ -155,7 +184,8 @@ async fn carry<L: Link, C: Clock>(
 async fn receive<R: AsyncRead + Unpin, C: Clock>(
     mut read: R,
     clock: &C,
-    deadline: Duration,
+    timing: Timing,
+    heard: &Heard,
     mut on_frame: impl FnMut(Frame) -> Result<(), String>,
 ) -> Ended {
     let mut greeted = false;
@@ -195,12 +225,25 @@ async fn receive<R: AsyncRead + Unpin, C: Clock>(
         // has another version, and its frames when the peer never stops.
         tokio::task::yield_now().await;
         buf.reserve(READ_BYTES);
-        let silent_at = clock.instant() + deadline;
-        let read = tokio::select! {
-            biased;
-            read = read.read_buf(&mut buf) => read,
-            () = clock.sleep_until(silent_at) => return Ended::Silent,
+        let read = loop {
+            let left = timing.deadline.saturating_sub(heard.silence(clock));
+            // A timer does not run while the machine sleeps, so none is long.
+            let look_at = clock.instant() + left.min(timing.ping_every);
+            let read = tokio::select! {
+                biased;
+                read = read.read_buf(&mut buf) => Some(read),
+                () = clock.sleep_until(look_at) => None,
+            };
+            // Also when something came: it may have waited here since before the
+            // machine slept.
+            if heard.silence(clock) >= timing.deadline {
+                return Ended::Silent;
+            }
+            if let Some(read) = read {
+                break read;
+            }
         };
+        heard.note(clock);
         match read {
             Ok(0) if buf.is_empty() && greeted => return Ended::PeerClosed,
             Ok(0) => return Ended::Cut(io::ErrorKind::UnexpectedEof.into()),

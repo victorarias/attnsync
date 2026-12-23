@@ -21,7 +21,7 @@ use attnsync_kernel::{
     Action, CONFLICT_MARKER, Hash, Kind, MachineTag, RelPath, Segment, Tree, Trust, compare,
     conflict_copy_path, fold_key,
 };
-use attnsync_link::Link;
+use attnsync_link::{Heard, Link};
 use attnsync_sim::{
     ENGINE_DIR, HOME, Item, Machine, MachineId, MemDisk, MemWatch, SimClock, SimLink, SimRead,
     SimWrite, System,
@@ -70,6 +70,8 @@ pub const SKIPS_EMPTY_FILES: u8 = 15;
 pub const MISSES_A_LOST_BIT: u8 = 16;
 /// Two equal files that the machines had before they met are a conflict.
 pub const EQUAL_IS_A_CONFLICT: u8 = 17;
+/// The home asks only its monotonic clock how long it has heard nothing.
+pub const FORGETS_ITS_SLEEP: u8 = 18;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -150,6 +152,7 @@ struct State {
 
 struct Session {
     number: u64,
+    heard: Heard,
     /// The view that the outpost has nothing left to do for.
     idle_at: Option<u64>,
 }
@@ -360,7 +363,12 @@ impl Node {
             && st
                 .sessions
                 .get(&peer)
-                .is_some_and(|s| s.idle_at == Some(st.view))
+                .is_some_and(|s| s.idle_at == Some(st.view) && !self.is_silent(&s.heard))
+    }
+
+    fn is_silent(&self, heard: &Heard) -> bool {
+        heard.silence(&self.clock) >= SILENCE_LIMIT
+            && ![TRUSTS_SILENCE, FORGETS_ITS_SLEEP].contains(&self.bug)
     }
 
     fn path(&self, path: &RelPath) -> PathBuf {
@@ -531,13 +539,15 @@ impl Node {
 
     async fn serve_outpost(&self, peer: MachineId, link: SimLink) -> io::Result<()> {
         let number = self.number();
+        let heard = Heard::now(&self.clock);
         let session = Session {
             number,
+            heard: heard.clone(),
             idle_at: None,
         };
         self.lock().sessions.insert(peer, session);
         self.wake();
-        let result = self.talk_to_outpost(peer, number, link).await;
+        let result = self.talk_to_outpost(peer, number, heard, link).await;
         let mut st = self.lock();
         if st.sessions.get(&peer).is_some_and(|s| s.number == number)
             && self.bug != REMEMBERS_A_LOST_LINK
@@ -547,8 +557,14 @@ impl Node {
         result
     }
 
-    async fn talk_to_outpost(&self, peer: MachineId, number: u64, link: SimLink) -> io::Result<()> {
-        let mut line = Line::new(self, link, self.bug == TRUSTS_SILENCE);
+    async fn talk_to_outpost(
+        &self,
+        peer: MachineId,
+        number: u64,
+        heard: Heard,
+        link: SimLink,
+    ) -> io::Result<()> {
+        let mut line = Line::new(self, link, heard, self.bug == TRUSTS_SILENCE);
         let mut changed = self.changed.subscribe();
         let mut sent = 0;
         loop {
@@ -624,7 +640,7 @@ impl Node {
     // An outpost's side of a connection.
 
     async fn serve_home(&self, link: SimLink) -> io::Result<()> {
-        let mut line = Line::new(self, link, false);
+        let mut line = Line::new(self, link, Heard::now(&self.clock), false);
         let mut changed = self.changed.subscribe();
         if self.bug == FORGETS_ITS_OFFERS {
             self.lock().offers.clear();
@@ -943,11 +959,12 @@ struct Line {
     ping_at: Instant,
     /// When the connection counts as dead, unless something arrives.
     dead_at: Instant,
+    heard: Heard,
     trusts_silence: bool,
 }
 
 impl Line {
-    fn new(node: &Node, link: SimLink, trusts_silence: bool) -> Self {
+    fn new(node: &Node, link: SimLink, heard: Heard, trusts_silence: bool) -> Self {
         let (read, write) = link.split();
         let now = node.clock.instant();
         Self {
@@ -957,6 +974,7 @@ impl Line {
             clock: node.clock.clone(),
             ping_at: now + PING_EVERY,
             dead_at: now + SILENCE_LIMIT,
+            heard,
             trusts_silence,
         }
     }
@@ -995,6 +1013,7 @@ impl Line {
                     }
                     self.got.extend(&buf[..n]);
                     self.dead_at = self.clock.instant() + SILENCE_LIMIT;
+                    self.heard.note(&self.clock);
                 }
                 () = self.clock.sleep_until(self.dead_at), if !self.trusts_silence => {
                     return Err(invalid("the other side is silent"));

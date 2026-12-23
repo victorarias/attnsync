@@ -645,6 +645,38 @@ fn a_change_that_nobody_reported_is_an_error() {
     }
 }
 
+/// A file that the engine cannot read is an error already, and nothing is in sync. So it is
+/// no audit error if an hourly scan is the first to see that it can be read again.
+#[test]
+fn a_file_that_can_be_read_again_is_no_audit_error() {
+    let unlock = Act::SetExecutable {
+        path: "b.md".into(),
+        exec: false,
+    };
+    for m in 1..=2 {
+        let script = [
+            write(0, "b.md", "first"),
+            Step::Wait(5_000),
+            Step::Person(
+                m,
+                Act::Lock {
+                    path: "b.md".into(),
+                },
+            ),
+            write(m, "b.md", "nobody can read it"),
+            Step::Wait(5_000),
+            Step::Unnoticed(m, unlock.clone()),
+            Step::Wait(3_700_000),
+        ];
+        let out = play::<Real>(1, &plan(), &script);
+        assert!(!out.failed(), "on {m}: {out}");
+        assert!(out.audits.iter().all(Vec::is_empty), "{:?}", out.audits);
+        let read = "nobody can read it".as_bytes();
+        let now = &out.home["b.md"];
+        assert!(matches!(now, Item::File { content, .. } if content == read));
+    }
+}
+
 /// Someone saves a large file again and again while it is on its way. Each transfer that
 /// begins ends the one before it, and the connection stays.
 #[test]
@@ -892,3 +924,4 @@ fn a_machine_can_go_down_at_any_write() {
         }
     }
 }
+

@@ -3220,6 +3220,35 @@ fn concurrent_edits_applies_and_crashes_lose_nothing_and_the_table_matches() {
     });
 }
 
+/// A person deletes a file while a peer gives its folder a new spelling. Another peer
+/// still knows the old one, and wants to delete the file too.
+#[test]
+fn a_file_deleted_from_a_folder_that_is_respelled_leaves_the_table() {
+    block_on(62, async {
+        let m = Machine::new(&StorageConfig::default(), 62);
+        m.write("d/a", b"x");
+        m.write("d/b", b"y");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.st.user_remove(Path::new("/folder/d/a")).unwrap();
+        let meta = ApplyMeta::default();
+        let respelled = folder.apply_rename_case(path("d"), path("D"), None, meta);
+        assert!(matches!(respelled.await, Ok(SwapOutcome::Applied { .. })));
+        // The scan after it misses the file, and waits before it says so.
+        m.sleep(Duration::from_millis(110)).await;
+        let file = EntryKind::File {
+            hash: hash(b"x"),
+            exec: false,
+        };
+        let refused = folder.apply_delete(path("d/a"), file, ApplyMeta::default());
+        assert!(matches!(refused.await, Ok(SwapOutcome::TargetMissing)));
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// A folder is gone, and its rows still wait. Meanwhile a person makes a file whose
 /// name differs by case only, and a peer wants to delete what was in the folder.
 #[test]

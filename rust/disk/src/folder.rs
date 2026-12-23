@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use attnsync_clock::{Clock, Instant, Random};
-use attnsync_kernel::{MachineTag, fold_key};
+use attnsync_kernel::MachineTag;
 use attnsync_store::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
     FollowsUpdate, NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
+use crate::scan::{is_in_scope, scope_key};
 use crate::{
     ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, ScanError,
     ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
@@ -870,13 +871,12 @@ impl Changed {
     fn reach(&self) -> Reach {
         Reach {
             all: self.all,
-            keys: self.paths.iter().map(|p| fold_key(p.as_str())).collect(),
+            keys: self.paths.iter().map(|p| scope_key(p.as_str())).collect(),
         }
     }
 }
 
-/// Everything a scan of some [`Changed`] looks at: what is below the paths too,
-/// and names that differ from them only by case or form.
+/// Everything a scan of some [`Changed`] looks at.
 struct Reach {
     all: bool,
     keys: BTreeSet<String>,
@@ -884,12 +884,7 @@ struct Reach {
 
 impl Reach {
     fn covers(&self, path: &str) -> bool {
-        let path = fold_key(path);
-        let ends = path.match_indices('/').map(|(at, _)| at);
-        self.all
-            || ends
-                .chain([path.len()])
-                .any(|end| self.keys.contains(&path[..end]))
+        self.all || is_in_scope(&self.keys, path)
     }
 }
 

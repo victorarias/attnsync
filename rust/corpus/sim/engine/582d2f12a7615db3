@@ -1,0 +1,5 @@
+The home said an outpost was in sync while its own table held a file that a
+person had deleted. An outpost had given the file's folder a new spelling, and a
+scan of the path as it was spelled before counted as a scan of the file. So the
+folder forgot that the file was missing. Fixed by one definition of what a scan
+of a path looks at, in disk/src/scan.rs.

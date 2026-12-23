@@ -1363,25 +1363,34 @@ async fn exact_chain_matches<D: Disk>(
     Ok(ChainMatch::Matches)
 }
 
-/// Deduplicates and removes redundant descendant scopes so each subtree is
-/// scanned at most once. A scope covers every spelling of its name, so `d` makes
-/// `D/x` redundant. If that one stayed, the scan would keep the row of `D`, as it
-/// does with every folder above a scope. Sorts by path segments so `"notes/page.md"`
-/// always follows `"notes"` directly (never separated by `"notes.md"` where
-/// `'.' < '/'`).
-fn collapse_scopes(scopes: &[NfcPath]) -> Vec<NfcPath> {
-    let mut sorted: Vec<(String, &NfcPath)> =
-        scopes.iter().map(|p| (fold_key(p.as_str()), p)).collect();
-    sorted.sort_by(|(a, p), (b, q)| a.split('/').cmp(b.split('/')).then_with(|| p.cmp(q)));
-    sorted.dedup();
-    let mut out: Vec<(String, &NfcPath)> = Vec::with_capacity(sorted.len());
-    for (key, p) in sorted {
-        let is_below = |above: &str| key.strip_prefix(above).is_some_and(|r| r.starts_with('/'));
-        if !out.last().is_some_and(|(above, _)| is_below(above)) {
-            out.push((key, p));
-        }
+/// Two scopes with one key make a scan look at the same entries: whatever is in that
+/// folder under any spelling of that name, and below. The folder itself is taken as it
+/// is spelled, because the scan finds its rows by that.
+pub(crate) fn scope_key(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/{}", fold_key(name)),
+        None => fold_key(path),
     }
-    out.into_iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// Whether a scan of the scopes with these keys looks at `path`.
+pub(crate) fn is_in_scope(keys: &BTreeSet<String>, path: &str) -> bool {
+    keys.contains(&scope_key(path)) || is_below_scope(keys, path)
+}
+
+fn is_below_scope(keys: &BTreeSet<String>, path: &str) -> bool {
+    let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+    above.any(|above| keys.contains(&scope_key(above)))
+}
+
+/// Leaves out what is below another scope, so that each subtree is scanned once. `d`
+/// makes `D/x` redundant. If that one stayed, the scan would keep the row of `D`, as
+/// it does with every folder above a scope.
+fn collapse_scopes(scopes: &[NfcPath]) -> Vec<NfcPath> {
+    let keys = scopes.iter().map(|p| scope_key(p.as_str())).collect();
+    let alone = |p: &&NfcPath| !is_below_scope(&keys, p.as_str());
+    let scopes: BTreeSet<&NfcPath> = scopes.iter().filter(alone).collect();
+    scopes.into_iter().cloned().collect()
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), ScanError> {

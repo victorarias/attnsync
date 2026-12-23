@@ -208,13 +208,21 @@ fn is_welcome(frame: &Frame) -> bool {
 
 /// One thread that runs the task that was woken last before the others, as each thread of
 /// a runtime with several does. So of two tasks that begin at once, the second runs first.
+fn newest_first(test: impl Future<Output = ()> + Send + 'static) {
+    on_threads(1, test);
+}
+
+fn several_threads(test: impl Future<Output = ()> + Send + 'static) {
+    on_threads(4, test);
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the test needs another order than the simulation's runtime has"
 )]
-fn newest_first(test: impl Future<Output = ()> + Send + 'static) {
+fn on_threads(threads: usize, test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(threads)
         .enable_all()
         .build()
         .expect("a runtime");
@@ -280,6 +288,41 @@ fn the_connection_that_was_started_last_stays() {
         tokio::select! {
             ended = older => assert!(matches!(ended, Ok(Ended::Cancelled)), "{ended:?}"),
             ended = &mut newer => panic!("the newer one ended: {ended:?}"),
+        }
+        home.stop().await;
+    });
+}
+
+/// An outpost has as many offers open as it may, and makes the next one as soon as it hears
+/// an answer. The home never takes that for one too many. Before the home counted right, it
+/// did so once in 60,000 answers.
+#[test]
+fn the_next_offer_can_come_as_soon_as_an_answer_is_here() {
+    several_threads(async {
+        const OPEN: u64 = 64;
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.say(&[hello(0)]).await;
+        assert!(home.hears(is_welcome).await);
+        // The home refuses it at once, because there is no such folder.
+        let offer = |n| {
+            let change = Change::Delete {
+                path: RelPath::parse("gone").expect("a path"),
+                base: Kind::Folder,
+            };
+            Frame::Folder(
+                Port::mine(0),
+                Msg::Offer {
+                    op: OpId(n),
+                    change,
+                },
+            )
+        };
+        let first: Vec<_> = (0..OPEN).map(offer).collect();
+        home.say(&first).await;
+        for n in OPEN..300_000 {
+            let is_answer = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Answer { .. }));
+            assert!(home.hears(is_answer).await, "no more before offer {n}");
+            home.say(&[offer(n)]).await;
         }
         home.stop().await;
     });

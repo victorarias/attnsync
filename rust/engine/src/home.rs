@@ -260,9 +260,9 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
             counter,
             result,
         };
-        self.send_after(counter, answer).await?;
+        // Before it goes: the next offer can be here before this task goes on.
         self.inbox.asks.put(|asks| asks.open -= 1);
-        Ok(())
+        self.send_after(counter, answer).await
     }
 
     /// Takes the change or refuses it, and says from which state on the outpost can see

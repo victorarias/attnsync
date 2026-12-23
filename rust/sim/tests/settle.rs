@@ -7,6 +7,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
@@ -84,6 +85,7 @@ impl Rig {
                 target_was_ro: false,
                 expected: Some(file_kind(b"OLD")),
                 new_entry: Some(file_kind(b"NEW")),
+                written: None,
                 agreed_stamp: Some(AgreedStamp {
                     term: "T1".into(),
                     counter: 3,
@@ -410,6 +412,52 @@ fn a_file_that_landed_in_a_folder_just_deleted_was_accepted() {
     });
 }
 
+/// A file from another machine lands, and a person renames it before the engine has noted
+/// it. The table then says what landed, with its size and its time. Other machines hear of
+/// that, and once had a file from 1970.
+#[test]
+fn a_file_that_is_renamed_as_it_lands_keeps_its_time() {
+    struct Rename(Storage);
+    impl SwapHook for Rename {
+        fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            if point == CrashPoint::AfterCreateRenameBeforeComplete {
+                let (from, to) = (Path::new("/folder/new.md"), Path::new("/folder/NEW.md"));
+                self.0.user_rename(from, to).unwrap();
+            }
+            Box::pin(async {})
+        }
+    }
+    block_on(20_010, async {
+        let rig = Rig::new(&StorageConfig::default(), 20_010).await;
+        let hook = Rename(rig.st.clone());
+        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+        let alloc = StageAllocator::new(2);
+        let path = NfcPath::parse("new.md").unwrap();
+        let mtime = rig.st.clock().now() - Duration::from_secs(1_000);
+        apply_create(
+            &rig.disk,
+            &rig.st.clock(),
+            &rig.store,
+            &rig.context(&parts, &alloc, Some(&hook)),
+            path.clone(),
+            StagedContent::Bytes {
+                bytes: b"NEW".to_vec(),
+                hash: Hash(*blake3::hash(b"NEW").as_bytes()),
+                exec: false,
+                mtime,
+            },
+            ApplyMeta {
+                bump_counter: true,
+                ..ApplyMeta::default()
+            },
+        )
+        .await
+        .unwrap();
+        let row = rig.store.get_path(&path).await.unwrap().expect("it landed");
+        assert_eq!((row.size, row.mtime), (3, mtime));
+    });
+}
+
 /// The power went before the engine moved a file aside, and a person made a file with
 /// the name that the copy was to get.
 #[test]
@@ -445,6 +493,7 @@ fn a_conflict_copy_that_was_never_made_changes_no_table() {
             target_was_ro: false,
             expected: Some(agreed.kind.clone()),
             new_entry: None,
+            written: None,
             agreed_stamp: Some(stamp(3)),
             accepted: None,
             bump_counter: true,

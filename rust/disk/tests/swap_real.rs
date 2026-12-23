@@ -279,6 +279,7 @@ async fn real_disk_swap_trash_ro_parent_fifo_and_non_utf8_symlink_recovery() {
     let target_meta = disk.lstat(&target_fifo_abs).await.unwrap();
     store
         .insert_intent(NewIntent {
+            written: None,
             op: IntentOp::Replace,
             path: NfcPath::parse("after-crash-fifo.txt").unwrap(),
             to_path: None,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use attnsync_store::{EntryKind, Hash, NfcPath, PathRow};
+use attnsync_store::{EntryKind, Hash, NfcPath, PathRow, Written};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::ignore::IgnoreList;
@@ -194,14 +194,19 @@ pub(crate) fn build_path_row(
 }
 
 /// The row for `kind` at a path that holds something else by now. The next
-/// scan hashes the file and finds the user's change on top of `kind`.
-pub(crate) fn racy_synthetic_row(path: &NfcPath, kind: EntryKind) -> PathRow {
+/// scan hashes the file and finds the user's change on top of `kind`. Until then this
+/// row is what other machines hear of, and they give their file the time in it.
+pub(crate) fn racy_synthetic_row(
+    path: &NfcPath,
+    kind: EntryKind,
+    written: Option<Written>,
+) -> PathRow {
     let (is_conflict, original) = conflict_fields(path);
     PathRow {
         path: path.clone(),
         kind,
-        size: 0,
-        mtime: UNIX_EPOCH,
+        size: written.map_or(0, |w| w.size),
+        mtime: written.map_or(UNIX_EPOCH, |w| w.mtime),
         ctime: UNIX_EPOCH,
         racy: true,
         inode: 0,

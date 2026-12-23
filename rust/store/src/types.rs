@@ -349,6 +349,13 @@ impl IntentOp {
     }
 }
 
+/// What a stat says of new content in the stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub size: u64,
+    pub mtime: SystemTime,
+}
+
 /// Intent payload written before a disk swap or rename starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewIntent {
@@ -365,6 +372,9 @@ pub struct NewIntent {
     pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    /// Of the new content, if it was staged. A person can move it on before anyone
+    /// looks at it under its name.
+    pub written: Option<Written>,
     /// For a conflict copy: the path that it is a copy of.
     pub original: Option<NfcPath>,
     /// Source prefix in `agreed` when `op == IntentOp::Rename` and `agreed`
@@ -388,6 +398,9 @@ pub struct Intent {
     pub target_was_ro: bool,
     pub expected: Option<EntryKind>,
     pub new_entry: Option<EntryKind>,
+    /// Of the new content, if it was staged. A person can move it on before anyone
+    /// looks at it under its name.
+    pub written: Option<Written>,
     pub original: Option<NfcPath>,
     pub agreed_from: Option<NfcPath>,
     pub agreed_stamp: Option<AgreedStamp>,

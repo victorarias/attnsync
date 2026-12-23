@@ -18,6 +18,6 @@ pub use store::Store;
 pub use types::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
     FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer,
-    OfferedChange, PathRow, Role, StoreError,
+    OfferedChange, PathRow, Role, StoreError, Written,
 };
 pub use vfs::{DbBackend, VfsAccess, VfsDisk, VfsFile};

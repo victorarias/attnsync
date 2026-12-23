@@ -357,7 +357,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         // says what the engine put there, so that save is an edit on top of it.
         let row = row.map(|row| with_original(row, original.clone()));
         let recorded = row.clone().unwrap_or_else(|| {
-            let row = racy_synthetic_row(&intent.path, new_entry.clone());
+            let row = racy_synthetic_row(&intent.path, new_entry.clone(), intent.written);
             with_original(row, original)
         });
         let counter = self

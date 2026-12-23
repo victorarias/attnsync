@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_store::{
     AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
     IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow, Role,
-    Store, StoreError,
+    Store, StoreError, Written,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -195,6 +195,7 @@ async fn populate_fixture(db_path: &Path) {
     // in the fixture have representative rows.
     let done_id = store
         .insert_intent(NewIntent {
+            written: None,
             op: IntentOp::Create,
             path: NfcPath::parse("notes/added.txt").unwrap(),
             to_path: None,
@@ -228,6 +229,10 @@ async fn populate_fixture(db_path: &Path) {
 
     store
         .insert_intent(NewIntent {
+            written: Some(Written {
+                size: 12,
+                mtime: UNIX_EPOCH + Duration::new(1_800_000_000, 7),
+            }),
             op: IntentOp::Replace,
             path: NfcPath::parse("notes/café.md").unwrap(),
             to_path: None,
@@ -353,6 +358,11 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     assert_eq!(intents[0].agreed_from, None);
     assert_eq!(intents[0].stage_path, "stage-pending");
     assert_eq!(intents[0].stage_inode, 0x9000_0000_0000_0001);
+    let written = Written {
+        size: 12,
+        mtime: UNIX_EPOCH + Duration::new(1_800_000_000, 7),
+    };
+    assert_eq!(intents[0].written, Some(written));
     assert!(intents[0].parent_was_ro);
     assert!(!intents[0].target_was_ro);
     assert_eq!(
@@ -721,6 +731,7 @@ async fn rename(
         target_was_ro: false,
         expected: None,
         new_entry: None,
+        written: None,
         agreed_stamp,
         accepted: None,
         bump_counter: true,
@@ -818,6 +829,7 @@ async fn a_rename_moves_all_that_is_below_the_name() {
             target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::Folder),
+            written: None,
             agreed_stamp: Some(AgreedStamp {
                 term: "term-r".into(),
                 counter: 2,
@@ -1001,6 +1013,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
             target_was_ro: false,
             expected: None,
             new_entry: None,
+            written: None,
             agreed_stamp: None,
             accepted: None,
             bump_counter: false,
@@ -1019,6 +1032,7 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
     for (idx, &op_id) in [100u64, 101, 102, 1].iter().enumerate() {
         let id = store
             .insert_intent(NewIntent {
+                written: None,
                 op: IntentOp::Replace,
                 path: NfcPath::parse("doc.md").unwrap(),
                 to_path: None,
@@ -1487,6 +1501,7 @@ async fn interrupted_content_comparison_discards_stale_agreed_rows_and_keeps_max
                 target_was_ro: false,
                 expected: None,
                 new_entry: None,
+                written: None,
                 agreed_stamp: Some(AgreedStamp {
                     term: String::new(),
                     counter: 0,
@@ -1613,6 +1628,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             target_was_ro: false,
             expected: None,
             new_entry: Some(EntryKind::Folder),
+            written: None,
             agreed_stamp: Some(AgreedStamp {
                 term: "T1".into(),
                 counter: 50,
@@ -1638,6 +1654,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
             target_was_ro: false,
             expected: None,
             new_entry: None,
+            written: None,
             agreed_stamp: None,
             accepted: None,
             bump_counter: true,
@@ -1686,6 +1703,7 @@ async fn finding_3_4_6_7_store_guards_pending_intents_and_batch_overlap() {
     // and applies `bump_counter` strictly from the stored intent.
     let no_stamp_id = store
         .insert_intent(NewIntent {
+            written: None,
             op: IntentOp::Replace,
             path: NfcPath::parse("x.md").unwrap(),
             to_path: None,

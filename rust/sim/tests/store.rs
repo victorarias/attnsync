@@ -107,6 +107,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .unwrap();
             let id = store
                 .insert_intent(NewIntent {
+                    written: None,
                     op: IntentOp::Replace,
                     path: NfcPath::parse("café/a.txt").unwrap(),
                     to_path: None,
@@ -168,6 +169,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     target_was_ro: false,
                     expected: None,
                     new_entry: None,
+                    written: None,
                     agreed_stamp: None,
                     accepted: None,
                     bump_counter: true,
@@ -188,6 +190,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                     target_was_ro: false,
                     expected: None,
                     new_entry: None,
+                    written: None,
                     agreed_stamp: None,
                     accepted: None,
                     bump_counter: false,
@@ -368,6 +371,7 @@ fn vfs_crash_and_torn_write_at_every_db_write_preserves_atomicity_and_acked_comm
             // Tx 2: insert intent
             let id = store
                 .insert_intent(NewIntent {
+                    written: None,
                     op: IntentOp::Replace,
                     path: NfcPath::parse("a.txt").unwrap(),
                     to_path: None,
@@ -705,6 +709,7 @@ fn vfs_dropped_mutating_future_exercises_both_committed_and_uncommitted_from_see
                 target_was_ro: false,
                 expected: None,
                 new_entry: None,
+                written: None,
                 agreed_stamp: None,
                 accepted: None,
                 bump_counter: false,

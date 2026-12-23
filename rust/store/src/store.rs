@@ -22,7 +22,7 @@ use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_sche
 use crate::types::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
     FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer,
-    OfferedChange, PathRow, Role, StoreError, ordered_i64_to_u64, parts_to_system_time,
+    OfferedChange, PathRow, Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time,
     system_time_to_parts, u64_to_ordered_i64,
 };
 use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsSlot};
@@ -829,6 +829,14 @@ impl Store {
                 }
                 None => (None, None, None, None),
             };
+            let (new_size, new_mtime_sec, new_mtime_nsec) = match intent.written {
+                Some(written) => {
+                    let (sec, nsec) = system_time_to_parts(written.mtime, "new_mtime")?;
+                    let size = u64_to_ordered_i64(written.size, "new_size")?;
+                    (Some(size), Some(sec), Some(nsec))
+                }
+                None => (None, None, None),
+            };
             let (new_kind, new_hash, new_target, new_exec) = match intent.new_entry.as_ref() {
                 Some(k) => {
                     let (ki, h, t, e) = split_entry(k);
@@ -876,13 +884,15 @@ impl Store {
                         expected_kind, expected_hash, expected_target, expected_exec,
                         new_kind, new_hash, new_target, new_exec,
                         agreed_from, agreed_term, agreed_counter,
-                        accepted_outpost, accepted_op_id, bump_counter, original
+                        accepted_outpost, accepted_op_id, bump_counter, original,
+                        new_size, new_mtime_sec, new_mtime_nsec
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                         ?8, ?9, ?10, ?11,
                         ?12, ?13, ?14, ?15,
                         ?16, ?17, ?18,
-                        ?19, ?20, ?21, ?22
+                        ?19, ?20, ?21, ?22,
+                        ?23, ?24, ?25
                      )",
                     params![
                         intent.op.as_str(),
@@ -907,6 +917,9 @@ impl Store {
                         acc_op_id,
                         i64::from(intent.bump_counter),
                         original,
+                        new_size,
+                        new_mtime_sec,
+                        new_mtime_nsec,
                     ],
                 )
                 .map_err(map_sqlite_err)?;
@@ -924,7 +937,8 @@ impl Store {
                             expected_kind, expected_hash, expected_target, expected_exec,
                             new_kind, new_hash, new_target, new_exec,
                             agreed_from, agreed_term, agreed_counter,
-                            accepted_outpost, accepted_op_id, bump_counter, original
+                            accepted_outpost, accepted_op_id, bump_counter, original,
+                            new_size, new_mtime_sec, new_mtime_nsec
                      FROM intents ORDER BY id ASC",
                 )
                 .map_err(map_sqlite_err)?;
@@ -2388,8 +2402,18 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     let acc_op_id: Option<i64> = r.get(20)?;
     let bump_counter_i: i64 = r.get(21)?;
     let original_s: Option<String> = r.get(22)?;
+    let new_size: Option<i64> = r.get(23)?;
+    let new_mtime_sec: Option<i64> = r.get(24)?;
+    let new_mtime_nsec: Option<i64> = r.get(25)?;
 
     Ok((|| {
+        let written = match (new_size, new_mtime_sec, new_mtime_nsec) {
+            (Some(size), Some(sec), Some(nsec)) => Some(Written {
+                size: ordered_i64_to_u64(size, "new_size")?,
+                mtime: parts_to_system_time(sec, nsec, "new_mtime")?,
+            }),
+            _ => None,
+        };
         let expected = match exp_kind {
             Some(k) => Some(parse_entry(k, exp_hash, exp_target, exp_exec.unwrap_or(0))?),
             None => None,
@@ -2438,6 +2462,7 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             target_was_ro: target_was_ro_i != 0,
             expected,
             new_entry,
+            written,
             original: original_s.map(parse_db_path).transpose()?,
             agreed_from,
             agreed_stamp,
@@ -2539,7 +2564,8 @@ fn read_intent_by_id(conn: &Connection, id: i64) -> Result<Intent, StoreError> {
                     expected_kind, expected_hash, expected_target, expected_exec,
                     new_kind, new_hash, new_target, new_exec,
                     agreed_from, agreed_term, agreed_counter,
-                    accepted_outpost, accepted_op_id, bump_counter, original
+                    accepted_outpost, accepted_op_id, bump_counter, original,
+                    new_size, new_mtime_sec, new_mtime_nsec
              FROM intents WHERE id = ?1",
             [id],
             row_to_intent,

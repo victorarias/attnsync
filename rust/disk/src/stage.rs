@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use attnsync_store::{EntryKind, Hash};
+use attnsync_store::{EntryKind, Hash, Written};
 use tokio::sync::Notify;
 
 use crate::swap::SwapError;
@@ -95,6 +95,7 @@ pub struct StagedFile {
     hash: Hash,
     exec: bool,
     inode: u64,
+    written: Written,
 }
 
 impl StagedFile {
@@ -186,6 +187,10 @@ impl<D: Disk> StageWriter<D> {
             hash: actual,
             exec,
             inode: meta.inode,
+            written: Written {
+                size: self.written,
+                mtime,
+            },
         })
     }
 
@@ -266,6 +271,7 @@ pub(crate) struct PreparedStage {
     pub(crate) stage_abs: PathBuf,
     pub(crate) inode: u64,
     pub(crate) kind: EntryKind,
+    pub(crate) written: Written,
 }
 
 impl PreparedStage {
@@ -279,6 +285,7 @@ impl PreparedStage {
                 hash: staged.hash,
                 exec: staged.exec,
             },
+            written: staged.written,
         }
     }
 }
@@ -337,6 +344,10 @@ pub(crate) async fn prepare_stage<D: Disk>(
                 stage_abs,
                 inode: meta.inode,
                 kind: EntryKind::Folder,
+                written: Written {
+                    size: 0,
+                    mtime: meta.mtime,
+                },
             })
         }
         StagedContent::Symlink { target } => {
@@ -361,6 +372,10 @@ pub(crate) async fn prepare_stage<D: Disk>(
                 stage_abs,
                 inode: meta.inode,
                 kind: EntryKind::Symlink { target },
+                written: Written {
+                    size: 0,
+                    mtime: meta.mtime,
+                },
             })
         }
     }

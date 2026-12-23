@@ -3126,6 +3126,7 @@ fn swap_hostile_disk_permissions_guards_and_unmounted_recovery() {
                 target_was_ro: false,
                 expected: None,
                 new_entry: None,
+                written: None,
                 agreed_from: None,
                 agreed_stamp: None,
                 accepted: None,
@@ -3403,6 +3404,7 @@ fn swap_apfs_case_dedup_nfd_linux_rename_and_pre1970_trash() {
             .unwrap();
         store
             .insert_intent(NewIntent {
+                written: None,
                 op: IntentOp::Rename,
                 path: NfcPath::parse("old.md").unwrap(),
                 to_path: Some(NfcPath::parse("OLD.md").unwrap()),
@@ -3904,6 +3906,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             }
             store
                 .insert_intent(NewIntent {
+                    written: None,
                     op: IntentOp::Replace,
                     path: NfcPath::parse("doc.md").unwrap(),
                     to_path: None,
@@ -4147,6 +4150,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
             }),
         };
         let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
+        let landed = clock.now() - Duration::from_secs(1_000);
         let r = apply_replace(
             &disk,
             &clock,
@@ -4161,7 +4165,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
                 bytes: b"NEW-G".to_vec(),
                 hash: blake3_hash(b"NEW-G"),
                 exec: false,
-                mtime: clock.now(),
+                mtime: landed,
             },
             ApplyMeta {
                 agreed: Some(AgreedStamp {
@@ -4176,7 +4180,8 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         .await
         .unwrap();
         assert!(matches!(r, SwapOutcome::Applied { row: None, .. }));
-        // DB row MUST hold `NEW-G` with `racy = true` & zeroed stat facts, NOT stale `OLD-G`!
+        // The row is of what landed, not of the old file. No stat can match it, so the next
+        // scan reads the file.
         let row = store
             .get_path(&NfcPath::parse("doc.md").unwrap())
             .await
@@ -4191,7 +4196,7 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
         );
         assert!(row.racy);
         assert_eq!(row.inode, 0);
-        assert_eq!(row.size, 0);
+        assert_eq!((row.size, row.mtime), (5, landed));
         // Next scan immediately discovers `USER-G`!
         scan_full(&disk, &clock, &store, &scan_opts).await.unwrap();
         let row2 = store

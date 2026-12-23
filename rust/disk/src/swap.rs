@@ -206,6 +206,7 @@ pub async fn apply_replace<D: Disk, C: Clock>(
         parent_was_ro,
         expected: Some(expected),
         new_entry: Some(staged.kind),
+        written: Some(staged.written),
         ..new_intent(IntentOp::Replace, path, meta)
     };
     env.carry_out(intent, Some(&staged.stage_abs), async {
@@ -247,6 +248,7 @@ pub async fn apply_create<D: Disk, C: Clock>(
         stage_inode: staged.inode,
         parent_was_ro,
         new_entry: Some(staged.kind),
+        written: Some(staged.written),
         ..new_intent(IntentOp::Create, path.clone(), meta)
     };
     env.carry_out(intent, Some(&staged.stage_abs), async {
@@ -613,6 +615,7 @@ fn new_intent(op: IntentOp, path: NfcPath, meta: ApplyMeta) -> NewIntent {
         target_was_ro: false,
         expected: None,
         new_entry: None,
+        written: None,
         original: meta.original,
         agreed_stamp: meta.agreed,
         accepted: meta.accepted,
@@ -840,6 +843,7 @@ fn noted(id: i64, new: NewIntent) -> Intent {
         target_was_ro: new.target_was_ro,
         expected: new.expected,
         new_entry: new.new_entry,
+        written: new.written,
         original: new.original,
         agreed_from: new.agreed_from,
         agreed_stamp: new.agreed_stamp,

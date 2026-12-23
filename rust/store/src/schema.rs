@@ -68,6 +68,9 @@ CREATE TABLE intents (
     new_hash         BLOB,
     new_target       TEXT,
     new_exec         INTEGER CHECK (new_exec IS NULL OR new_exec IN (0, 1)),
+    new_size         INTEGER CHECK (new_size IS NULL OR new_size >= 0),
+    new_mtime_sec    INTEGER,
+    new_mtime_nsec   INTEGER,
     original         TEXT,
     agreed_from      TEXT,
     agreed_term      TEXT,
@@ -78,6 +81,8 @@ CREATE TABLE intents (
     CHECK ((op IN ('rename', 'conflict_copy')) = (to_path IS NOT NULL)),
     CHECK (to_path IS NULL OR stage_path = ''),
     CHECK (op != 'conflict_copy' OR original IS NOT NULL),
+    CHECK ((new_size IS NULL) = (new_mtime_sec IS NULL)),
+    CHECK ((new_size IS NULL) = (new_mtime_nsec IS NULL)),
     CHECK (agreed_from IS NULL OR (op = 'rename' AND agreed_term IS NOT NULL)),
     CHECK ((agreed_term IS NULL AND agreed_counter IS NULL) OR (agreed_term != '' AND agreed_counter IS NOT NULL)),
     CHECK ((accepted_outpost IS NULL) = (accepted_op_id IS NULL))

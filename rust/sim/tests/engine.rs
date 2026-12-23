@@ -451,6 +451,32 @@ fn a_name_that_one_machine_leaves_out_stays_everywhere() {
     }
 }
 
+/// A Mac's rule leaves out more names than the same rule on Linux. Both sides know whose
+/// rule it is, so they agree on what counts, and an audit finds nothing.
+#[test]
+fn an_audit_counts_the_same_files_on_linux_and_on_a_mac() {
+    let linux = StorageConfig::default();
+    for disks in [
+        vec![linux.clone(), a_mac(), linux.clone()],
+        vec![a_mac(), linux, a_mac()],
+    ] {
+        let plan = Plan { disks, ..plan() };
+        for m in 0..=2 {
+            let script = [
+                Step::Ignore(m, "draft".into()),
+                Step::Wait(1_000),
+                write(0, "Draft", "left out by a Mac only"),
+                write(1, "d/draft", "left out by all"),
+                write(2, "b.md", "a note"),
+                Step::Wait(1_000),
+            ];
+            let out = play::<Real>(1, &plan, &script);
+            assert!(!out.failed(), "{m}: {out}");
+            assert!(out.home.contains_key("b.md"), "{m}: {out}");
+        }
+    }
+}
+
 /// A name of 253 bytes has no room for what marks a conflict copy, so the copy's name is
 /// cut. The two machines that know what it is a copy of remember it.
 #[test]

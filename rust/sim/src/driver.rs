@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant};
+use attnsync_kernel::fold_key;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -1342,8 +1343,15 @@ impl<'p, S: System> Sim<'p, S> {
 
     /// Whether some machine leaves it out. Two others may still sync it.
     fn is_ignored(&self, path: &str) -> bool {
-        let mut names = self.ignores.iter().flatten();
-        names.any(|name| path.split('/').any(|n| n == name))
+        let is_same = |m: MachineId, a: &str, b: &str| {
+            let disk = self.plan.disks.get(m);
+            a == b || disk.is_some_and(|d| d.case_insensitive) && fold_key(a) == fold_key(b)
+        };
+        let mut rules = self.ignores.iter().enumerate();
+        rules.any(|(m, names)| {
+            let mut names = names.iter();
+            names.any(|name| path.split('/').any(|n| is_same(m, n, name)))
+        })
     }
 
     /// Whether the home says that all are in sync, and has had time to hear of

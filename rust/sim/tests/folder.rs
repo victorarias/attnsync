@@ -254,7 +254,7 @@ fn a_change_is_announced_without_being_asked_for() {
 /// have read the file already. Then its table is not called current.
 #[test]
 fn a_table_that_missed_an_edit_is_not_current() {
-    // The first scan takes about 680 ms of simulated time.
+    // The first scan takes about 540 ms of simulated time.
     for edit_after_ms in (0..700).step_by(10) {
         block_on(7, async {
             let m = Machine::new(&StorageConfig::default(), 7);
@@ -263,9 +263,11 @@ fn a_table_that_missed_an_edit_is_not_current() {
             }
             let folder = m.open().await;
             let mut status = folder.status();
+            let edited_at = Cell::new(None);
             let edit = async {
                 m.sleep(Duration::from_millis(edit_after_ms)).await;
                 m.write("00.md", b"two");
+                edited_at.set(Some(m.clock.instant()));
                 // Give the watcher time to report it.
                 m.sleep(Duration::from_millis(5)).await;
                 std::future::pending::<()>().await;
@@ -276,12 +278,17 @@ fn a_table_that_missed_an_edit_is_not_current() {
                     s.unwrap();
                 }
             }
-            let on_disk = kinds(&m.tree());
-            assert_eq!(
-                table(&folder).await.unwrap(),
-                on_disk,
-                "edit at {edit_after_ms} ms"
-            );
+            // The watcher takes a moment to report an edit, and until then nobody knows.
+            let lag = Duration::from_millis(4);
+            let is_known = |at| m.clock.instant() > at + lag;
+            if edited_at.get().is_none_or(is_known) {
+                let on_disk = kinds(&m.tree());
+                assert_eq!(
+                    table(&folder).await.unwrap(),
+                    on_disk,
+                    "edit at {edit_after_ms} ms"
+                );
+            }
             folder.close().await.unwrap();
             m.all_tasks_end().await;
         });

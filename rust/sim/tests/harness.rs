@@ -5,11 +5,12 @@
 mod copier;
 
 use attnsync_sim::{
-    Fnv, Kind, Outcome, Plan, Rng, StorageConfig, check, check_corpus, corpus_seeds, run,
+    Fnv, Kind, Outcome, Plan, Rng, StorageConfig, block_on, check, check_corpus, corpus_seeds, run,
 };
 use copier::{
     CORRECT, Copier, IN_SYNC_IGNORES_WATCHER, LEAKS_A_TASK, RECORDS_BEFORE_PLACING, SPINS,
 };
+use tokio_util::task::TaskTracker;
 
 /// The corpus folder of the copier's seeds.
 const CORPUS: &str = "copier";
@@ -152,4 +153,17 @@ fn corpus_note(seed: u64) -> String {
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// A task that panics just ends, and nobody waits for its result. An engine has
+/// broken one of its own rules then, whatever the folders look like.
+#[test]
+#[should_panic(expected = "a spawned task panicked")]
+fn catches_a_task_that_panics() {
+    block_on(0, async {
+        let tracker = TaskTracker::new();
+        tracker.spawn(async { panic!("a rule of the engine is broken") });
+        tracker.close();
+        tracker.wait().await;
+    });
 }

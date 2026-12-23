@@ -3,14 +3,23 @@
 //!
 //! A run starts a home and its outposts, each with its own [`Storage`] and
 //! [`SimClock`], connects each outpost to the home with a [`SimLink`], and
-//! takes `Plan::steps` steps drawn from the seed: the workload writes and
-//! deletes files (recorded in the [`Ledger`]), a machine crashes or loses
-//! every write it did not sync, a write tears or fails, a connection breaks
-//! after some byte, or time passes. After every step, each "in sync" the home
-//! states is checked against the simulated disks themselves. Then faults stop,
-//! the engines must converge, the folders must be equal, every last content in
-//! the ledger must be in place, and every task must end when its engine is
-//! told to stop.
+//! takes `Plan::steps` steps drawn from the seed: a person changes files (on
+//! the home, or on every machine with `Plan::everyone`), a machine crashes or
+//! loses every write it did not sync, a write tears or fails, a connection
+//! breaks after some byte or goes silent, or time passes.
+//!
+//! Each "in sync" that the home states is checked against the simulated disks
+//! themselves, after every step and after every change of a disk. A difference
+//! under a claim is allowed only if a person's write made it, and only until
+//! the news can have arrived (`claims`).
+//!
+//! What an engine takes away on the way, nobody having replaced it, is back at once,
+//! and in a conflict the home's version keeps the name (`handling`).
+//!
+//! Then faults stop, the engines must converge, the folders must be equal, and
+//! what people wrote must be there: each content that nobody saw and replaced,
+//! and none that somebody did (`ledger`). Every task must end when its engine
+//! is told to stop.
 //!
 //! A run repeats exactly from its seed: one thread, tokio's paused time, and
 //! tokio's random choices seeded (`rust/.cargo/config.toml`). Engine code
@@ -25,21 +34,23 @@
 //! A failure prints its seed and the command that replays it; the fix lands
 //! with that seed in `rust/corpus/sim/<system>/`.
 
+mod claims;
 mod clock;
 mod driver;
+mod handling;
 mod ledger;
 mod life;
 mod link;
 mod memdisk;
 mod rng;
 mod seeds;
+mod workload;
 
 pub use clock::SimClock;
 pub use driver::{
     ENGINE_DIR, FOLDER, Failure, HOME, Kind, Machine, MachineId, Outcome, Plan, Stats, System,
     block_on, run,
 };
-pub use ledger::{Ledger, Written};
 pub use life::Life;
 pub use link::{Conn, SimLink, SimRead, SimWrite, connect};
 pub use memdisk::{

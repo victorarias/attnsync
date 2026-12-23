@@ -1580,6 +1580,17 @@ proptest! {
         }
     }
 
+    /// An engine whose agreed list is not trusted empties it and then compares
+    /// with `Trust::Agreed`, so what is agreed from then on counts at once.
+    #[test]
+    fn an_empty_agreed_list_compares_as_content_only(
+        home in prop_oneof![tree_strategy(), case_tree_strategy()],
+        outpost in prop_oneof![tree_strategy(), case_tree_strategy()],
+    ) {
+        let compare = |trust| compare(&Tree::new(), &outpost, &home, trust, &tag("o1"));
+        prop_assert_eq!(compare(Trust::Agreed), compare(Trust::ContentOnly));
+    }
+
     /// C410 `Trust::ContentOnly` with arbitrary stale/divergent `agreed` trees
     /// (models rollback / split / changeover fallback where `agreed` holds
     /// outdated files, folders, and conflict copies).

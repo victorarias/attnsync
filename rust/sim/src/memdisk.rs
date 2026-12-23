@@ -129,11 +129,32 @@ pub struct Death {
 /// What a folder holds, read by the simulation and never by the engine.
 pub type Tree = BTreeMap<String, Item>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Item {
     File { content: Vec<u8>, exec: bool },
     Dir,
     Symlink(PathBuf),
+}
+
+impl Item {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Item::File { content, exec } => {
+                // What a person writes says where and when in its first bytes.
+                let start = &content[..content.len().min(40)];
+                let (exec, text) = (
+                    if *exec { "executable " } else { "" },
+                    String::from_utf8_lossy(start),
+                );
+                match content.len() - start.len() {
+                    0 => format!("{exec}{text:?}"),
+                    more => format!("{exec}{text:?} and {more} bytes"),
+                }
+            }
+            Item::Dir => "a folder".into(),
+            Item::Symlink(t) => format!("a symlink to {}", t.display()),
+        }
+    }
 }
 
 /// A machine's disks, owned by the simulation.
@@ -167,6 +188,8 @@ struct State {
     fault: Option<Armed>,
     watches: Vec<Weak<WatchShared>>,
     refuse_watches: Option<String>,
+    /// Told of every change, in the instant it happens.
+    listener: Option<Arc<Notify>>,
     trace: Fnv,
     fired: Fired,
     init_seq: u64,
@@ -722,6 +745,9 @@ impl State {
     /// [`Self::emit`]. A watch stops following the folders `moved`, which have a
     /// new name now, when it reports the event. notify does so too.
     fn emit_moved(&mut self, path: &Path, moved: &[u64]) {
+        if let Some(listener) = &self.listener {
+            listener.notify_one();
+        }
         let Ok((fs, comps)) = self.route(path) else {
             return;
         };
@@ -1365,6 +1391,7 @@ impl Storage {
             watch_lag_us: cfg.watch_lag_us,
             swap_supported: cfg.swap_supported,
             refuse_watches: None,
+            listener: None,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -1477,6 +1504,11 @@ impl Storage {
         }
     }
 
+    /// Tells `listener` of every change from now on.
+    pub(crate) fn tell(&self, listener: Arc<Notify>) {
+        self.lock().listener = Some(listener);
+    }
+
     /// While set, no watch can start, as past Linux's `max_user_instances`.
     pub fn refuse_watches(&self, reason: Option<&str>) {
         self.lock().refuse_watches = reason.map(str::to_owned);
@@ -1558,6 +1590,33 @@ impl Storage {
         st.persist_entry(path)?;
         st.emit(path);
         Ok(())
+    }
+
+    /// A person renames or moves an entry to a free name. Durable at once.
+    pub fn user_rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut st = self.lock();
+        st.trace
+            .add(format!("user rename {} {}", from.display(), to.display()).as_bytes());
+        let same_name = |a: &Path, b: &Path| {
+            let key = |p: &Path| Some(attnsync_kernel::fold_key(p.file_name()?.to_str()?));
+            a.parent() == b.parent() && key(a) == key(b)
+        };
+        if same_name(from, to) {
+            st.rename_case(from, to)?;
+        } else {
+            st.rename_noreplace(from, to)?;
+        }
+        st.persist_entry(from)?;
+        st.persist_entry(to)
+    }
+
+    /// A person makes a symlink. Durable at once.
+    pub fn user_symlink(&self, target: &Path, path: &Path) -> io::Result<()> {
+        let mut st = self.lock();
+        st.trace
+            .add(format!("user symlink {}", path.display()).as_bytes());
+        st.create(path, Body::Symlink(target.to_owned()))?;
+        st.persist_entry(path)
     }
 
     /// A person deletes a file. Durable at once.

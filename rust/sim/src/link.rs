@@ -2,7 +2,8 @@
 //! any byte. As over TCP, the writer is told bytes were sent before they
 //! arrive: a cut loses the bytes still in flight from a seeded point on, and
 //! the receiver gets the rest, then an error. Bytes are never reordered or
-//! changed.
+//! changed. A link can also go silent: it carries nothing and reports no error,
+//! as when a laptop sleeps or a network drops packets.
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,6 +27,11 @@ struct ConnState {
     /// `pipes[side]` carries what `side` writes.
     pipes: [Pipe; 2],
     cut: bool,
+    /// Nothing arrives, the news of a cut included.
+    silent: bool,
+    /// The side that changed networks. It hears that the connection broke, and
+    /// the other side hears nothing.
+    left: Option<usize>,
     /// Where a cut ends what is in flight.
     rng: Rng,
 }
@@ -77,6 +83,33 @@ impl Conn {
         pipe.cut_at = Some(pipe.written + bytes);
     }
 
+    /// From now on nothing arrives on either side, and neither side is told,
+    /// not even when the other one closes or dies.
+    pub fn silence(&self) {
+        self.st.lock().expect("conn lock").silent = true;
+    }
+
+    /// Ends a silence: what was sent meanwhile arrives.
+    pub fn resume(&self) {
+        let mut st = self.st.lock().expect("conn lock");
+        st.silent = false;
+        for p in &mut st.pipes {
+            p.wake();
+        }
+    }
+
+    /// `side` changes networks: it hears that the connection broke, and can dial
+    /// again. The other side hears nothing until a [`Conn::resume`], and then
+    /// what was sent before.
+    pub fn leave(&self, side: usize) {
+        let mut st = self.st.lock().expect("conn lock");
+        st.silent = true;
+        st.left = Some(side);
+        for p in &mut st.pipes {
+            p.wake();
+        }
+    }
+
     pub fn is_cut(&self) -> bool {
         self.st.lock().expect("conn lock").cut
     }
@@ -119,6 +152,8 @@ pub fn connect(
         st: Mutex::new(ConnState {
             pipes: [pipe(), pipe()],
             cut: false,
+            silent: false,
+            left: None,
             rng: Rng::new(seed),
         }),
     });
@@ -162,8 +197,15 @@ impl AsyncRead for SimRead {
             return Poll::Ready(Err(broken()));
         }
         let mut st = self.conn.st.lock().expect("conn lock");
-        let cut = st.cut;
+        if st.left == Some(self.side) {
+            return Poll::Ready(Err(broken()));
+        }
+        let (cut, silent) = (st.cut, st.silent);
         let pipe = &mut st.pipes[1 - self.side];
+        if silent {
+            pipe.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
         if !pipe.buf.is_empty() {
             let n = pipe.buf.len().min(out.remaining());
             let (front, back) = pipe.buf.as_slices();
@@ -197,11 +239,20 @@ impl AsyncWrite for SimWrite {
             return Poll::Ready(Err(broken()));
         }
         let mut st = self.conn.st.lock().expect("conn lock");
-        if st.cut {
+        if st.left == Some(self.side) {
             return Poll::Ready(Err(broken()));
         }
+        let silent = st.silent;
+        if st.cut {
+            // Behind a silence nobody hears of the cut, and nothing more arrives.
+            return Poll::Ready(if silent {
+                Ok(data.len())
+            } else {
+                Err(broken())
+            });
+        }
         let pipe = &mut st.pipes[self.side];
-        if pipe.reader_gone || pipe.shut {
+        if (pipe.reader_gone && !silent) || pipe.shut {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "simulated peer closed",
@@ -227,7 +278,11 @@ impl AsyncWrite for SimWrite {
         if pipe.cut_at == Some(pipe.written) {
             st.cut();
             if n == 0 {
-                return Poll::Ready(Err(broken()));
+                return Poll::Ready(if silent {
+                    Ok(data.len())
+                } else {
+                    Err(broken())
+                });
             }
         }
         Poll::Ready(Ok(n))

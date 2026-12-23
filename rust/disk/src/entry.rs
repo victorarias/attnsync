@@ -57,7 +57,13 @@ pub(crate) async fn read_entry_kind<D: Disk>(
     match meta.file_type {
         FileType::Dir => Ok(EntryKind::Folder),
         FileType::Symlink => {
-            let target = disk.read_link(abs).await?;
+            let target = match disk.read_link(abs).await {
+                // It is no symlink any more, so the one that `lstat` saw is gone.
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(SwapError::Io(io::ErrorKind::NotFound.into()));
+                }
+                target => target?,
+            };
             let s = target.to_str().ok_or_else(|| {
                 SwapError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,

@@ -906,6 +906,35 @@ fn an_edit_that_no_scan_has_seen_keeps_its_name() {
     });
 }
 
+/// A person puts a file where a link has just landed, at each moment of the apply. The
+/// link landed or it did not, and nothing failed.
+#[test]
+fn a_link_that_a_person_replaces_at_once_is_no_error() {
+    for (seed, ms) in (0..4).flat_map(|seed| (0..40).map(move |ms| (seed, ms))) {
+        block_on(seed, async {
+            let m = Machine::new(&StorageConfig::default(), seed);
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let link = StagedContent::Symlink { target: "a".into() };
+            let meta = ApplyMeta::default();
+            let apply = folder.apply_create(path("link"), link, meta);
+            let person = async {
+                m.sleep(Duration::from_millis(ms)).await;
+                if m.tree().contains_key("link") {
+                    m.remove("link");
+                }
+                m.write("link", b"a file");
+            };
+            let (applied, ()) = tokio::join!(apply, person);
+            assert!(applied.is_ok(), "seed {seed}, after {ms} ms: {applied:?}");
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(table(&folder).await.unwrap()["link"], file_kind(b"a file"));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
 /// Whether `a.md` held the edit at every point of a change.
 struct KeepsTheEdit(Storage, AtomicBool);
 

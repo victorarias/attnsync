@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use attnsync_clock::Clock;
 use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, IgnoreRule, RecoveryReport,
-    StageAllocator, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_delete,
-    apply_delete_dir, apply_replace, fallback_trash_dir, recover_intents,
+    StageAllocator, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_create,
+    apply_delete, apply_delete_dir, apply_replace, fallback_trash_dir, recover_intents,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_sim::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, block_on};
@@ -361,6 +361,53 @@ fn a_save_between_the_check_and_the_swap_back_is_kept() {
             rig.assert_nothing_accepted().await;
         });
     }
+}
+
+/// A file from another machine lands in a folder, and a person deletes that folder
+/// before the engine has noted the file. It did land. An engine that says it did not
+/// is sent the file again, and the deleted folder comes back.
+#[test]
+fn a_file_that_landed_in_a_folder_just_deleted_was_accepted() {
+    struct DeleteFolder(Storage);
+    impl SwapHook for DeleteFolder {
+        fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            if point == CrashPoint::AfterCreateRenameBeforeComplete {
+                self.0.user_remove(Path::new("/folder/d/new.md")).unwrap();
+                self.0.user_remove_dir(Path::new("/folder/d")).unwrap();
+            }
+            Box::pin(async {})
+        }
+    }
+    block_on(20_005, async {
+        let rig = Rig::new(&StorageConfig::default(), 20_005).await;
+        rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+        let hook = DeleteFolder(rig.st.clone());
+        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+        let alloc = StageAllocator::new(2);
+        let done = apply_create(
+            &rig.disk,
+            &rig.st.clock(),
+            &rig.store,
+            &rig.context(&parts, &alloc, Some(&hook)),
+            NfcPath::parse("d/new.md").unwrap(),
+            StagedContent::Bytes {
+                bytes: b"NEW".to_vec(),
+                hash: Hash(*blake3::hash(b"NEW").as_bytes()),
+                exec: false,
+                mtime: rig.st.clock().now(),
+            },
+            ApplyMeta {
+                accepted: Some(("outpost-1".into(), 55)),
+                bump_counter: true,
+                ..ApplyMeta::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(done, SwapOutcome::Applied { .. }), "{done:?}");
+        let accepted = rig.store.list_accepted("outpost-1", &[55]).await.unwrap();
+        assert_eq!(accepted.len(), 1);
+    });
 }
 
 /// The rename of a delete reached the stage, a download beside it synced the

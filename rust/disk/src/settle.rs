@@ -334,16 +334,16 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             }
             None => None,
         };
-        let happened = parent_usable
-            && match change {
-                Change::Made => true,
-                Change::NotMade(_) => false,
-                Change::Unknown => {
-                    row.is_some()
-                        || (intent.stage_inode != 0
-                            && meta.is_some_and(|m| m.inode == intent.stage_inode))
-                }
-            };
+        let happened = match change {
+            // Also if somebody has deleted its folder since.
+            Change::Made => true,
+            Change::NotMade(_) => false,
+            Change::Unknown => {
+                row.is_some()
+                    || (intent.stage_inode != 0
+                        && meta.is_some_and(|m| m.inode == intent.stage_inode))
+            }
+        };
         if !happened {
             return self.clear(intent, change.refusal(refusal)).await;
         }

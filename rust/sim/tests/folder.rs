@@ -298,6 +298,33 @@ fn a_table_that_missed_an_edit_is_not_current() {
     }
 }
 
+/// The scan of a large folder takes minutes. A change made meanwhile is news at once,
+/// or the home would say for that long that everyone has it.
+#[test]
+fn a_table_is_not_current_once_a_file_changes_during_the_hourly_scan() {
+    block_on(54, async {
+        let m = Machine::new(&StorageConfig::default(), 54);
+        for i in 0..100 {
+            m.write(&format!("{i}.md"), b"old");
+        }
+        let folder = m.open().await;
+        let opened = m.clock.instant();
+        folder.wait_scan_current().await.unwrap();
+        let hour = opened + Duration::from_secs(3_600);
+        m.clock.sleep_until(hour + Duration::from_millis(10)).await;
+        let (_, scans, current) = generation(&folder);
+        assert!(current);
+        m.write("5.md", b"edit");
+        // Longer than the watcher takes.
+        m.sleep(Duration::from_millis(4)).await;
+        let (_, now, current) = generation(&folder);
+        assert_eq!(now, scans, "the scan is over");
+        assert!(!current);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// The scan saw the file change under it, and the watcher has not said so yet.
 #[test]
 fn a_table_is_not_current_while_a_file_changes_under_the_scan() {
@@ -863,7 +890,7 @@ fn an_edit_that_no_scan_has_seen_keeps_its_name() {
         let refused = [
             folder.apply_replace(path("a.md"), old(), new, meta()).await,
             folder
-                .apply_conflict_copy(path("b.md"), copy_name("b.md"), old(), meta())
+                .apply_conflict_copy(path("b.md"), copy_name("b.md"), old(), None, meta())
                 .await,
         ];
         for refused in refused {
@@ -1553,7 +1580,7 @@ fn a_file_or_a_folder_steps_aside_as_a_conflict_copy() {
 
         let aside = async |from: &str, to: &NfcPath, expected: EntryKind| {
             let meta = agreed(2);
-            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, meta);
+            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, None, meta);
             done.await.unwrap()
         };
         let moved = |done| matches!(done, SwapOutcome::Applied { .. });
@@ -1640,8 +1667,13 @@ fn a_folder_steps_aside_whole_or_not_at_all() {
             };
             m.st.arm(crash(after));
             let to = copy_name("d");
-            let done =
-                folder.apply_conflict_copy(path("d"), to.clone(), EntryKind::Folder, agreed(2));
+            let done = folder.apply_conflict_copy(
+                path("d"),
+                to.clone(),
+                EntryKind::Folder,
+                None,
+                agreed(2),
+            );
             let _ = done.await;
             let _ = folder.close().await;
 
@@ -1714,7 +1746,13 @@ fn a_move_aside_counts_whatever_people_save_after_it() {
         };
         folder.record_agreed_batch(batch).await.unwrap();
         let done = folder
-            .apply_conflict_copy(path(&long), copy.clone(), file_kind(b"mine"), agreed(2))
+            .apply_conflict_copy(
+                path(&long),
+                copy.clone(),
+                file_kind(b"mine"),
+                None,
+                agreed(2),
+            )
             .await
             .unwrap();
         assert!(matches!(done, SwapOutcome::Applied { .. }), "{done:?}");
@@ -1807,7 +1845,7 @@ fn nothing_steps_aside_that_changed_or_whose_new_name_is_taken() {
         let before = m.tree();
         let aside = async |from: &str, to: &NfcPath, expected: EntryKind| {
             let meta = ApplyMeta::default();
-            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, meta);
+            let done = folder.apply_conflict_copy(path(from), to.clone(), expected, None, meta);
             done.await
         };
         let changed = SwapOutcome::TargetChanged {
@@ -2988,8 +3026,13 @@ impl Run {
                         };
                         let short = [hash.0[0], hash.0[1], hash.0[2], hash.0[3]];
                         let copy = copy_name_with(rel, short);
-                        let aside =
-                            folder.apply_conflict_copy(path(rel), copy, expected.clone(), meta);
+                        let aside = folder.apply_conflict_copy(
+                            path(rel),
+                            copy,
+                            expected.clone(),
+                            None,
+                            meta,
+                        );
                         if matches!(aside.await, Err(FolderError::Stopped(_))) {
                             return;
                         }

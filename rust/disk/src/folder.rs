@@ -6,21 +6,22 @@
 //! running beside the next one. Only staging runs outside the task.
 //!
 //! The task scans when the watcher reports a change, after every apply, and
-//! once an hour. It announces every scan. A file that never rests holds back
-//! only the claim that the table is up to date
-//! ([`FolderStatus::Running::current`]).
+//! once an hour. It hears of a change also while it does something else
+//! ([`Ear`]). It announces every scan. A file that never rests holds back only
+//! the claim that the table is up to date ([`FolderStatus::Running::current`]).
 //!
 //! A row whose entry is gone is the one thing a scan does not record at once
 //! ([`Missing`]): the entry may be about to come back, and a delete reaches
 //! every other machine.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use attnsync_clock::{Clock, Instant, Random};
@@ -29,7 +30,7 @@ use attnsync_store::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
     FollowsUpdate, NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
@@ -210,6 +211,30 @@ impl Place {
             cancel: &self.stop,
         }
     }
+
+    /// Adds what a change of `abs` can mean for the table.
+    fn note(&self, abs: &Path, changed: &mut Changed) {
+        let rel = match abs.strip_prefix(&self.root) {
+            // Every scan checks the marker first.
+            Ok(rel) if abs != self.marker_abs => rel,
+            _ => {
+                changed.all = true;
+                return;
+            }
+        };
+        // A name the table cannot hold is reported by its folder.
+        match rel
+            .ancestors()
+            .find_map(|p| NfcPath::normalize(p.to_str()?).ok())
+        {
+            Some(path)
+                if self
+                    .ignores
+                    .is_ignored_path(path.as_str(), self.fs_behavior) => {}
+            Some(path) => drop(changed.paths.insert(path)),
+            None => changed.all = true,
+        }
+    }
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -369,12 +394,19 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         // many are waiting.
         let (jobs, jobs_rx) = mpsc::channel(1);
         let now = clock.instant();
+        let ear = Ear {
+            place: place.clone(),
+            watch: watch::Sender::new(Err("not started".into())),
+            status: status_tx.clone(),
+            news: Mutex::default(),
+            arrived: Notify::new(),
+        };
         let actor = Actor {
             disk: disk.clone(),
             clock,
             store,
             table_stop,
-            watch: Err("not started".into()),
+            ear: Arc::new(ear),
             root: None,
             watched_root: None,
             place: place.clone(),
@@ -544,17 +576,31 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         .await
     }
 
+    /// Moves what is at `from` aside, and puts `instead` there. The two are one job, so
+    /// no caller that goes away leaves the name empty.
     pub async fn apply_conflict_copy(
         &self,
         from: NfcPath,
         to: NfcPath,
         expected: EntryKind,
+        instead: Option<StagedContent>,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
         self.apply([from.clone(), to.clone()], move |a, ctx| {
             Box::pin(async move {
-                apply_conflict_copy(&a.disk, &a.clock, &a.store, &ctx, from, to, expected, meta)
-                    .await
+                let (disk, clock, store) = (&a.disk, &a.clock, &a.store);
+                let (name, how) = (from.clone(), meta.clone());
+                let moved =
+                    apply_conflict_copy(disk, clock, store, &ctx, from, to, expected, how).await?;
+                match instead {
+                    Some(new) if matches!(moved, SwapOutcome::Applied { .. }) => match new {
+                        StagedContent::Folder => {
+                            apply_create_dir(disk, clock, store, &ctx, name, meta).await
+                        }
+                        new => apply_create(disk, clock, store, &ctx, name, new, meta).await,
+                    },
+                    _ => Ok(moved),
+                }
             })
         })
         .await
@@ -941,14 +987,89 @@ impl Waiter {
     }
 }
 
+/// What the watcher reported and the task has not taken in.
+#[derive(Default)]
+struct News {
+    changed: Changed,
+    root_moved: bool,
+    overflow: bool,
+    failed: Option<io::Error>,
+}
+
+/// Listens to the watcher beside the task's work. A scan or an apply can take
+/// minutes, and a change made meanwhile must end the claim that the table is up to
+/// date at once.
+struct Ear<W> {
+    place: Arc<Place>,
+    /// Or why there is none.
+    watch: watch::Sender<Result<Arc<W>, String>>,
+    status: watch::Sender<FolderStatus>,
+    news: Mutex<News>,
+    arrived: Notify,
+}
+
+impl<W: Watch> Ear<W> {
+    fn watch(&self) -> Result<Arc<W>, String> {
+        self.watch.borrow().clone()
+    }
+
+    async fn listen(&self) -> Infallible {
+        let mut watches = self.watch.subscribe();
+        loop {
+            let watch = watches.borrow_and_update().clone();
+            let events = async move {
+                if let Ok(watch) = watch {
+                    while self.hear(watch.next().await) {}
+                }
+                std::future::pending().await
+            };
+            tokio::select! {
+                never = events => return never,
+                // The sender is in `self`.
+                _ = watches.changed() => {}
+            }
+        }
+    }
+
+    /// Returns whether more can come.
+    fn hear(&self, event: io::Result<WatchEvent>) -> bool {
+        let mut news = self.news.lock().expect("news lock");
+        match event {
+            Ok(WatchEvent::Overflow) => news.overflow = true,
+            Ok(WatchEvent::Changed(paths)) => {
+                for abs in &paths {
+                    news.root_moved |= *abs == self.place.root;
+                    self.place.note(abs, &mut news.changed);
+                }
+                // Staging under `.attn` wakes the watcher too.
+                if news.changed.is_empty() && !news.overflow {
+                    return true;
+                }
+            }
+            Err(e) => news.failed = Some(e),
+        }
+        let more = news.failed.is_none();
+        drop(news);
+        not_current(&self.status);
+        self.arrived.notify_one();
+        more
+    }
+}
+
+fn not_current(status: &watch::Sender<FolderStatus>) {
+    status.send_if_modified(|status| match status {
+        FolderStatus::Running { current, .. } => std::mem::replace(current, false),
+        FolderStatus::Stopped { .. } => false,
+    });
+}
+
 struct Actor<D: Disk, C: Clock> {
     disk: D,
     clock: C,
     store: Store,
     /// Ends every use of the table.
     table_stop: CancellationToken,
-    /// Or why there is none.
-    watch: Result<D::Watch, String>,
+    ear: Arc<Ear<D::Watch>>,
     /// The device and inode of the root when its id was last read. None if they
     /// say nothing: a new folder can get the inode of one that was deleted.
     root: Option<(u64, u64)>,
@@ -969,7 +1090,17 @@ struct Actor<D: Disk, C: Clock> {
 }
 
 impl<D: Disk, C: Clock> Actor<D, C> {
-    async fn run(mut self, mut jobs: mpsc::Receiver<Job<D, C>>) -> Step {
+    async fn run(self, jobs: mpsc::Receiver<Job<D, C>>) -> Step {
+        let ear = self.ear.clone();
+        tokio::select! {
+            // It is always up to date before the work goes on.
+            biased;
+            never = ear.listen() => match never {},
+            ended = self.work(jobs) => ended,
+        }
+    }
+
+    async fn work(mut self, mut jobs: mpsc::Receiver<Job<D, C>>) -> Step {
         let place = self.place.clone();
         let mut ended = self.scan().await;
         while ended.is_ok() && !place.stop.is_cancelled() {
@@ -984,7 +1115,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                     Some(job) => job(&mut self).await,
                     None => break,
                 },
-                event = next_change(&self.watch) => event.map(|e| self.note(e)).map_err(Stop::from),
+                () = self.ear.arrived.notified() => self.take_news(),
                 () = self.clock.sleep_until(wake) => self.scan().await,
                 abs = place.stage_alloc.next_unused() => {
                     // Opening the folder takes what stays.
@@ -1109,6 +1240,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     /// One scan, and what it means for everyone who follows the folder.
     async fn look(&mut self, scanned: Changed, deletes: &BTreeSet<NfcPath>) -> Step {
         let paths: Vec<NfcPath> = scanned.paths.iter().cloned().collect();
+        let watch = self.ear.watch();
         let opts = ScanOptions {
             root: &self.place.root,
             marker_abs: &self.place.marker_abs,
@@ -1116,7 +1248,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             ignores: &self.place.ignores,
             deletes,
             root_id: self.root,
-            follow: self.watch.as_ref().ok().map(|w| w as &dyn FollowDir),
+            follow: watch.as_deref().ok().map(|w| w as &dyn FollowDir),
             cancel: &self.place.stop,
         };
         let report = async {
@@ -1218,22 +1350,25 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             return;
         }
         // The old one goes first, because both count against the system's limit.
-        self.watch = Err("stopped".into());
+        let set = |watch| self.ear.watch.send_modify(|now| *now = watch);
+        set(Err("stopped".into()));
+        // The ear lets go of it now.
+        tokio::task::yield_now().await;
         let watch = self.disk.watch(&self.place.root).await;
-        self.watch = watch.map_err(|e| e.to_string());
+        set(watch.map(Arc::new).map_err(|e| e.to_string()));
         self.watched_root = self.root;
     }
 
     fn degraded(&self) -> Option<String> {
-        match &self.watch {
+        match self.ear.watch() {
             Ok(watch) => watch.degraded(),
-            Err(reason) => Some(reason.clone()),
+            Err(reason) => Some(reason),
         }
     }
 
     async fn wait_current(&mut self, reply: oneshot::Sender<ScanCurrent>) -> Step {
         let deadline = self.clock.instant() + BARRIER_DEADLINE;
-        let flushed = match &self.watch {
+        let flushed = match self.ear.watch() {
             Ok(watch) => tokio::select! {
                 done = watch.barrier() => done.is_ok(),
                 () = self.clock.sleep_until(deadline) => {
@@ -1270,57 +1405,40 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         Ok(())
     }
 
-    /// Takes in what the watcher already holds. `pending` alone cannot say
-    /// whether the folder changed: staging under `.attn` wakes the watcher too.
+    /// Takes in what the watcher already holds.
     async fn drain(&mut self) -> Step {
-        while self.watch.as_ref().is_ok_and(Watch::pending) {
-            let event = next_change(&self.watch).await?;
-            self.note(event);
+        loop {
+            self.take_news()?;
+            if !self.ear.watch().is_ok_and(|watch| watch.pending()) {
+                return Ok(());
+            }
+            // The ear hears it now.
+            tokio::task::yield_now().await;
         }
-        Ok(())
     }
 
-    fn note(&mut self, event: WatchEvent) {
-        let paths = match event {
-            WatchEvent::Overflow => {
-                // It may have lost that a folder moved, and would later stop
-                // following the folder under its new name.
-                if self.degraded().is_none() {
-                    self.watched_root = None;
-                }
-                return self.mark_all();
-            }
-            WatchEvent::Changed(paths) => paths,
-        };
-        for abs in paths {
-            if abs == self.place.root {
-                // It was moved or deleted.
-                self.root = None;
-                self.watched_root = None;
-            }
-            if abs == self.place.marker_abs {
-                // Every scan checks it first.
-                self.mark_all();
-                continue;
-            }
-            let Ok(rel) = abs.strip_prefix(&self.place.root) else {
-                self.mark_all();
-                continue;
-            };
-            // A name the table cannot hold is reported by its folder.
-            match rel
-                .ancestors()
-                .find_map(|p| NfcPath::normalize(p.to_str()?).ok())
-            {
-                Some(path)
-                    if self
-                        .place
-                        .ignores
-                        .is_ignored_path(path.as_str(), self.place.fs_behavior) => {}
-                Some(path) => self.mark(path),
-                None => self.mark_all(),
-            }
+    fn take_news(&mut self) -> Step {
+        let news = std::mem::take(&mut *self.ear.news.lock().expect("news lock"));
+        if let Some(e) = news.failed {
+            return Err(e.into());
         }
+        if news.root_moved {
+            // It was moved or deleted.
+            self.root = None;
+            self.watched_root = None;
+        }
+        if news.overflow && self.degraded().is_none() {
+            // It may have lost that a folder moved, and would later stop
+            // following the folder under its new name.
+            self.watched_root = None;
+        }
+        if news.overflow || news.changed.all {
+            self.mark_all();
+        }
+        for path in news.changed.paths {
+            self.mark(path);
+        }
+        Ok(())
     }
 
     fn mark(&mut self, path: NfcPath) {
@@ -1339,17 +1457,6 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         if self.scan_at.is_none() {
             self.scan_at = Some(self.clock.instant() + WATCH_DELAY);
         }
-        self.status.send_if_modified(|status| match status {
-            FolderStatus::Running { current, .. } => std::mem::replace(current, false),
-            FolderStatus::Stopped { .. } => false,
-        });
-    }
-}
-
-/// Without a watch nothing ever comes.
-async fn next_change<W: Watch>(watch: &Result<W, String>) -> io::Result<WatchEvent> {
-    match watch {
-        Ok(watch) => watch.next().await,
-        Err(_) => std::future::pending().await,
+        not_current(&self.status);
     }
 }

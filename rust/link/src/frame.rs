@@ -26,9 +26,39 @@ const CHANGES_BYTES: usize = 64 << 10;
 /// a folder can have one for each of its files.
 pub const MAX_PROBLEMS: usize = 100;
 
-/// A folder on this connection. The outpost picks the number in its `Hello`.
+/// A folder on this connection. The outpost picks the number in its `Hello`. Each of two
+/// machines can be the home of a folder that the other has too, so a number alone could
+/// mean two folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Port(pub u16);
+pub struct Port {
+    pub of: Side,
+    pub number: u16,
+}
+
+/// Whose number a port has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Side {
+    /// The one that sends the frame.
+    Sender,
+    Receiver,
+}
+
+impl Port {
+    /// A port that this side picks.
+    pub fn mine(number: u16) -> Self {
+        let of = Side::Sender;
+        Self { of, number }
+    }
+
+    /// What the other side calls the same port.
+    pub fn turned(self) -> Self {
+        let of = match self.of {
+            Side::Sender => Side::Receiver,
+            Side::Receiver => Side::Sender,
+        };
+        Self { of, ..self }
+    }
+}
 
 /// Drawn at random and never counted, so a table that is deleted or restored
 /// cannot use one twice.

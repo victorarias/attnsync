@@ -187,7 +187,16 @@ fn msg() -> impl Strategy<Value = Msg> {
 }
 
 fn frame() -> impl Strategy<Value = Frame> {
-    let port = || any::<u16>().prop_map(Port);
+    let port = || {
+        let port = (any::<u16>(), any::<bool>());
+        port.prop_map(|(n, mine)| {
+            if mine {
+                Port::mine(n)
+            } else {
+                Port::mine(n).turned()
+            }
+        })
+    };
     let term = || any::<String>().prop_map(TermId);
     let agreed = prop::option::of((term(), any::<u64>()));
     let hello = (any::<String>(), agreed, ignores()).prop_map(|(folder, agreed, ignores)| Hello {
@@ -218,11 +227,11 @@ fn piece(n: u32, len: usize) -> Frame {
         hash,
         bytes,
     };
-    Frame::Folder(Port(1), msg)
+    Frame::Folder(Port::mine(1), msg)
 }
 
 fn at(counter: u64) -> Frame {
-    Frame::Folder(Port(1), Msg::At { counter })
+    Frame::Folder(Port::mine(1), Msg::At { counter })
 }
 
 proptest! {
@@ -372,7 +381,7 @@ fn every_frame_looks_as_it_did_in_this_version() {
     ];
     let mut frames = vec![
         Frame::Hello(
-            Port(1),
+            Port::mine(1),
             Hello {
                 folder: "f".into(),
                 agreed: Some((TermId("t".into()), 9)),
@@ -380,16 +389,16 @@ fn every_frame_looks_as_it_did_in_this_version() {
             },
         ),
         Frame::Welcome(
-            Port(1),
+            Port::mine(1),
             Welcome {
                 term: TermId("t".into()),
                 trusted: true,
                 ignores: ignores(),
             },
         ),
-        Frame::Closed(Port(1), "no".into()),
+        Frame::Closed(Port::mine(1), "no".into()),
     ];
-    frames.extend(msgs.map(|msg| Frame::Folder(Port(1), msg)));
+    frames.extend(msgs.map(|msg| Frame::Folder(Port::mine(1), msg)));
     let greeting = greeting();
     assert_eq!(greeting, b"attnsync\x00\x01");
     let looks: Vec<String> = frames
@@ -401,27 +410,27 @@ fn every_frame_looks_as_it_did_in_this_version() {
         })
         .collect();
     let looked = [
-        "11000000000101660101740901052a2e746d700100",
-        "0e000000010101740101052a2e746d700100",
-        "050000000201026e6f",
-        "3800000003010002016100abababababababababababababababababababababababababababababababab0105000203016102017405010203010162",
-        "0400000003010109",
-        "07000000030102ac020900",
-        "08000000030102ac02090100",
-        "0a000000030102ac020901010141",
-        "08000000030102ac02090102",
-        "08000000030102ac02090103",
-        "0b000000030102ac02090104026e6f",
-        "070000000301030901ac02",
-        "0600000003010401ac02",
-        "11000000030105ac0200016101050002030001016f",
-        "09000000030105ac0201016101",
-        "0b000000030105ac02020161014101",
-        "0b00000003010600040100026e6f01",
-        "050000000301060109",
-        "27000000030107070161abababababababababababababababababababababababababababababababab01",
-        "290000000301080701abababababababababababababababababababababababababababababababab0378797a",
-        "0400000003010907",
+        "1200000000000101660101740901052a2e746d700100",
+        "0f00000001000101740101052a2e746d700100",
+        "06000000020001026e6f",
+        "390000000300010002016100abababababababababababababababababababababababababababababababab0105000203016102017405010203010162",
+        "050000000300010109",
+        "0800000003000102ac020900",
+        "0900000003000102ac02090100",
+        "0b00000003000102ac020901010141",
+        "0900000003000102ac02090102",
+        "0900000003000102ac02090103",
+        "0c00000003000102ac02090104026e6f",
+        "08000000030001030901ac02",
+        "070000000300010401ac02",
+        "1200000003000105ac0200016101050002030001016f",
+        "0a00000003000105ac0201016101",
+        "0c00000003000105ac02020161014101",
+        "0c0000000300010600040100026e6f01",
+        "06000000030001060109",
+        "2800000003000107070161abababababababababababababababababababababababababababababababab01",
+        "2a000000030001080701abababababababababababababababababababababababababababababababab0378797a",
+        "050000000300010907",
     ];
     assert_eq!(looks, looked);
 }
@@ -435,7 +444,7 @@ fn a_status_names_some_problems_and_counts_all() {
         what: "cannot read the file".into(),
     };
     let status = Status::busy(3, (0..50_000).map(problem));
-    let frame = [Frame::Folder(Port(1), Msg::Status(status.clone()))];
+    let frame = [Frame::Folder(Port::mine(1), Msg::Status(status.clone()))];
     assert_eq!(transfer(&frame, |_| {}).0, frame);
     let Status::Busy {
         problems,
@@ -663,7 +672,7 @@ fn a_path_that_leaves_the_folder_ends_the_connection() {
             put: vec![],
             gone: vec![path(good)],
         };
-        let mut bytes = on_the_wire(&[at(1), Frame::Folder(Port(1), msg), at(2)]);
+        let mut bytes = on_the_wire(&[at(1), Frame::Folder(Port::mine(1), msg), at(2)]);
         let i = bytes
             .windows(4)
             .rposition(|w| w == good.as_bytes())
@@ -836,7 +845,7 @@ fn a_long_list_goes_out_in_parts_and_loses_nothing() {
     let gone: Vec<RelPath> = (0..50_000).map(|n| path(&format!("old/{n}.md"))).collect();
     let (mut got_put, mut got_gone) = (Vec::new(), Vec::new());
     for msg in changes(put.clone(), gone.clone()) {
-        let part = [Frame::Folder(Port(1), msg.clone())];
+        let part = [Frame::Folder(Port::mine(1), msg.clone())];
         assert!(transfer(&part, |_| {}).0 == part, "a part does not arrive");
         let bytes = on_the_wire(&part).len();
         assert!(bytes <= 128 << 10, "a part of {bytes} bytes");

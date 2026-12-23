@@ -1970,6 +1970,32 @@ fn a_case_rename_onto_a_folder_just_deleted_takes_its_rows_along() {
     });
 }
 
+/// A person and the peer give a file the same new spelling, on a disk that finds a file
+/// under both. The peer hears that the old one is gone, not that the new one is taken.
+#[test]
+fn a_case_rename_that_a_person_already_made_finds_the_old_name_gone() {
+    block_on(49, async {
+        let cfg = StorageConfig {
+            case_insensitive: true,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 49);
+        m.write("Note.md", b"one");
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let root = Path::new(FOLDER);
+        let (upper, lower) = (root.join("Note.md"), root.join("note.md"));
+        m.st.user_rename(&upper, &lower).unwrap();
+        let meta = ApplyMeta::default();
+        let done = folder.apply_rename_case(path("Note.md"), path("note.md"), None, meta);
+        assert_eq!(done.await.unwrap(), SwapOutcome::TargetMissing);
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// A person changed only the case of a name, and the peer's rename changes it
 /// back. Both had agreed on the file under that name, and still do.
 #[test]

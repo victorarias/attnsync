@@ -265,16 +265,17 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let to = intent.to_path.as_ref().ok_or_else(|| {
             SwapError::InvalidArgument(format!("rename intent {} missing to_path", intent.id))
         })?;
-        // Done when the old spelling is gone and the new one is there. A save
-        // that raced the rename gives the file another inode.
+        // Done when something has the new name, and our entry does not have only the
+        // old one. People may have saved under both names since, and a save gives the
+        // file another inode.
+        let is_ours = |meta: &crate::Meta| meta.inode == intent.stage_inode;
         let done = parent_usable
             && !matches!(change, Change::NotMade(_))
             && match self.exact_meta(to).await? {
-                // The name was free, and nobody else makes one with this machine and
-                // this content in it. People may have saved under both names since.
-                Some(_) if intent.op == IntentOp::ConflictCopy => true,
-                Some(m) => {
-                    m.inode == intent.stage_inode || self.exact_meta(&intent.path).await?.is_none()
+                Some(new) if is_ours(&new) => true,
+                Some(_) => {
+                    let old = self.exact_meta(&intent.path).await?;
+                    !old.is_some_and(|old| is_ours(&old))
                 }
                 None => false,
             };

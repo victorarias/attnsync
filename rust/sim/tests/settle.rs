@@ -410,6 +410,54 @@ fn a_file_that_landed_in_a_folder_just_deleted_was_accepted() {
     });
 }
 
+/// The power went before the engine moved a file aside, and a person made a file with
+/// the name that the copy was to get.
+#[test]
+fn a_conflict_copy_that_was_never_made_changes_no_table() {
+    block_on(20_002, async {
+        let rig = Rig::new(&StorageConfig::default(), 20_002).await;
+        rig.write("/folder/doc.md", b"OLD");
+        let doc = NfcPath::parse("doc.md").unwrap();
+        let agreed = AgreedRow {
+            path: doc.clone(),
+            kind: file_kind(b"OLD"),
+        };
+        let stamp = |counter| AgreedStamp {
+            term: "T1".into(),
+            counter,
+        };
+        let batch = AgreedBatch {
+            upserts: vec![agreed.clone()],
+            deletes: vec![],
+            stamp: stamp(1),
+        };
+        rig.store.record_agreed_batch(batch).await.unwrap();
+        let found = rig.disk.lstat(Path::new("/folder/doc.md")).await.unwrap();
+        let copy = "doc.sync-conflict-mac-00000000.md";
+        let intent = NewIntent {
+            op: IntentOp::ConflictCopy,
+            path: doc.clone(),
+            to_path: Some(NfcPath::parse(copy).unwrap()),
+            agreed_from: None,
+            stage_path: String::new(),
+            stage_inode: found.inode,
+            parent_was_ro: false,
+            target_was_ro: false,
+            expected: Some(agreed.kind.clone()),
+            new_entry: None,
+            agreed_stamp: Some(stamp(3)),
+            accepted: None,
+            bump_counter: true,
+            original: Some(doc),
+        };
+        rig.store.insert_intent(intent).await.unwrap();
+        rig.write(&format!("/folder/{copy}"), b"A PERSON'S");
+        rig.recover().await.unwrap();
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+        assert_eq!(rig.store.list_agreed().await.unwrap(), [agreed]);
+    });
+}
+
 /// The rename of a delete reached the stage, a download beside it synced the
 /// stage, and the power went. btrfs then has the file under both names.
 #[test]

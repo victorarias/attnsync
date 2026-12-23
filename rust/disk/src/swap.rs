@@ -481,6 +481,10 @@ pub async fn apply_rename_case<D: Disk, C: Clock>(
         Err(e) => return Err(SwapError::Io(e)),
     };
     let leaf_nfc: String = leaf.to_string_lossy().nfc().collect();
+    if leaf_nfc == to.file_name() {
+        // Someone did it already, on a disk that finds both spellings.
+        return Ok(SwapOutcome::TargetMissing);
+    }
     if leaf_nfc != from.file_name() {
         return Ok(SwapOutcome::CaseConflict { existing: leaf_nfc });
     }

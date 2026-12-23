@@ -282,6 +282,7 @@ async fn stoppable<T>(
 
 pub struct LocalFolder<D: Disk, C: Clock> {
     disk: D,
+    clock: C,
     place: Arc<Place>,
     jobs: mpsc::Sender<Job<D, C>>,
     status: watch::Receiver<FolderStatus>,
@@ -404,7 +405,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         };
         let actor = Actor {
             disk: disk.clone(),
-            clock,
+            clock: clock.clone(),
             store,
             table_stop,
             ear: Arc::new(ear),
@@ -422,6 +423,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let task = tracker.spawn(actor.run(jobs_rx));
         Ok(Self {
             disk,
+            clock,
             place,
             jobs,
             status,
@@ -464,8 +466,17 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     /// write through this one. The next scan of that name finds them, at the
     /// latest the hourly one.
     pub async fn wait_scan_current(&self) -> Result<ScanCurrent, FolderError> {
+        self.wait_scan(None).await
+    }
+
+    /// The same for what is at `path` and below it. No other file keeps it waiting.
+    pub async fn wait_scan_of(&self, path: NfcPath) -> Result<ScanCurrent, FolderError> {
+        self.wait_scan(Some(path)).await
+    }
+
+    async fn wait_scan(&self, path: Option<NfcPath>) -> Result<ScanCurrent, FolderError> {
         let (tx, rx) = oneshot::channel();
-        self.send(Box::new(move |a| Box::pin(a.wait_current(tx))))
+        self.send(Box::new(move |a| Box::pin(a.wait_current(path, tx))))
             .await?;
         match rx.await {
             Ok(now_current) => Ok(now_current),
@@ -478,6 +489,21 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         &self,
     ) -> Result<(FolderMeta, Vec<PathRow>, Vec<AgreedRow>), FolderError> {
         self.with_store(|s| Box::pin(s.full_snapshot())).await
+    }
+
+    /// The same, and when the read began. Before that, it can wait for a scan.
+    pub async fn timed_snapshot(
+        &self,
+    ) -> Result<(Instant, FolderMeta, Vec<PathRow>, Vec<AgreedRow>), FolderError> {
+        let clock = self.clock.clone();
+        self.with_store(move |s| {
+            Box::pin(async move {
+                let began = clock.instant();
+                let (meta, rows, agreed) = s.full_snapshot().await?;
+                Ok((began, meta, rows, agreed))
+            })
+        })
+        .await
     }
 
     pub async fn apply_replace(
@@ -966,6 +992,8 @@ impl Missing {
 
 /// A caller of [`LocalFolder::wait_scan_current`].
 struct Waiter {
+    /// All it asks about, or everything.
+    about: Option<NfcPath>,
     /// What a scan must still look at before the answer.
     needs: Changed,
     reply: oneshot::Sender<ScanCurrent>,
@@ -979,6 +1007,16 @@ impl Waiter {
         self.needs.paths.retain(|p| !scanned.covers(p.as_str()));
         let left = left.iter().filter(|p| asked.covers(p.as_str()));
         self.needs.paths.extend(left.map(|p| (*p).clone()));
+        self.leave_out_others();
+    }
+
+    fn leave_out_others(&mut self) {
+        let Some(about) = &self.about else { return };
+        let is_in = |scope: &NfcPath, path: &NfcPath| {
+            is_in_scope(&BTreeSet::from([scope_key(scope.as_str())]), path.as_str())
+        };
+        let paths = &mut self.needs.paths;
+        paths.retain(|path| is_in(path, about) || is_in(about, path));
     }
 }
 
@@ -1361,7 +1399,11 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         }
     }
 
-    async fn wait_current(&mut self, reply: oneshot::Sender<ScanCurrent>) -> Step {
+    async fn wait_current(
+        &mut self,
+        about: Option<NfcPath>,
+        reply: oneshot::Sender<ScanCurrent>,
+    ) -> Step {
         let deadline = self.clock.instant() + BARRIER_DEADLINE;
         let flushed = match self.ear.watch() {
             Ok(watch) => tokio::select! {
@@ -1379,22 +1421,26 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         if !flushed {
             self.mark_all();
         }
-        if let FolderStatus::Running {
-            counter,
-            scan_gen,
-            current: true,
-            ..
-        } = &*self.status.borrow()
+        let mut needs = self.changed.clone();
+        needs.paths.extend(self.missing.since.keys().cloned());
+        let mut waiter = Waiter {
+            about,
+            needs,
+            reply,
+        };
+        waiter.leave_out_others();
+        if waiter.needs.is_empty()
+            && let FolderStatus::Running {
+                counter, scan_gen, ..
+            } = &*self.status.borrow()
         {
-            let _ = reply.send(ScanCurrent {
+            let _ = waiter.reply.send(ScanCurrent {
                 counter: *counter,
                 scan_gen: *scan_gen,
             });
             return Ok(());
         }
-        let mut needs = self.changed.clone();
-        needs.paths.extend(self.missing.since.keys().cloned());
-        self.waiting.push(Waiter { needs, reply });
+        self.waiting.push(waiter);
         // Someone is waiting, so changes gather no longer.
         self.scan_at = Some(self.clock.instant());
         Ok(())

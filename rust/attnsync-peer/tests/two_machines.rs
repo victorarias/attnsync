@@ -115,17 +115,20 @@ impl Gate {
             self.change(|flow| flow.look_in(&mut before));
             while !left.is_empty() {
                 let is_held = |flow: &mut Flow| flow.passed == flow.until && !flow.ended;
-                let flow = self.moved.wait_while(self.lock(), is_held).unwrap();
+                let mut flow = self.moved.wait_while(self.lock(), is_held).unwrap();
                 if flow.ended {
                     return;
                 }
                 let room = usize::try_from(flow.until - flow.passed).unwrap_or(usize::MAX);
-                drop(flow);
                 let (now, later) = left.split_at(room.min(left.len()));
+                // Counted first: the engine can act on them before this thread goes on,
+                // and then `hold` would let too few through.
+                flow.passed += now.len() as u64;
+                drop(flow);
+                self.moved.notify_all();
                 if to.write_all(now).is_err() {
                     return;
                 }
-                self.change(|flow| flow.passed += now.len() as u64);
                 left = later;
             }
         }
@@ -439,7 +442,8 @@ fn a_file_that_changes_on_the_way_is_given_up_at_once() {
 }
 
 /// Both sides edit a file at once. The outpost offers its version of a file that the home
-/// no longer has. No byte of it goes for that offer, only for the conflict copy after it.
+/// no longer has. The file goes once, for the conflict copy after that. The first offer of the
+/// copy can end early, because its table still has the times from before the new name.
 #[test]
 fn a_refused_offer_sends_no_bytes() {
     let mine = bytes("mine", 50 * MB);

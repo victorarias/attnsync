@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -136,6 +136,13 @@ fn emit(line: &Value) {
     let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
+struct Serving {
+    ctx: CancellationToken,
+    stream: AbortHandle,
+    /// Ends once it has written how the stream ended.
+    told: JoinHandle<()>,
+}
+
 struct Peer {
     engine: Engine<RealDisk, RealClock>,
     other: String,
@@ -144,7 +151,7 @@ struct Peer {
     ctx: CancellationToken,
     /// How many streams there were.
     streams: u64,
-    serving: Option<(CancellationToken, JoinHandle<()>)>,
+    serving: Option<Serving>,
 }
 
 async fn run(
@@ -285,7 +292,6 @@ impl Peer {
         let snapshot = json!({
             "state": state,
             "need_items": left,
-            "scan_complete": state == "idle",
             "error": of_folder.first().map(|e| &e.what),
             "errors": of_files,
         });
@@ -315,7 +321,11 @@ impl Peer {
     }
 
     async fn connect(&mut self, socket: PathBuf) -> Result<(), AnyError> {
-        if self.serving.as_ref().is_some_and(|(_, s)| !s.is_finished()) {
+        if self
+            .serving
+            .as_ref()
+            .is_some_and(|s| !s.stream.is_finished())
+        {
             return Err("a stream is already being served".into());
         }
         let stream = UnixStream::connect(socket).await?;
@@ -328,17 +338,27 @@ impl Peer {
         let (engine, other, n) = (self.engine.clone(), self.other.clone(), self.streams);
         let ctx = self.ctx.child_token();
         let ended = ctx.clone();
-        let serving = self.tracker.spawn(async move {
-            let why = engine.serve(&other, Stream(stream), &ended).await;
-            emit(&json!({"kind": "conn_ended", "conn": n, "error": format!("{why:?}")}));
+        let stream = self
+            .tracker
+            .spawn(async move { engine.serve(&other, Stream(stream), &ended).await });
+        let is_served = stream.abort_handle();
+        // Whoever reads the line can connect again at once.
+        let told = self.tracker.spawn(async move {
+            let why = stream.await;
+            let why = why.map_or_else(|e| e.to_string(), |why| format!("{why:?}"));
+            emit(&json!({"kind": "conn_ended", "conn": n, "error": why}));
         });
-        self.serving = Some((ctx, serving));
+        self.serving = Some(Serving {
+            ctx,
+            stream: is_served,
+            told,
+        });
     }
 
     async fn disconnect(&mut self) {
-        if let Some((ctx, serving)) = self.serving.take() {
-            ctx.cancel();
-            let _ = serving.await;
+        if let Some(serving) = self.serving.take() {
+            serving.ctx.cancel();
+            let _ = serving.told.await;
         }
     }
 }

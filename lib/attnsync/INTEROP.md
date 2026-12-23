@@ -180,7 +180,7 @@ peer> {"cmd":"connect","id":9,"kind":"reply"}
 | fd 3 | Optional. If it is no socket, the peer waits for `connect`. |
 | `event` | Always `StateChanged` with an empty `folder` and no `time`: something in a snapshot may have changed. |
 | `conn_ended` | `error` is always there and says how the stream ended. |
-| `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `scan_complete`, `error` and `errors`. `idle` on the home means that both sides are in sync. |
+| `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `error` and `errors`. `idle` on the home means that both sides are in sync. |
 
 It has two more commands:
 

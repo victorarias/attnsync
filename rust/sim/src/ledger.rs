@@ -1,6 +1,8 @@
 //! What people wrote, and what must become of it. The engines never see it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
+use std::time::SystemTime;
 
 use attnsync_kernel::{RelPath, conflict_original_path, fold_key};
 
@@ -41,12 +43,19 @@ pub struct Ledger {
     ever_respelled: BTreeSet<String>,
     /// How each path was last spelled by a person, since all machines agreed.
     spelled: BTreeMap<String, String>,
+    /// When people changed each file. The same one can be made on several machines.
+    times: BTreeMap<Value, BTreeSet<SystemTime>>,
+    /// When an engine stopped halfway, or tidied up after that.
+    stops: Vec<RangeInclusive<SystemTime>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Made {
     by: (usize, MachineId),
     replaced: Option<(usize, MachineId)>,
+    /// A person put it back after somebody had replaced it. The news of the replacement
+    /// may still be on its way, so it may go once more before it is back everywhere.
+    undone: bool,
     /// It is no conflict copy.
     has_its_name: bool,
     /// A person made it from the file with the other executable bit, so an
@@ -56,7 +65,7 @@ struct Made {
     /// it was gone, so nothing brings it back.
     over: bool,
     /// The same, when a new spelling had already brought it back or cost it its
-    /// executable bit.
+    /// executable bit. Or a person replaced it and no engine can know that.
     excused: bool,
 }
 
@@ -168,14 +177,68 @@ impl Ledger {
             let made = Made {
                 by: (step, m),
                 replaced: None,
+                undone: self.made.contains_key(new),
                 has_its_name: named.contains(new),
                 from_twin: twin(new).is_some_and(|twin| before.contains(&twin)),
                 over: false,
                 excused: false,
             };
-            let twice = self.made.insert(new.clone(), made);
-            assert!(twice.is_none(), "the workload made one content twice");
+            let before = self.made.insert(new.clone(), made);
+            // Only a script undoes an edit, where no other machine edits the file.
+            let undone = before.is_none_or(|before| before.replaced.is_some());
+            assert!(undone, "the workload made one content twice");
         }
+    }
+
+    /// The times of the files on a machine that a person changed from `before` to
+    /// `after`.
+    pub fn times(&mut self, times: &BTreeMap<String, SystemTime>, before: &Tree, after: &Tree) {
+        for (path, item) in after {
+            if let Some(time) = times.get(path).filter(|_| before.get(path) != Some(item)) {
+                let times = self.times.entry(value(path, item)).or_default();
+                times.insert(*time);
+            }
+        }
+    }
+
+    /// An engine stopped halfway in `when` on the machine's own clock, or tidied up after
+    /// that. It gives the present time to what it is about to put in the trash. If it
+    /// stops there, the file goes back. And after a power loss the file can be in both
+    /// places, so a person has it with that time too.
+    pub fn stopped(&mut self, when: RangeInclusive<SystemTime>) {
+        self.stops.push(when);
+    }
+
+    /// A file in `tree` with a time that no person's edit gave it.
+    pub fn wrong_time(&self, times: &BTreeMap<String, SystemTime>, tree: &Tree) -> Option<String> {
+        times.iter().find_map(|(path, time)| {
+            let right = self.times.get(&value(path, tree.get(path)?))?;
+            let is_wrong =
+                !right.contains(time) && !self.stops.iter().any(|when| when.contains(time));
+            is_wrong.then(|| format!("{path} from {time:?}, not from {right:?}"))
+        })
+    }
+
+    /// A person replaced this, and no engine can know. So it may come back.
+    pub fn excuse(&mut self, v: &Value) {
+        if let Some(made) = self.made.get_mut(v) {
+            made.excused = true;
+        }
+    }
+
+    /// No engine knows any more what a person replaced by this, or this by. So it may
+    /// come back, and a new executable bit can give way.
+    pub fn forget(&mut self, v: &Value) {
+        if let Some(made) = self.made.get_mut(v) {
+            made.excused |= made.replaced.is_some();
+            made.from_twin = false;
+        }
+    }
+
+    /// Whether a person replaced this, and it may come back all the same.
+    pub fn may_return(&self, v: &Value) -> bool {
+        let made = self.made.get(v);
+        made.is_some_and(|made| made.replaced.is_some() && made.excused)
     }
 
     /// Whether a person ever put `item` at `path`. The workload does so once
@@ -221,6 +284,11 @@ impl Ledger {
             && self.made.get(v).is_some_and(|made| {
                 made.replaced.is_none() && !made.excused && !self.twin_is_enough(v, made, holds)
             })
+    }
+
+    /// The same, for what a machine lacks only for a moment.
+    pub fn is_away(&self, v: &Value, holds: &BTreeSet<Value>) -> bool {
+        self.is_missing(v, holds) && !self.made[v].undone
     }
 
     /// How many things people made at `path` that are no folder.

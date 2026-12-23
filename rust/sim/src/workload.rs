@@ -11,6 +11,9 @@ use crate::ledger::Ledger;
 use crate::memdisk::{Item, Storage, Tree};
 use crate::rng::Rng;
 
+/// Longer than what an engine sends in one piece: the real one's are 128 KiB.
+const LONG: usize = 130_000;
+
 /// What a person did, for the counts.
 #[derive(Clone, Copy, Debug)]
 pub enum Did {
@@ -22,7 +25,7 @@ pub enum Did {
 }
 
 /// One act, drawn before it is done. Paths are relative to the synced folder.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Act {
     Write {
         path: String,
@@ -52,6 +55,12 @@ pub enum Act {
         path: String,
         target: PathBuf,
     },
+    /// Takes away the right to read a file.
+    Lock {
+        path: String,
+    },
+    /// Uses up what the system has for watching folders.
+    TakeWatches,
 }
 
 /// Two names differ by case only, on two machines or on one: a person and an
@@ -119,6 +128,16 @@ pub fn draw(rng: &mut Rng, at: &At<'_>, plan: &Plan, ledger: &Ledger) -> Option<
                 0 if !knows_bytes(ledger, &path, &[]) => content.clear(),
                 // Longer than any buffer that an engine reads a name into.
                 1 | 2 => content.resize(100 + rng.index(5_000), b'.'),
+                3 if plan.varied => content.resize(LONG + rng.index(LONG), b'.'),
+                4 | 5 if plan.varied => {
+                    // A copy of another file, or of this one as it is elsewhere.
+                    let Item::File { content: copy, .. } = &tree[&any(rng, is_file)?] else {
+                        return None;
+                    };
+                    if !knows_bytes(ledger, &path, copy) {
+                        content.clone_from(copy);
+                    }
+                }
                 _ => {}
             }
             Some(Act::Write {
@@ -151,10 +170,14 @@ pub fn draw(rng: &mut Rng, at: &At<'_>, plan: &Plan, ledger: &Ledger) -> Option<
             let new = !ledger.knows(&path, &Item::File { content, exec });
             new.then_some(Act::SetExecutable { path, exec })
         }
-        91..95 => (!tree.contains_key(&name)).then(|| Act::MakeSymlink {
-            path: name,
-            target: PathBuf::from(format!("to/{m}/{step}")),
-        }),
+        91..95 => {
+            let mut target = PathBuf::from(format!("to/{m}/{step}"));
+            if plan.varied && rng.chance(50) {
+                target = any(rng, |i| matches!(i, Item::Dir))?.into();
+            }
+            let new = !ledger.knows(&name, &Item::Symlink(target.clone()));
+            (new && !tree.contains_key(&name)).then_some(Act::MakeSymlink { path: name, target })
+        }
         _ if !plan.case_renames => None,
         _ => {
             if let Some(act) = agree_on_spelling(tree, home) {
@@ -221,6 +244,22 @@ fn spelled_as_in(tree: &Tree, path: &str) -> String {
 }
 
 impl Act {
+    /// For the trace of a run, without all the bytes of a file.
+    pub fn describe(&self) -> String {
+        match self {
+            Act::Write {
+                path,
+                content,
+                by_rename,
+            } => {
+                let hash = blake3::hash(content);
+                let len = content.len();
+                format!("writes {path}, {len} bytes, {hash}, by rename: {by_rename}")
+            }
+            act => format!("{act:?}"),
+        }
+    }
+
     /// Does it, if the disk lets a person do so.
     pub fn run(&self, storage: &Storage, folder: &Path) -> Option<Did> {
         self.try_run(storage, folder).ok()?;
@@ -229,7 +268,11 @@ impl Act {
             Act::Delete { .. } => Did::Delete,
             Act::Move { .. } => Did::Move,
             Act::CaseRename { .. } => Did::CaseRename,
-            Act::MakeDir { .. } | Act::SetExecutable { .. } | Act::MakeSymlink { .. } => Did::Other,
+            Act::MakeDir { .. }
+            | Act::SetExecutable { .. }
+            | Act::MakeSymlink { .. }
+            | Act::Lock { .. }
+            | Act::TakeWatches => Did::Other,
         })
     }
 
@@ -264,6 +307,11 @@ impl Act {
                 let mode = if *exec { 0o755 } else { 0o644 };
                 storage.user_set_mode(&folder.join(path), mode)
             }
+            Act::TakeWatches => {
+                storage.degrade_watches("no watches left");
+                Ok(())
+            }
+            Act::Lock { path } => storage.user_set_mode(&folder.join(path), 0),
             Act::MakeSymlink { path, target } => {
                 make_parent(path)?;
                 storage.user_symlink(target, &folder.join(path))

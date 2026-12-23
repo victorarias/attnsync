@@ -737,6 +737,28 @@ fn a_power_loss_leaves_a_moved_folder_under_one_name() {
     });
 }
 
+/// A power loss never keeps a later change and drops an earlier one. A person's rename
+/// stays, so what an engine did inside that folder before stays too.
+#[test]
+fn a_folder_that_a_person_renames_keeps_what_was_done_in_it() {
+    block_on(0, async {
+        let (storage, disk) = fresh(&StorageConfig::default());
+        for (path, content) in [("/f/d/e/a", "old"), ("/f/s/stage", "new")] {
+            let path = Path::new(path);
+            storage.user_write(path, content.as_bytes(), false).unwrap();
+        }
+        disk.swap(Path::new("/f/s/stage"), Path::new("/f/d/e/a"))
+            .await
+            .unwrap();
+        storage
+            .user_rename(Path::new("/f/d"), Path::new("/f/b"))
+            .unwrap();
+        crash(&storage, &disk, true).await;
+        assert_eq!(content(&storage, "b/e/a").as_deref(), Some(&b"new"[..]));
+        assert_eq!(content(&storage, "s/stage").as_deref(), Some(&b"old"[..]));
+    });
+}
+
 #[test]
 fn cross_dir_rename_and_swap_are_atomic_across_power_loss() {
     // 1. Cross-dir swap: syncing EITHER side commits BOTH sides atomically;

@@ -6,9 +6,11 @@
 //! difference that an engine's own write made is a false claim at once: an
 //! engine knows what it is about to do.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use attnsync_clock::Instant;
+use attnsync_kernel::fold_key;
 
 use crate::MachineId;
 use crate::clock::now;
@@ -18,6 +20,16 @@ use crate::memdisk::Tree;
 /// Tokio's timers count whole milliseconds, so a wait that ends within the
 /// present millisecond and one that rounds up from it are both over by then.
 pub const INSTANT: Duration = Duration::from_millis(2);
+
+/// How long an outpost may need to hear of a change at the home, which tells of it after
+/// a scan.
+const TOLD: Duration = Duration::from_secs(2);
+
+/// The same for what is gone. If that is many files, the home waits 20 s before it
+/// believes it, and begins again whenever more goes, or when it starts.
+const DELETE_TOLD: Duration = Duration::from_secs(22);
+
+const NEWS: &str = "the news of a person's edit had time to arrive";
 
 #[derive(Clone, Copy, Debug)]
 struct Change {
@@ -44,6 +56,8 @@ struct Seen {
 #[derive(Clone, Copy, Debug)]
 pub struct Silence {
     pub since: Instant,
+    /// When the home knows of it at the latest.
+    pub noticed_by: Instant,
     pub until: Option<Instant>,
 }
 
@@ -51,8 +65,10 @@ pub struct Silence {
 pub struct Rule {
     /// The longest a watcher takes to report a change.
     pub watch_lag: Duration,
-    /// How long an engine may take to notice that a link is silent.
-    pub silence_limit: Duration,
+    /// When the home's engine started.
+    pub home_up: Instant,
+    /// How long an engine takes to notice that its link is silent.
+    pub deadline: Duration,
 }
 
 impl Changes {
@@ -119,11 +135,54 @@ impl Changes {
                     && there.by_person
                     && there.at + rule.watch_lag + INSTANT >= s.since
                 {
-                    let limit = s.since + rule.silence_limit;
-                    excused_until =
-                        excused_until.max(s.until.map_or(limit, |u| u.min(limit)) + INSTANT);
+                    let over = s.until.map_or(s.noticed_by, |u| u.min(s.noticed_by));
+                    excused_until = excused_until.max(over + INSTANT);
                 }
-                (now() > excused_until).then_some("the news of a person's edit had time to arrive")
+                (now() > excused_until).then_some(NEWS)
             })
+    }
+
+    /// Why the claim of `outpost` that it has nothing left to do is false now, if it is.
+    /// It claims that only for what it has heard of. So what the home's engine did is
+    /// news to it too, like what a person did there.
+    pub fn false_idle(
+        &self,
+        home: MachineId,
+        outpost: MachineId,
+        silence: Option<Silence>,
+        rule: &Rule,
+    ) -> Option<&'static str> {
+        let (h, o) = (&self.machines[home], &self.machines[outpost]);
+        let last = h.last.values().map(|change| change.at).max();
+        // The home may have noticed a silence long before the outpost does.
+        let link_up = silence.map(|s| s.until.unwrap_or(s.since + rule.deadline));
+        let up = Some(rule.home_up).max(link_up);
+        let is_false = |path: &String| {
+            // The home may have changed it, or a folder that it is in, under another
+            // spelling.
+            let key = fold_key(path);
+            let leads_there = |other: &String| {
+                let rest = key.strip_prefix(&fold_key(other));
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            let mut names = BTreeSet::new();
+            let mut on_the_way = h.tree.keys().filter(|other| leads_there(other));
+            if !on_the_way.all(|name| names.insert(fold_key(name))) {
+                // The home has two spellings of a name. It tells nobody of either, and
+                // reports an error until a person has settled it.
+                return false;
+            }
+            let at_home = h.last.iter().filter(|(other, _)| leads_there(other));
+            let changed = at_home.map(|(_, change)| change.at).max();
+            let told = changed.and_then(|at| match h.tree.contains_key(path) {
+                true => Some(up.max(Some(at))? + TOLD),
+                false => Some(up.max(last)? + DELETE_TOLD),
+            });
+            let own = o.last.get(path).map(|c| c.at + rule.watch_lag + INSTANT);
+            own.max(told).is_some_and(|until| now() > until)
+        };
+        let mut paths = h.tree.keys().chain(o.tree.keys());
+        let is_wrong = paths.any(|path| h.tree.get(path) != o.tree.get(path) && is_false(path));
+        is_wrong.then_some(NEWS)
     }
 }

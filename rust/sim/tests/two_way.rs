@@ -28,6 +28,7 @@ fn plan() -> Plan {
         // The small engine keeps what it knows in memory.
         crashes: false,
         silence: Some(SILENCE_LIMIT),
+        sleeps: true,
         // Whoever cannot hear of a cut takes the silence limit to notice it, and
         // nothing else takes long: 63 s at most in 12,000 runs.
         converge_within: 2 * SILENCE_LIMIT,
@@ -64,6 +65,8 @@ fn quiet_plan() -> Plan {
 fn plan_with_case_renames() -> Plan {
     Plan {
         case_renames: true,
+        // Its corpus is older than sleeps, and a seed draws something else with them.
+        sleeps: false,
         ..plan()
     }
 }
@@ -166,6 +169,13 @@ fn catches_a_deleted_file_that_comes_back() {
 #[test]
 fn catches_a_delete_of_a_file_that_the_outpost_never_saw() {
     caught::<DELETES_UNSEEN>(Kind::GaveWay);
+}
+
+/// The connection was silent already when the home fell asleep, and nobody but
+/// the wall clock knows for how long.
+#[test]
+fn catches_a_claim_of_a_home_that_has_just_woken() {
+    caught::<FORGETS_ITS_SLEEP>(Kind::FalseInSync);
 }
 
 /// Two folders that nobody edits stay equal, so only the connection tells.

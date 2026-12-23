@@ -190,6 +190,9 @@ struct State {
     refuse_watches: Option<String>,
     /// Told of every change, in the instant it happens.
     listener: Option<Arc<Notify>>,
+    /// How often something changed in this folder, but not in the one inside it.
+    counted: Option<(PathBuf, PathBuf)>,
+    changes: u64,
     trace: Fnv,
     fired: Fired,
     init_seq: u64,
@@ -203,6 +206,8 @@ pub struct Fired {
     pub losses: u64,
     pub torn: u64,
     pub failed_writes: u64,
+    /// Those of them that would have deleted a file.
+    pub failed_deletes: u64,
 }
 
 struct Armed {
@@ -748,6 +753,12 @@ impl State {
         if let Some(listener) = &self.listener {
             listener.notify_one();
         }
+        if let Some((folder, not)) = &self.counted
+            && path.starts_with(folder)
+            && !path.starts_with(not)
+        {
+            self.changes += 1;
+        }
         let Ok((fs, comps)) = self.route(path) else {
             return;
         };
@@ -804,6 +815,7 @@ impl State {
     fn die(&mut self, lose_unsynced: bool) {
         self.death = Some(Death { lose_unsynced });
         self.life.end();
+        self.changes += 1;
         if lose_unsynced {
             for fs in &mut self.fss {
                 fs.lose_unsynced();
@@ -828,6 +840,9 @@ impl State {
         }
         let kind = armed.fault.kind;
         self.fault = None;
+        if let Some(listener) = &self.listener {
+            listener.notify_one();
+        }
         match kind {
             FaultKind::Fail => self.fired.failed_writes += 1,
             FaultKind::CrashBefore { lose_unsynced } | FaultKind::CrashAfter { lose_unsynced } => {
@@ -1236,6 +1251,21 @@ impl State {
         Ok(())
     }
 
+    /// Makes durable the names in the folder at `path` and in all folders below it.
+    fn sync_folders_from(&mut self, path: &Path) -> io::Result<()> {
+        if self.lstat(path)?.file_type != FileType::Dir {
+            return Ok(());
+        }
+        self.sync_dir(path)?;
+        let (fs, ino) = self.resolve(path)?;
+        let names: Vec<String> = (self.fss[fs].entries(ino)?.values())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names
+            .iter()
+            .try_for_each(|name| self.sync_folders_from(&path.join(name)))
+    }
+
     fn sync_dir(&mut self, path: &Path) -> io::Result<()> {
         let (fs, ino) = self.resolve(path)?;
         let f = &mut self.fss[fs];
@@ -1334,6 +1364,7 @@ impl State {
         match self.fault_for(path) {
             None => f(self, None),
             Some(FaultKind::Fail) => {
+                self.fired.failed_deletes += u64::from(op == "unlink");
                 on_fail(self);
                 Err(io::Error::other(format!(
                     "simulated write failure: {op} {}",
@@ -1392,6 +1423,8 @@ impl Storage {
             swap_supported: cfg.swap_supported,
             refuse_watches: None,
             listener: None,
+            counted: None,
+            changes: 0,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -1504,9 +1537,17 @@ impl Storage {
         }
     }
 
-    /// Tells `listener` of every change from now on.
-    pub(crate) fn tell(&self, listener: Arc<Notify>) {
-        self.lock().listener = Some(listener);
+    /// Tells `listener` of every change from now on, and counts those in `folder` that
+    /// are not in `not`.
+    pub(crate) fn tell(&self, listener: Arc<Notify>, folder: PathBuf, not: PathBuf) {
+        let mut st = self.lock();
+        st.listener = Some(listener);
+        st.counted = Some((folder, not));
+    }
+
+    /// Two equal numbers mean that the folder is as it was.
+    pub(crate) fn changes(&self) -> u64 {
+        self.lock().changes
     }
 
     /// While set, no watch can start, as past Linux's `max_user_instances`.
@@ -1607,7 +1648,9 @@ impl Storage {
             st.rename_noreplace(from, to)?;
         }
         st.persist_entry(from)?;
-        st.persist_entry(to)
+        st.persist_entry(to)?;
+        // A loss that keeps this rename also keeps what was done in the folder before.
+        st.sync_folders_from(to)
     }
 
     /// A person makes a symlink. Durable at once.
@@ -1693,10 +1736,47 @@ impl Storage {
 
     /// What a folder holds now, skipping the named entries at its top.
     pub fn tree(&self, root: &Path, skip: &[&str]) -> Tree {
-        let st = self.lock();
         let mut tree = Tree::new();
+        self.walk(root, skip, |path, inode| {
+            let item = match &inode.body {
+                Body::File { data, .. } => Item::File {
+                    content: data.clone(),
+                    exec: inode.attr.exec(),
+                },
+                Body::Dir { .. } => Item::Dir,
+                Body::Symlink(t) => Item::Symlink(t.clone()),
+            };
+            tree.insert(path, item);
+        });
+        tree
+    }
+
+    /// Whether a power loss now would take something from the files in a folder.
+    pub fn has_unsynced(&self, root: &Path) -> bool {
+        let mut unsynced = false;
+        self.walk(root, &[], |_, inode| {
+            if let Body::File { data, durable } = &inode.body {
+                unsynced |= data != durable;
+            }
+        });
+        unsynced
+    }
+
+    /// When each file in a folder was changed.
+    pub fn times(&self, root: &Path) -> BTreeMap<String, SystemTime> {
+        let mut times = BTreeMap::new();
+        self.walk(root, &[], |path, inode| {
+            if matches!(inode.body, Body::File { .. }) {
+                times.insert(path, inode.attr.mtime);
+            }
+        });
+        times
+    }
+
+    fn walk(&self, root: &Path, skip: &[&str], mut visit: impl FnMut(String, &Inode)) {
+        let st = self.lock();
         let Ok((fs, ino)) = st.resolve(root) else {
-            return tree;
+            return;
         };
         let f = &st.fss[fs];
         let mut stack = vec![(String::new(), ino)];
@@ -1714,21 +1794,12 @@ impl Storage {
                     format!("{prefix}/{name}")
                 };
                 let inode = f.inode(*child);
-                let item = match &inode.body {
-                    Body::File { data, .. } => Item::File {
-                        content: data.clone(),
-                        exec: inode.attr.exec(),
-                    },
-                    Body::Dir { .. } => {
-                        stack.push((rel.clone(), *child));
-                        Item::Dir
-                    }
-                    Body::Symlink(t) => Item::Symlink(t.clone()),
-                };
-                tree.insert(rel, item);
+                if matches!(inode.body, Body::Dir { .. }) {
+                    stack.push((rel.clone(), *child));
+                }
+                visit(rel, inode);
             }
         }
-        tree
     }
 }
 
@@ -2207,6 +2278,11 @@ impl State {
             ..
         } = self.fss[fs].inode_mut(ino);
         if let Body::File { data, durable } = body {
+            if writeback_lost.is_empty() {
+                durable.clone_from(data);
+                *durable_attr = *attr;
+                return Ok(());
+            }
             let old = std::mem::take(durable);
             *durable = data
                 .iter()

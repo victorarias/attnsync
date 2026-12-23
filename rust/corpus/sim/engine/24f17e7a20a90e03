@@ -1,0 +1,2 @@
+The judge of empty names was too strict. Someone gave a folder and the file in it a new
+spelling while the home read the folder, so the home needed a second scan to see it.

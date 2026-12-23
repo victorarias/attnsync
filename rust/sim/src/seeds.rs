@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::driver::{Outcome, Plan, System, run};
+use crate::driver::{Outcome, Plan, Stats, System, run};
 use crate::rng::{Fnv, Rng};
 
 /// Replay one seed: `ATTNSYNC_SIM_SEED=0x…`.
@@ -107,12 +107,33 @@ pub fn for_each_seed(corpus: &str, fixed: u64, case: impl Fn(u64)) {
 }
 
 /// Runs the seeds of [`seeds`] and panics at the first that fails, with the
-/// line that replays it.
-pub fn check<S: System>(corpus: &str, plan: &Plan, fixed: u64) {
-    for seed in seeds(fixed) {
+/// line that replays it. Returns what the runs did.
+pub fn check<S: System>(corpus: &str, plan: &Plan, fixed: u64) -> Stats {
+    check_all::<S>(corpus, plan, seeds(fixed))
+}
+
+/// [`check`] with these seeds. Prints how many there were: a test whose runs take long
+/// may take only some of the seeds that somebody asked for.
+pub fn check_all<S: System>(
+    corpus: &str,
+    plan: &Plan,
+    seeds: impl IntoIterator<Item = u64>,
+) -> Stats {
+    let (mut all, mut runs) = (Stats::default(), 0);
+    for seed in seeds {
         let out = run::<S>(seed, plan);
         assert!(!out.failed(), "{}", report(&out, corpus));
+        all += out.stats;
+        runs += 1;
     }
+    println!("{runs} runs: {all:?}");
+    all
+}
+
+/// Whether fresh seeds are asked for, as in CI. The land gate runs only some of what
+/// takes long.
+pub fn is_thorough() -> bool {
+    std::env::var(SEED_BASE).is_ok()
 }
 
 /// Runs every seed in the corpus. A seed stays there for good.

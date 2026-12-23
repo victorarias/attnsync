@@ -1,0 +1,2 @@
+The judge of leftovers was wrong. The disk had refused to delete that part of a file,
+and an engine tries again only when it opens the folder.

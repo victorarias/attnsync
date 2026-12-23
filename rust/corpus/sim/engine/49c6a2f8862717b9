@@ -1,0 +1,3 @@
+The simulated disk was wrong. A person renamed a folder in which an engine had just
+swapped a file, and a power loss kept the rename and undid the older swap. A real disk
+keeps the order. Fixed in sim/src/memdisk.rs.

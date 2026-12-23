@@ -1,0 +1,2 @@
+The judge of what an outpost says was wrong. The home waits 20 s before it believes
+that many files are gone, and begins again with each further delete.

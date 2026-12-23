@@ -44,12 +44,13 @@ mod link;
 mod memdisk;
 mod rng;
 mod seeds;
+mod tables;
 mod workload;
 
 pub use clock::SimClock;
 pub use driver::{
-    ENGINE_DIR, FOLDER, Failure, HOME, Kind, Machine, MachineId, Outcome, Plan, Stats, System,
-    block_on, run,
+    ENGINE_DIR, FOLDER, Failure, HOME, Kind, Machine, MachineId, Outcome, Plan, Stats, Step,
+    System, TRASH, Table, block_on, play, run,
 };
 pub use life::Life;
 pub use link::{Conn, SimLink, SimRead, SimWrite, connect};
@@ -57,4 +58,6 @@ pub use memdisk::{
     Death, Fault, FaultKind, Fired, Item, MemDisk, MemFile, MemWatch, Storage, StorageConfig, Tree,
 };
 pub use rng::{Fnv, Rng};
-pub use seeds::{check, check_corpus, corpus_seeds, for_each_seed, seeds};
+pub use seeds::{check, check_all, check_corpus, corpus_seeds, for_each_seed, is_thorough, seeds};
+pub use tables::Tables;
+pub use workload::Act;

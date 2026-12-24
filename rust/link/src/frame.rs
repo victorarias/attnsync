@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 /// on the stream needs a new version: machines are updated one after the other,
 /// and an older one would read a newer frame as something else. The kernel's
 /// `Kind`, `Hash` and `RelPath` are in frames too. A test holds the bytes of each
-/// kind of frame.
+/// kind of frame. Version 1 can still change until the first release: no machine
+/// that anybody uses speaks it yet.
 pub(crate) const PREAMBLE: [u8; 10] = *b"attnsync\x00\x01";
 
 /// A tripwire for a broken peer. The largest frames are a piece of a file

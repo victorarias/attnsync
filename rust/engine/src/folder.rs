@@ -515,7 +515,10 @@ fn unnoticed(status: &FolderStatus) -> Option<AuditError> {
     };
     unnoticed.as_ref().map(|found| AuditError {
         found_at: found.found_at,
-        what: AuditFound::Unnoticed(found.paths.iter().map(rel_path).collect()),
+        what: AuditFound::Unnoticed {
+            count: found.count,
+            paths: found.paths.iter().map(rel_path).collect(),
+        },
     })
 }
 

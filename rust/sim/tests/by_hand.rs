@@ -947,6 +947,21 @@ fn an_outpost_that_has_something_else_says_so() {
         assert_eq!(outpost.asks(port, 1, nothing).await, None);
         assert!(outpost.hears(idle).await);
         assert_eq!(outpost.shows(), (false, true));
+        // A person saves a note while the question is on its way.
+        let note = Path::new("/notes/note.md");
+        let written = outpost.storage.user_write(note, b"a note", true);
+        written.expect("a person can write");
+        let is_offer = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Offer { .. }));
+        assert!(outpost.hears(is_offer).await);
+        let digest = nothing;
+        let audit = Msg::Audit { counter: 2, digest };
+        outpost.say(&[Frame::Folder(port, audit)]).await;
+        let is_result = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::AuditResult { .. }));
+        assert!(
+            !outpost.hears(is_result).await,
+            "it still has something to do"
+        );
+        assert_eq!(outpost.shows(), (false, false));
         outpost.stop().await;
     });
 }

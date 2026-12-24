@@ -722,6 +722,8 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
         let cfg = StorageConfig {
             // Its events are years away.
             watch_lag_us: 1 << 50,
+            // The time below is the engine's, not the disk's.
+            max_latency_us: 0,
             ..StorageConfig::default()
         };
         let m = Machine::new(&cfg, 9);
@@ -731,7 +733,7 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
             .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
             .await
             .unwrap();
-        m.write("a.md", b"missed");
+        (0..150).for_each(|n| m.write(&format!("{n}.md"), b"missed"));
         let written = m.clock.instant();
         let now = status
             .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 2, .. }))
@@ -743,8 +745,25 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
         let FolderStatus::Running { unnoticed, .. } = now else {
             panic!("the folder has stopped");
         };
-        assert_eq!(unnoticed.expect("an audit error").paths, [path("a.md")]);
+        let found = unnoticed.expect("an audit error");
+        assert_eq!((found.count, found.paths.len()), (150, 100));
         assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        // The watcher fails, so the next hourly scan is no audit. It ends the error all the same.
+        m.st.refuse_watches(Some("no watches left"));
+        m.st.degrade_watches("no watches left");
+        m.sleep(Duration::from_secs(3_606)).await;
+        let status = folder.status().borrow().clone();
+        assert!(
+            matches!(
+                status,
+                FolderStatus::Running {
+                    unnoticed: None,
+                    watch_degraded: Some(_),
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
         folder.close().await.unwrap();
         m.all_tasks_end().await;
     });
@@ -2128,6 +2147,44 @@ fn an_ignored_name_does_not_refuse_one_that_differs_only_by_case() {
     });
 }
 
+/// A rule means the same however the é in it and in a name is written. An ignored file is
+/// not renamed, and no audit names it.
+#[test]
+fn an_ignored_name_can_be_written_in_two_ways() {
+    for (rule, name) in [
+        ("caf\u{e9}*", "cafe\u{301}.md"),
+        ("cafe\u{301}*", "caf\u{e9}.md"),
+    ] {
+        block_on(1, async {
+            let m = Machine::new(&StorageConfig::default(), 1);
+            let mut cfg = m.config(FOLDER);
+            cfg.ignores = IgnoreList::new(vec![IgnoreRule::new(rule, false)]);
+            let (clock, cancel) = (m.clock.clone(), m.cancel.clone());
+            let folder = LocalFolder::open(m.st.disk(), clock, cfg, &m.tracker, cancel)
+                .await
+                .unwrap();
+            folder.wait_scan_current().await.unwrap();
+            m.write(name, b"left out");
+            m.sleep(Duration::from_secs(3_700)).await;
+            assert_eq!(m.tree().keys().collect::<Vec<_>>(), [name]);
+            assert!(table(&folder).await.unwrap().is_empty());
+            let status = folder.status().borrow().clone();
+            assert!(
+                matches!(
+                    status,
+                    FolderStatus::Running {
+                        unnoticed: None,
+                        ..
+                    }
+                ),
+                "{status:?}"
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
 /// The new folder gets the inode of the old one, and the watcher loses the
 /// event that says so. The id still tells them apart.
 #[test]
@@ -3379,5 +3436,3 @@ fn a_file_with_the_name_of_a_folder_just_moved_ends_the_folder() {
         m.all_tasks_end().await;
     });
 }
-
-

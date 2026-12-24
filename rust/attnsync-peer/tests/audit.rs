@@ -128,13 +128,10 @@ fn a_failed_audit_is_told_once() {
     let told: Vec<_> = (lines.iter())
         .filter(|l| l["kind"] == "audit_failed")
         .collect();
-    let once = json!({"kind": "audit_failed", "folder": "notes", "what": "differs", "paths": []});
+    let once = json!({"kind": "audit_failed", "folder": "notes", "what": "differs"});
     assert_eq!(told, [&once]);
     let snapshot = lines.iter().find(|l| l["id"] == 2).unwrap();
     let snapshot = &snapshot["snapshot"];
-    assert_eq!(
-        snapshot["audits"],
-        json!([{"what": "differs", "paths": []}])
-    );
+    assert_eq!(snapshot["audits"], json!([{"what": "differs"}]));
     assert_ne!(snapshot["state"], "idle");
 }

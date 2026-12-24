@@ -142,8 +142,13 @@ pub enum FolderStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unnoticed {
     pub found_at: SystemTime,
+    pub count: usize,
+    /// The first [`NAMED`] of them.
     pub paths: Vec<NfcPath>,
 }
+
+/// A person starts with the first few. A watcher that hears nothing can miss every file.
+const NAMED: usize = 100;
 
 #[derive(Debug)]
 pub enum FolderError {
@@ -1268,6 +1273,11 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let mut is_audit = false;
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
+            // This scan says it again if it finds more.
+            self.status.send_if_modified(|status| match status {
+                FolderStatus::Running { unnoticed, .. } => unnoticed.take().is_some(),
+                FolderStatus::Stopped { .. } => false,
+            });
             // Otherwise the watcher is new, or has said that it may have lost something.
             is_audit = !self.changed.all && self.root.is_some() && self.degraded().is_none();
             self.changed.all = true;
@@ -1421,8 +1431,14 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             unreadable_paths.retain(|p| !scanned.covers(p.as_str()));
             unreadable_paths.extend(report.unreadable_paths);
             *watch_degraded = degraded;
-            if let Some(paths) = audited {
-                *unnoticed = (!paths.is_empty()).then_some(Unnoticed { found_at, paths });
+            if let Some(mut paths) = audited.filter(|paths| !paths.is_empty()) {
+                let count = paths.len();
+                paths.truncate(NAMED);
+                *unnoticed = Some(Unnoticed {
+                    found_at,
+                    count,
+                    paths,
+                });
             }
             now_current = Some(ScanCurrent {
                 counter: *counter,
@@ -1586,9 +1602,3 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         not_current(&self.status);
     }
 }
-
-
-
-
-
-

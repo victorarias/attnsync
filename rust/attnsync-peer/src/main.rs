@@ -158,11 +158,11 @@ fn tell_audits(
 
 fn audit_line(error: &AuditError) -> Value {
     match &error.what {
-        AuditFound::Unnoticed(paths) => {
+        AuditFound::Unnoticed { count, paths } => {
             let paths: Vec<&str> = paths.iter().map(RelPath::as_str).collect();
-            json!({"what": "unnoticed", "paths": paths})
+            json!({"what": "unnoticed", "count": count, "paths": paths})
         }
-        AuditFound::Differs => json!({"what": "differs", "paths": []}),
+        AuditFound::Differs => json!({"what": "differs"}),
     }
 }
 

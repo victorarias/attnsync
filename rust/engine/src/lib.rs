@@ -103,7 +103,8 @@ pub struct AuditError {
 pub enum AuditFound {
     /// These were not what the table here said, and the system had not told the engine
     /// that they had changed. They sync now, because a person may have changed them.
-    Unnoticed(Vec<RelPath>),
+    /// `paths` are the first 100 of `count`.
+    Unnoticed { count: usize, paths: Vec<RelPath> },
     /// This machine and the peer both had nothing left to do, and do not have the same.
     /// The folder is not in sync while this stands. Nothing is repaired.
     Differs,

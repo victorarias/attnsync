@@ -960,12 +960,9 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
                 .doing
                 .borrow()
                 .status(&call.open.folder.status().borrow());
-            let (Status::Idle { at }, Some((own, _))) = (status, &self.compared) else {
+            let (Status::Idle { .. }, Some((own, _))) = (status, &self.compared) else {
                 return;
             };
-            if at != counter {
-                return;
-            }
             let rows = own.rows.iter().filter(|(path, _)| self.both_sync(path));
             Some(digest(rows.map(|(path, row)| (path, &row.kind))) == at_home)
         };

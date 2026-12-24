@@ -43,7 +43,6 @@ impl IgnoreRule {
 /// allocations on the hot scan path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompiledSeg {
-    raw: String,
     nfc: String,
     folded: String,
 }
@@ -51,7 +50,6 @@ struct CompiledSeg {
 impl CompiledSeg {
     fn new(seg: &str) -> Self {
         Self {
-            raw: seg.to_owned(),
             nfc: if seg.is_ascii() {
                 seg.to_owned()
             } else {
@@ -62,10 +60,9 @@ impl CompiledSeg {
     }
 
     fn for_fs(&self, beh: FsBehavior) -> &str {
-        match (beh.case_sensitive, beh.normalization_sensitive) {
-            (true, true) => &self.raw,
-            (true, false) => &self.nfc,
-            (false, _) => &self.folded,
+        match beh.case_sensitive {
+            true => &self.nfc,
+            false => &self.folded,
         }
     }
 }
@@ -243,16 +240,15 @@ impl IgnoreList {
 /// case and Unicode-normalization sensitivity, sharing `attnsync_kernel::fold_key`
 /// for case-insensitive matching with a zero-allocation ASCII lowercase fast path.
 fn fold_for_fs(s: &str, beh: FsBehavior) -> Cow<'_, str> {
-    match (beh.case_sensitive, beh.normalization_sensitive) {
-        (true, true) => Cow::Borrowed(s),
-        (true, false) => {
+    match beh.case_sensitive {
+        true => {
             if s.is_ascii() {
                 Cow::Borrowed(s)
             } else {
                 Cow::Owned(s.nfc().collect())
             }
         }
-        (false, _) => {
+        false => {
             if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Borrowed(s)
             } else {

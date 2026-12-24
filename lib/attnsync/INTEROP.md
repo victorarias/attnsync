@@ -180,8 +180,8 @@ peer> {"cmd":"connect","id":9,"kind":"reply"}
 | fd 3 | Optional. If it is no socket, the peer waits for `connect`. |
 | `event` | Always `StateChanged` with an empty `folder` and no `time`: something in a snapshot may have changed. |
 | `conn_ended` | `error` is always there and says how the stream ended. |
-| `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `error`, `errors` and `audits`. `idle` on the home means that both sides are in sync. `audits` lists what the last audits found, as `{"what", "paths"}`. |
-| `audit_failed` | A kind of line that only this peer has, with `folder`, `what` and `paths`. It comes once for each new entry in `audits`. `what` is `unnoticed` (`paths` had changed and the system had not said so, and they sync now) or `differs` (both sides had nothing left to do and do not have the same, and nothing is repaired). |
+| `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `error`, `errors` and `audits`. `idle` on the home means that both sides are in sync. `audits` lists what the last audits found, as `{"what", "count", "paths"}`. |
+| `audit_failed` | A kind of line that only this peer has, with `folder` and `what`. It comes once for each new entry in `audits`. `what` is `unnoticed` (`count` entries had changed and the system had not said so, `paths` names the first 100, and they sync now) or `differs` (both sides had nothing left to do and do not have the same, and nothing is repaired). |
 
 It has two more commands:
 

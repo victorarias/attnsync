@@ -1,0 +1,3 @@
+A person saved a file at the home, and 21 ms later the engine swapped an edit from
+elsewhere in over it, as it may. The home was being stopped just then, so the judge
+looked only after 42 ms and took it for an engine that had known of the save.

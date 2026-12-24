@@ -1,0 +1,3 @@
+A person saved a file and moved its folder away 11 ms later. In between the engine had
+swapped a new version in, so it still had the person's in its hands. It left that as a
+conflict copy in the folder above, on every machine. The ledger did not look there.

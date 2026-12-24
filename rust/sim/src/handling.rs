@@ -53,6 +53,11 @@ pub struct Handling {
     swapped_in: Vec<BTreeMap<Value, SwappedIn>>,
     /// On each machine, when a person last changed each name.
     touched: Vec<BTreeMap<String, Instant>>,
+    /// On each machine, when a person last gave each name another spelling.
+    respelled: Vec<BTreeMap<String, Instant>>,
+    /// On each machine that is stopping, since when. Nobody looks at it until it has
+    /// stopped, so what is new then can have come at any time since.
+    stopping: Vec<Option<Instant>>,
     /// On each machine, until when a write that failed may hold its engine up.
     held_up: Vec<Option<Instant>>,
     /// On each machine, the names that an engine emptied while the home has something
@@ -115,6 +120,8 @@ impl Handling {
             swapped_out: vec![BTreeSet::new(); machines],
             swapped_in: vec![BTreeMap::new(); machines],
             touched: vec![BTreeMap::new(); machines],
+            respelled: vec![BTreeMap::new(); machines],
+            stopping: vec![None; machines],
             held_up: vec![None; machines],
             freed: vec![BTreeMap::new(); machines],
             connected: vec![None; machines],
@@ -139,6 +146,7 @@ impl Handling {
         ledger: &Ledger,
     ) -> Option<(Kind, String)> {
         let (had, holds) = (values(before), values(after));
+        let came = self.stopping[m].unwrap_or_else(now);
         for v in had.difference(&holds) {
             if by_person {
                 self.taken[m].remove(v);
@@ -157,7 +165,7 @@ impl Handling {
                     continue;
                 }
                 let is_new =
-                    |(p, at): (&String, &Instant)| now() <= *at + LOOKED && are_related(p, path);
+                    |(p, at): (&String, &Instant)| came <= *at + LOOKED && are_related(p, path);
                 if self.touched[m].iter().any(is_new) {
                     let swapped_in = SwappedIn {
                         at: now(),
@@ -187,7 +195,8 @@ impl Handling {
                         let at_home = self.at_home.get(&key);
                         at_home.is_some_and(|since| since <= here)
                     });
-                if copy.is_some() || home_had_it {
+                let stops_halfway = copy.is_some() && self.was_respelled(m, &key, now());
+                if (copy.is_some() || home_had_it) && !stops_halfway {
                     let copy = copy.map(|(path, _)| path.clone());
                     self.freed[m].insert(path.clone(), (now(), copy));
                 }
@@ -210,10 +219,21 @@ impl Handling {
                     self.touched[m].insert(path.clone(), now());
                 }
             }
+            for path in after.keys() {
+                if !before.contains_key(path) && is_there(before, path) {
+                    self.respelled[m].insert(fold_key(path), now());
+                }
+            }
             // Whoever changes the copy at once stops the engine halfway. It looks again
-            // before it goes on.
+            // before it goes on. So does a new spelling of the name or of a folder above.
             let is_untouched = |copy: &String| before.get(copy) == after.get(copy);
-            self.freed[m].retain(|_, (_, copy)| copy.as_ref().is_none_or(is_untouched));
+            let mut freed = std::mem::take(&mut self.freed[m]);
+            freed.retain(|path, (at, copy)| {
+                copy.as_ref().is_none_or(|copy| {
+                    is_untouched(copy) && !self.was_respelled(m, &fold_key(path), *at)
+                })
+            });
+            self.freed[m] = freed;
         }
         let there: BTreeSet<String> = after.keys().map(|path| fold_key(path)).collect();
         self.held[m].retain(|key, _| there.contains(key));
@@ -252,7 +272,7 @@ impl Handling {
             let had_copies = &values(before) - &under_their_names(before);
             let copied = holds.iter().find(|v| {
                 // What counts is when the engine took it, not when the copy came.
-                let took = self.away[m].get(*v).copied().unwrap_or_else(now);
+                let took = self.away[m].get(*v).copied().unwrap_or(came);
                 let old = self.named.get(*v).is_some_and(|at| took > *at + LOOKED);
                 let is_copy = !named.contains(*v);
                 old && is_copy
@@ -274,6 +294,18 @@ impl Handling {
             self.named.entry(v).or_insert_with(now);
         }
         gave_way
+    }
+
+    /// Whether a person gave `name` or a folder above it another spelling on machine `m`, so
+    /// close to `freed`, when its engine made a conflict copy, that the engine did not know.
+    /// It has to compare again then, before it puts something else there. For that an
+    /// outpost needs its connection, and the home needs none.
+    fn was_respelled(&self, m: MachineId, name: &str, freed: Instant) -> bool {
+        m != HOME
+            && self.respelled[m].iter().any(|(respelled, at)| {
+                let is_close = freed <= *at + LOOKED && *at <= freed + LOOKED;
+                is_close && name.starts_with(respelled.as_str()) && are_related(respelled, name)
+            })
     }
 
     /// What a person who changes machine `m` from `before` to `after` replaces, and no
@@ -321,6 +353,15 @@ impl Handling {
             let named = under_their_names(tree);
             self.named.retain(|v, _| named.contains(v));
         }
+    }
+
+    /// Machine `m` is told to stop. [`Self::stopped`] once that is looked at.
+    pub fn stops(&mut self, m: MachineId) {
+        self.stopping[m] = Some(now());
+    }
+
+    pub fn stopped(&mut self, m: MachineId) {
+        self.stopping[m] = None;
     }
 
     pub fn connects(&mut self, m: MachineId) {

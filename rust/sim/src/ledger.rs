@@ -52,6 +52,16 @@ pub struct Ledger {
     was_forgotten: bool,
     /// What became such a copy, once all agreed again.
     doubled: BTreeSet<Value>,
+    /// The conflict copies that an engine left in a folder above that of the file.
+    left_above: BTreeMap<Value, LeftAbove>,
+}
+
+#[derive(Clone, Debug)]
+struct LeftAbove {
+    /// What it is a copy of.
+    of: Value,
+    /// A person saw and replaced it.
+    replaced: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +196,9 @@ impl Ledger {
             if let Some(made) = self.made.get_mut(gone) {
                 made.replaced.get_or_insert((step, m));
             }
+            if let Some(copy) = self.left_above.get_mut(gone) {
+                copy.replaced = true;
+            }
         }
         for new in after.difference(&before) {
             let made = Made {
@@ -202,6 +215,42 @@ impl Ledger {
             let undone = before.is_none_or(|before| before.replaced.is_some());
             assert!(undone, "the workload made one content twice");
         }
+    }
+
+    /// An engine changed a machine from `before` to `after`. If the folder of a file goes
+    /// while the engine has the file in its hands, it leaves it as a conflict copy in the
+    /// next folder above that is still there. Whoever has that copy lacks nothing.
+    pub fn engine(&mut self, before: &Tree, after: &Tree) {
+        let there = folders(after);
+        for (path, item) in after {
+            let copy = value(path, item);
+            let is_copy = *item != Item::Dir && fold_key(path) != copy.0;
+            if before.contains_key(path) || !is_copy || self.made.contains_key(&copy) {
+                continue;
+            }
+            let (above, name) = copy.0.rsplit_once('/').unwrap_or(("", &copy.0));
+            let was_below = |(v, made): &(&Value, &Made)| {
+                let folder = v.0.rsplit_once('/').filter(|(_, n)| *n == name);
+                let is_gone = |(folder, _): (&str, &str)| {
+                    let is_below = above.is_empty() || folder.starts_with(&format!("{above}/"));
+                    is_below && !there.contains(folder)
+                };
+                v.1 == *item && made.replaced.is_none() && folder.is_some_and(is_gone)
+            };
+            if let Some((of, _)) = self.made.iter().find(was_below) {
+                self.left_above.entry(copy).or_insert_with(|| LeftAbove {
+                    of: of.clone(),
+                    replaced: false,
+                });
+            }
+        }
+    }
+
+    /// Whether `v` is in a folder above instead, or a person saw and replaced it there.
+    fn is_above(&self, v: &Value, holds: &BTreeSet<Value>) -> bool {
+        self.left_above
+            .iter()
+            .any(|(copy, above)| above.of == *v && (above.replaced || holds.contains(copy)))
     }
 
     /// The times of the files on a machine that a person changed from `before` to
@@ -317,7 +366,10 @@ impl Ledger {
     pub fn is_missing(&self, v: &Value, holds: &BTreeSet<Value>) -> bool {
         !holds.contains(v)
             && self.made.get(v).is_some_and(|made| {
-                made.replaced.is_none() && !made.excused && !self.twin_is_enough(v, made, holds)
+                made.replaced.is_none()
+                    && !made.excused
+                    && !self.twin_is_enough(v, made, holds)
+                    && !self.is_above(v, holds)
             })
     }
 
@@ -410,7 +462,11 @@ impl Ledger {
                 .unknown
                 .push(format!("machine {m} holds the folder {path}"));
         }
-        for (path, item) in holds.iter().filter(|v| !self.made.contains_key(*v)) {
+        let is_known = |v: &Value| {
+            let is_above = self.left_above.get(v).is_some_and(|copy| !copy.replaced);
+            is_above || self.made.contains_key(v)
+        };
+        for (path, item) in holds.iter().filter(|v| !is_known(v)) {
             found
                 .unknown
                 .push(format!("machine {m} holds {path} ({})", item.describe()));

@@ -986,10 +986,12 @@ impl<'p, S: System> Sim<'p, S> {
     }
 
     async fn stop_machine(&mut self, m: MachineId) {
+        self.handling.stops(m);
         if let Some(r) = self.slots[m].running.take() {
             self.stop(m, r.tracker, r.ctx, "it was told to stop").await;
         }
         self.check_handling(m);
+        self.handling.stopped(m);
     }
 
     async fn ignore(&mut self, m: MachineId, name: &str) {
@@ -1393,6 +1395,7 @@ impl<'p, S: System> Sim<'p, S> {
             let before = self.changes.tree(m);
             if self.plan.everyone && tree != *before {
                 self.history.saw(m, before, &tree);
+                self.ledger.engine(before, &tree);
                 let found = self.handling.saw(m, before, &tree, false, &self.ledger);
                 if let Some((kind, detail)) = found {
                     self.fail(kind, detail);

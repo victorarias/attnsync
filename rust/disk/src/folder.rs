@@ -1268,11 +1268,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let mut is_audit = false;
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
-            // Otherwise the watcher has already said that it may have lost something.
-            is_audit = !self.changed.all
-                && self.root.is_some()
-                && self.root == self.watched_root
-                && self.degraded().is_none();
+            // Otherwise the watcher is new, or has said that it may have lost something.
+            is_audit = !self.changed.all && self.root.is_some() && self.degraded().is_none();
             self.changed.all = true;
             self.prune_trash().await;
             if self.degraded().is_some() {
@@ -1589,3 +1586,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         not_current(&self.status);
     }
 }
+
+
+
+
+
+

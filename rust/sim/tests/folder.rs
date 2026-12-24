@@ -750,6 +750,47 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
     });
 }
 
+/// People write until the hourly scan and beyond. The watcher reports it, but late, or it
+/// says that it lost some of it. So the engine knew that it did not know all.
+#[test]
+fn what_the_watcher_still_has_to_say_is_no_audit_error() {
+    for (watch_lag_us, watch_capacity) in [(500_000, 1_024), (0, 4)] {
+        block_on(1, async {
+            let cfg = StorageConfig {
+                watch_lag_us,
+                watch_capacity,
+                // So the scan begins when the hour is up, to the millisecond.
+                max_latency_us: 0,
+                ..StorageConfig::default()
+            };
+            let m = Machine::new(&cfg, 1);
+            let hour = m.clock.instant() + Duration::from_secs(3_600);
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            for ms in 0..100 {
+                let at = hour + Duration::from_millis(ms) - Duration::from_millis(50);
+                m.clock.sleep_until(at).await;
+                (0..10).for_each(|n| m.write(&format!("{ms}-{n}"), b"new"));
+            }
+            folder.wait_scan_current().await.unwrap();
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            let status = folder.status().borrow().clone();
+            assert!(
+                matches!(
+                    status,
+                    FolderStatus::Running {
+                        unnoticed: None,
+                        ..
+                    }
+                ),
+                "late by {watch_lag_us} µs, holds {watch_capacity}: {status:?}"
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
 /// The watcher has failed, as when the system has no more watches to give, and
 /// says so. Whoever waits still gets a table that holds every edit.
 #[test]
@@ -3338,3 +3379,5 @@ fn a_file_with_the_name_of_a_folder_just_moved_ends_the_folder() {
         m.all_tasks_end().await;
     });
 }
+
+

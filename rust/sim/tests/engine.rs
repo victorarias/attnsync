@@ -463,12 +463,13 @@ fn an_audit_counts_the_same_files_on_linux_and_on_a_mac() {
         let plan = Plan { disks, ..plan() };
         for m in 0..=2 {
             let script = [
-                Step::Ignore(m, "draft".into()),
-                Step::Wait(1_000),
                 write(0, "Draft", "left out by a Mac only"),
                 write(1, "d/draft", "left out by all"),
-                write(2, "b.md", "a note"),
                 Step::Wait(1_000),
+                // It starts again, so the home asks it at once.
+                Step::Ignore(m, "draft".into()),
+                write(2, "b.md", "a note"),
+                Step::Wait(5_000),
             ];
             let out = play::<Real>(1, &plan, &script);
             assert!(!out.failed(), "{m}: {out}");
@@ -924,4 +925,3 @@ fn a_machine_can_go_down_at_any_write() {
         }
     }
 }
-

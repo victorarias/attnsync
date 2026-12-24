@@ -1072,6 +1072,9 @@ impl<'p, S: System> Sim<'p, S> {
                 let is_now = |at| step.is_none_or(|step| at == step);
                 self.ledger
                     .forget(&v, |at, by| is_now(at) && (lost(m) || lost(by)));
+                if self.lost_at.contains_key(&m) {
+                    self.ledger.forget_bit(&v, is_now);
+                }
             }
         }
     }

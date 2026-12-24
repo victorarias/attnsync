@@ -300,6 +300,15 @@ impl Ledger {
         }
     }
 
+    /// An old table says which executable bit was agreed on, and that can be what another
+    /// machine has only since then. So the bit that a machine without its table has here
+    /// can win. Only the bit gives way, never the bytes.
+    pub fn forget_bit(&mut self, here: &Value, forgotten: impl Fn(usize) -> bool) {
+        if let Some(made) = twin(here).and_then(|twin| self.made.get_mut(&twin)) {
+            made.from_twin &= !forgotten(made.by.0);
+        }
+    }
+
     /// All hold `tree`, and nothing is on its way that the lost table would have known.
     pub fn loss_is_over(&mut self, tree: &Tree) {
         if std::mem::take(&mut self.was_forgotten) {

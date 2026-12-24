@@ -1,0 +1,5 @@
+The fsync of the -wal failed. The bytes were still there to read, so the next open took the
+failed commit for a good one, and its own fsync said that all was well. Then it copied the
+commit into the main file, and the power went halfway: the table was damaged, and nothing in
+the -wal could mend it. Now an open writes the -wal again first, so this seed goes another
+way. vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole holds it.

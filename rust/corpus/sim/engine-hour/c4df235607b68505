@@ -1,0 +1,4 @@
+An outpost got an old backup of its table. In it, a file was agreed on with the executable
+bit. Since then it had changed, and lost the bit, on all machines. Someone at the home had
+just given it the bit again. The kernel saw the agreed bit at the home and another one at the
+outpost, so it took the bit away. No bytes were lost. The judge took it for lost content.

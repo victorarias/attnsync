@@ -72,6 +72,27 @@ pub(crate) fn replay(seed: u64) -> String {
     format!("{SEED}={seed:#018x} cargo test -p {pkg} -- {test} --exact")
 }
 
+/// Prints the line that replays the seed, if the run panics.
+struct Replay<'a>(u64, &'a str);
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let (seed, corpus) = (self.0, self.1);
+            eprintln!(
+                "replay: {}\nkeep it: commit rust/corpus/sim/{corpus}/{seed:016x}",
+                replay(seed)
+            );
+        }
+    }
+}
+
+/// Runs a seed. One that fails is in the outcome, and one that panics prints itself.
+fn run_seed<S: System>(seed: u64, corpus: &str, plan: &Plan) -> Outcome {
+    let _replay = Replay(seed, corpus);
+    run::<S>(seed, plan)
+}
+
 fn report(out: &Outcome, corpus: &str) -> String {
     format!(
         "{out}\nreplay: {}\nkeep it: commit an empty file rust/corpus/sim/{corpus}/{:016x}, or one that says what it caught",
@@ -84,18 +105,6 @@ fn report(out: &Outcome, corpus: &str) -> String {
 /// a test that drives the disk itself instead of a [`System`]. The seed that
 /// panics prints the line that replays it.
 pub fn for_each_seed(corpus: &str, fixed: u64, case: impl Fn(u64)) {
-    struct Replay<'a>(u64, &'a str);
-    impl Drop for Replay<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let (seed, corpus) = (self.0, self.1);
-                eprintln!(
-                    "replay: {}\nkeep it: commit rust/corpus/sim/{corpus}/{seed:016x}",
-                    replay(seed)
-                );
-            }
-        }
-    }
     let kept = match std::env::var(SEED) {
         Ok(_) => Vec::new(),
         Err(_) => corpus_seeds(corpus),
@@ -121,7 +130,7 @@ pub fn check_all<S: System>(
 ) -> Stats {
     let (mut all, mut runs) = (Stats::default(), 0);
     for seed in seeds {
-        let out = run::<S>(seed, plan);
+        let out = run_seed::<S>(seed, corpus, plan);
         assert!(!out.failed(), "{}", report(&out, corpus));
         all += out.stats;
         runs += 1;
@@ -139,7 +148,7 @@ pub fn is_thorough() -> bool {
 /// Runs every seed in the corpus. A seed stays there for good.
 pub fn check_corpus<S: System>(corpus: &str, plan: &Plan) {
     for seed in corpus_seeds(corpus) {
-        let out = run::<S>(seed, plan);
+        let out = run_seed::<S>(seed, corpus, plan);
         assert!(
             !out.failed(),
             "a corpus seed fails again\n{}",

@@ -148,6 +148,8 @@ impl System for Real {
         }
         let store = Store::open(&table, disk.db_backend(), Role::Home, stop);
         let store = store.await.expect("the table opens");
+        // Damage shows where it begins, and not when somebody reads that part.
+        assert_eq!(store.damage().await.expect("a check"), None);
         let kind = |kind: EntryKind| match kind {
             EntryKind::File { hash, exec } => Kind::File {
                 hash: Hash(hash.0),

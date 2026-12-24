@@ -197,6 +197,38 @@ async fn symlinks_are_never_followed_as_last_or_intermediate_component() {
     assert_eq!(read_file(&disk, &outside_file).await, b"outside");
 }
 
+/// What an apply and a scan are told when a person has put something else in the place
+/// of the folder that they work in.
+#[tokio::test]
+async fn an_entry_below_what_is_no_folder_any_more_is_gone() {
+    let (_tmp, root, disk) = setup().await;
+    let elsewhere = root.join("elsewhere");
+    disk.make_dir(&elsewhere).await.unwrap();
+    write_file(&disk, &elsewhere.join("a.md"), b"private").await;
+    let (file, link) = (root.join("file"), root.join("link"));
+    write_file(&disk, &file, b"a file").await;
+    disk.make_symlink(&elsewhere, &link).await.unwrap();
+
+    for place in [&file, &link] {
+        let (a, b) = (place.join("a.md"), place.join("b.md"));
+        let errors = [
+            disk.lstat(&a).await.err(),
+            disk.exact_name(&a).await.err(),
+            disk.open(&a).await.err(),
+            disk.read_link(&a).await.err(),
+            disk.rename_noreplace(&a, &b).await.err(),
+            disk.read_dir(place).await.err(),
+            disk.sync_dir(place).await.err(),
+        ];
+        for (call, e) in errors.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("call {call} went through {place:?}"));
+            let is_gone = e.kind() == io::ErrorKind::NotADirectory || is_symlink_error(&e);
+            assert!(is_gone, "call {call} below {place:?}: {e:?}");
+        }
+    }
+    assert_eq!(read_file(&disk, &elsewhere.join("a.md")).await, b"private");
+}
+
 #[tokio::test]
 async fn open_on_fifo_fails_without_blocking() {
     let (_tmp, root, disk) = setup().await;

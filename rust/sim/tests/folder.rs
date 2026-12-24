@@ -207,7 +207,9 @@ fn kinds(tree: &Tree) -> BTreeMap<String, EntryKind> {
                     exec: *exec,
                 },
                 Item::Dir => EntryKind::Folder,
-                Item::Symlink(_) => unreachable!("no test makes a symlink"),
+                Item::Symlink(target) => EntryKind::Symlink {
+                    target: target.to_str().unwrap().to_owned(),
+                },
             };
             (p.clone(), kind)
         })
@@ -1071,6 +1073,116 @@ fn a_link_that_a_person_replaces_at_once_is_no_error() {
             m.all_tasks_end().await;
         });
     }
+}
+
+/// A person moves the folder of an applied entry away at each moment of the apply. What the engine
+/// did until then stays agreed, or a file that was deleted here would come back from the
+/// peer. Nothing behind a link in the folder's place is read or changed.
+#[test]
+fn an_apply_is_known_even_if_its_folder_goes_at_that_moment() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Apply {
+        Create,
+        Replace,
+        Delete,
+        CreateDir,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Nothing,
+        AFile,
+        ALink,
+    }
+    let applies = [
+        Apply::Create,
+        Apply::Replace,
+        Apply::Delete,
+        Apply::CreateDir,
+    ];
+    let mut landed = BTreeMap::new();
+    for (apply, then) in applies
+        .into_iter()
+        .flat_map(|a| [Then::Nothing, Then::AFile, Then::ALink].map(|t| (a, t)))
+    {
+        for (seed, ms) in (0..2).flat_map(|seed| (0..60).map(move |ms| (seed, ms))) {
+            let what = format!("{apply:?} then {then:?}, seed {seed}, after {ms} ms");
+            let has_landed = block_on(seed, async {
+                let m = Machine::new(&StorageConfig::default(), seed);
+                m.first_sync().await;
+                for dir in ["/elsewhere/sub", "/folder/d"] {
+                    m.st.user_mkdir(Path::new(dir)).unwrap();
+                }
+                for file in ["/elsewhere/a.md", "/elsewhere/sub/b.md"] {
+                    m.st.user_write(Path::new(file), b"private", false).unwrap();
+                }
+                if matches!(apply, Apply::Replace | Apply::Delete) {
+                    m.write("d/a.md", b"old");
+                }
+                let folder = m.open().await;
+                folder.wait_scan_current().await.unwrap();
+                let rows = kinds(&m.tree()).into_iter().map(|(p, kind)| AgreedRow {
+                    path: path(&p),
+                    kind,
+                });
+                let batch = AgreedBatch {
+                    stamp: agreed(1).agreed.unwrap(),
+                    upserts: rows.collect(),
+                    deletes: vec![],
+                };
+                folder.record_agreed_batch(batch).await.unwrap();
+                let behind = m.st.tree(Path::new("/elsewhere"), &[]);
+
+                let (a, old) = (path("d/a.md"), file_kind(b"old"));
+                let new = bytes(b"new", &m.clock);
+                let engine = async {
+                    match apply {
+                        Apply::Create => folder.apply_create(a, new, agreed(2)).await,
+                        Apply::Replace => folder.apply_replace(a, old, new, agreed(2)).await,
+                        Apply::Delete => folder.apply_delete(a, old, agreed(2)).await,
+                        Apply::CreateDir => folder.apply_create_dir(a, agreed(2)).await,
+                    }
+                };
+                let person = async {
+                    m.sleep(Duration::from_millis(ms)).await;
+                    let before = kinds(&m.tree());
+                    m.rename("d", "/gone");
+                    match then {
+                        Then::Nothing => {}
+                        Then::AFile => m.write("d", b"a file"),
+                        Then::ALink => {
+                            let link = Path::new("/folder/d");
+                            m.st.user_symlink(Path::new("/elsewhere"), link).unwrap();
+                        }
+                    }
+                    before.get("d/a.md").cloned()
+                };
+                let (applied, before) = tokio::join!(engine, person);
+                folder.wait_scan_current().await.unwrap();
+                assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()), "{what}");
+                let (_, _, rows) = folder.snapshot().await.unwrap();
+                let is_agreed = rows.into_iter().find(|r| r.path.as_str() == "d/a.md");
+                assert_eq!(is_agreed.map(|r| r.kind), before, "{what}: {applied:?}");
+                assert_eq!(m.st.tree(Path::new("/elsewhere"), &[]), behind, "{what}");
+                for trash in [TRASH, "/folder/.attn"] {
+                    let is_private = |content: &Vec<u8>| content == b"private";
+                    assert!(!m.under(trash).values().any(is_private), "{what}");
+                }
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+                before
+                    != match apply {
+                        Apply::Replace | Apply::Delete => Some(file_kind(b"old")),
+                        Apply::Create | Apply::CreateDir => None,
+                    }
+            });
+            landed
+                .entry(format!("{apply:?} {then:?}"))
+                .or_insert_with(BTreeSet::new)
+                .insert(has_landed);
+        }
+    }
+    let both = BTreeSet::from([false, true]);
+    assert!(landed.values().all(|seen| *seen == both), "{landed:?}");
 }
 
 /// Whether `a.md` held the edit at every point of a change.
@@ -2739,6 +2851,41 @@ fn another_folder_at_the_root_stops_the_folder_and_deletes_no_rows() {
             );
             m.all_tasks_end().await;
             assert_eq!(m.closed_table().await, rows, "after {after_ms} ms");
+        });
+    }
+}
+
+/// A folder holds a name that the scan has to respell, and something else takes the
+/// folder's place at each moment of that scan. The folder on this machine goes on.
+#[test]
+fn a_folder_that_goes_while_a_name_in_it_is_respelled_stops_nothing() {
+    for (is_link, ms) in [false, true]
+        .into_iter()
+        .flat_map(|l| (0..60).map(move |ms| (l, ms)))
+    {
+        block_on(56, async {
+            let m = Machine::new(&StorageConfig::default(), 56);
+            m.st.user_mkdir(Path::new("/elsewhere")).unwrap();
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            m.write("d/cafe\u{301}.md", b"coffee");
+            let person = async {
+                m.sleep(Duration::from_millis(ms)).await;
+                m.rename("d", "/gone");
+                if is_link {
+                    let link = Path::new("/folder/d");
+                    m.st.user_symlink(Path::new("/elsewhere"), link).unwrap();
+                } else {
+                    m.write("d", b"a file");
+                }
+            };
+            let (during, ()) = tokio::join!(folder.wait_scan_current(), person);
+            let after = folder.wait_scan_current().await;
+            let what = format!("link: {is_link}, after {ms} ms: {during:?} {after:?}");
+            assert!(during.is_ok() && after.is_ok(), "{what}");
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
         });
     }
 }

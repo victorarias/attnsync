@@ -1,0 +1,3 @@
+A person deleted a folder and saved a file under its name, 13 ms after the engine had
+put a new file in it and before that was in the table. The engine forgot the file, and
+the deleted file came back from the home.

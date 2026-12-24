@@ -29,7 +29,7 @@ use attnsync_store::{EntryKind, Hash, NfcPath, PathRow, Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
-use crate::entry::row_is_of;
+use crate::entry::{is_missing_or_not_dir, row_is_of};
 use crate::{
     Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, Watch, is_special_file_error,
     is_symlink_error,
@@ -620,7 +620,7 @@ async fn prepare_dir_entries<D: Disk>(
                     nfc_collided.insert(rel_nfc);
                     continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if is_missing_or_not_dir(&e) => continue,
                 Err(e)
                     if matches!(
                         e.kind(),

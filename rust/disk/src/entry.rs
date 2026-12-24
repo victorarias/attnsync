@@ -28,7 +28,7 @@ pub(crate) enum EntryState {
 pub(crate) async fn classify_entry<D: Disk>(disk: &D, abs: &Path) -> Result<EntryState, SwapError> {
     let meta = match disk.lstat(abs).await {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(EntryState::Absent),
+        Err(e) if is_missing_or_not_dir(&e) => return Ok(EntryState::Absent),
         Err(e) if is_special_file_error(&e) => return Ok(EntryState::Unreadable),
         Err(e) => return Err(SwapError::Io(e)),
     };

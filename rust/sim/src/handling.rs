@@ -230,6 +230,19 @@ impl Handling {
         for (path, _) in self.at_home.extract_if(.., |path, _| !there.contains(path)) {
             self.emptied_at_home.insert(path, now());
         }
+        // A disk that tells spellings apart can hold two of one name, and the outposts have
+        // only one of them. If that one goes, they delete it before they fetch the other.
+        for path in before.keys().filter(|path| !after.contains_key(*path)) {
+            let key = fold_key(path);
+            let is_other = |p: &&String| *p != path && fold_key(p) == key;
+            if before
+                .keys()
+                .filter(is_other)
+                .any(|p| after.contains_key(p))
+            {
+                self.emptied_at_home.insert(key, now());
+            }
+        }
         for path in there {
             self.at_home.entry(path).or_insert_with(now);
         }

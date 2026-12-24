@@ -777,6 +777,27 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
     }
 }
 
+/// The audit is also what notices that the watcher has gone deaf. Then a new one takes its
+/// place, so the next change does not have to wait for another hour.
+#[test]
+fn a_watcher_that_went_deaf_is_replaced_after_the_audit() {
+    block_on(1, async {
+        let m = Machine::new(&StorageConfig::default(), 1);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        m.st.deafen_watches();
+        m.write("a.md", b"nobody hears of it");
+        m.sleep(Duration::from_secs(3_620)).await;
+        let found = audit_error(&folder.status().borrow()).map(|found| found.paths);
+        assert_eq!(found, Some(vec![path("a.md")]));
+        m.write("b.md", b"the new watcher hears of it");
+        m.sleep(Duration::from_secs(1)).await;
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 fn audit_error(status: &FolderStatus) -> Option<Unnoticed> {
     match status {
         FolderStatus::Running { unnoticed, .. } => unnoticed.clone(),

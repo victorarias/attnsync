@@ -786,15 +786,15 @@ impl State {
         self.watches.retain(|w| {
             let Some(w) = w.upgrade() else { return false };
             let mut q = w.queue.lock().expect("watch lock");
-            let heard = if w.fs != fs || q.root_replaced {
+            let heard = if w.fs != fs || q.is_deaf {
                 false
             } else if keys.len() < w.root_keys.len() && w.root_keys.starts_with(&keys) {
                 // The system does not report that a folder above the root moved.
-                q.root_replaced = ino_at(&w.root_keys) != Some(w.root_ino);
+                q.is_deaf = ino_at(&w.root_keys) != Some(w.root_ino);
                 false
             } else if keys == w.root_keys {
                 // For good: a new folder may get the same number.
-                q.root_replaced = ino != Some(w.root_ino);
+                q.is_deaf = ino != Some(w.root_ino);
                 true
             } else {
                 keys.starts_with(&w.root_keys) && parent.is_some_and(|p| q.follows.contains(&p))
@@ -1565,6 +1565,15 @@ impl Storage {
         let st = self.lock();
         for w in st.watches.iter().filter_map(Weak::upgrade) {
             w.queue.lock().expect("watch lock").lose_next_barrier = true;
+        }
+    }
+
+    /// The active watches of this machine hear of nothing any more, not even of their own
+    /// barriers, and do not say so. A watch that is made later hears again.
+    pub fn deafen_watches(&self) {
+        let st = self.lock();
+        for w in st.watches.iter().filter_map(Weak::upgrade) {
+            w.queue.lock().expect("watch lock").is_deaf = true;
         }
     }
 
@@ -2656,9 +2665,9 @@ struct WatchQueue {
     overflow: bool,
     degraded: Option<String>,
     lose_next_barrier: bool,
-    /// Another folder took the root's name. A watch follows the folder, so it
-    /// hears nothing from the new one, its own barriers included.
-    root_replaced: bool,
+    /// It hears of nothing, its own barriers included. So does one whose root's name
+    /// another folder took, because a watch follows the folder and not the name.
+    is_deaf: bool,
 }
 
 /// What changed, and the folders to stop following.
@@ -2773,7 +2782,7 @@ impl Watch for MemWatch {
             if let Some(reason) = &q.degraded {
                 return Err(io::Error::other(format!("watch degraded: {reason}")));
             }
-            std::mem::take(&mut q.lose_next_barrier) || q.root_replaced
+            std::mem::take(&mut q.lose_next_barrier) || q.is_deaf
         };
         if lose_cookie {
             // Simulate a lost barrier cookie (e.g. replaced root): wait until

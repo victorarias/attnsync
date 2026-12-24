@@ -1,0 +1,4 @@
+A person deleted a folder, and 0.9 s later the folder above it became a conflict copy. The
+engine had not yet taken the inner one for gone, so for a moment the home had it as a part of
+the copy. The person deleted the copy before the answer about that was in. With the copy's row
+went its old name, and the judge took the agreed row for one that nobody had ever held.

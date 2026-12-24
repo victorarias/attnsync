@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use attnsync_kernel::{Hash, Kind, fold_key};
+use attnsync_kernel::{Hash, Kind, RelPath, conflict_original_path, fold_key};
 
 use crate::MachineId;
 use crate::driver::HOME;
@@ -78,10 +78,15 @@ impl History {
         for (path, kind) in agreed {
             // Someone can change a file between an engine's look at it and its new name as
             // a conflict copy, or as part of one. Then what the engine saw was only at the
-            // old name.
+            // old name. The row of a copy that has gone since does not say that name any
+            // more, but the copy's own name does.
             let ends = path.match_indices('/').map(|(end, _)| end);
             let old_names = ends.chain([path.len()]).filter_map(|end| {
-                let original = originals.get(&path[..end])?;
+                let copy = &path[..end];
+                let original = originals.get(copy).cloned().or_else(|| {
+                    let original = conflict_original_path(&RelPath::parse(copy).ok()?)?;
+                    Some(original.as_str().to_owned())
+                })?;
                 Some(format!("{original}{}", &path[end..]))
             });
             let names: Vec<String> = old_names.chain([path.clone()]).collect();

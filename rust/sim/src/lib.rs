@@ -32,7 +32,9 @@
 //! which the land gate runs and CI extends with fresh seeds taken from the
 //! commit, and [`check_corpus`], which replays every seed that ever failed.
 //! A failure prints its seed and the command that replays it; the fix lands
-//! with that seed in `rust/corpus/sim/<system>/`.
+//! with that seed in `rust/corpus/sim/<system>/`. A seed there is a replay and no lasting
+//! proof: any change to what the engine does on its disk can send it another way. So a
+//! fault that a seed found also gets a test of its own, where one can be written.
 
 mod claims;
 mod clock;

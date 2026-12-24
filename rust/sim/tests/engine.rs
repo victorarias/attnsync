@@ -757,6 +757,47 @@ fn questions_that_were_never_sent_block_no_other() {
     }
 }
 
+/// A folder becomes a conflict copy just after someone deleted a folder in it. The engine
+/// waits before it believes that, so the home gets the inner folder and loses it again.
+/// Someone there puts a file into it meanwhile. The file stays, on every machine.
+#[test]
+fn a_file_stays_in_a_folder_that_is_there_for_a_moment() {
+    let inner = "d.sync-conflict-m1-d1443e11/e";
+    let note = format!("{inner}/note.md");
+    let mut was_there = false;
+    // The home has the folder from about 260 to 370 ms on.
+    for ms in (240..400).step_by(4) {
+        let script = [
+            Step::Silence(1),
+            make_dir(1, "d/e"),
+            delete(HOME, &[("d/x", false), ("d", true)]),
+            write(HOME, "d", "a file now"),
+            Step::Wait(1_000),
+            delete(1, &[("d/e", true)]),
+            Step::Silence(1),
+            Step::Wait(ms),
+            // Changes nothing, and counts only if the folder is there.
+            Step::Person(
+                HOME,
+                Act::SetExecutable {
+                    path: inner.into(),
+                    exec: true,
+                },
+            ),
+            write(HOME, &note, "a note"),
+            Step::Wait(2_000),
+        ];
+        let out = play::<Real>(ms, &plan(), &script);
+        assert!(!out.failed(), "after {ms} ms: {out}");
+        let kept =
+            matches!(out.home.get(&note), Some(Item::File { content, .. }) if content == b"a note");
+        assert!(kept, "after {ms} ms");
+        let folders_made = 1;
+        was_there |= out.stats.others > folders_made;
+    }
+    assert!(was_there, "the folder was never there");
+}
+
 /// Someone deletes many files at once. The engine waits before it believes that, and
 /// meanwhile one of the files changes elsewhere. The edit stays, and the rest goes.
 #[test]

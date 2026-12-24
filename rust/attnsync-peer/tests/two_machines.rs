@@ -105,6 +105,23 @@ impl Gate {
         drop(self.moved.wait_while(self.lock(), held).unwrap());
     }
 
+    fn look_for(&self, bytes: &[u8]) {
+        self.change(|flow| {
+            flow.mark = bytes.to_vec();
+            flow.marked_at = None;
+        });
+    }
+
+    /// Waits until they come, and returns how much had passed before them.
+    fn wait_seen(&self) -> u64 {
+        let not_seen = |flow: &mut Flow| flow.marked_at.is_none();
+        let waited = self
+            .moved
+            .wait_timeout_while(self.lock(), TRIPWIRE, not_seen);
+        let (flow, _) = waited.unwrap();
+        flow.marked_at.expect("what was looked for has come")
+    }
+
     fn carry(&self, mut from: UnixStream, mut to: UnixStream) {
         let mut buf = [0; 64 << 10];
         // The end of what came before, because the mark can come in two reads.
@@ -483,8 +500,11 @@ fn a_refused_offer_sends_no_bytes() {
 /// in their folder or in another one. It waits for the pieces that are on their way
 /// already, and for no more. When it is on the disk there depends on that disk too.
 ///
-/// In 98 passes on a busy machine at most 22 pieces went before the note, and once each 124
-/// and 173. A note that waited for the large files under way would come after 839.
+/// The other side's questions wait until the note is offered, so none of the large files can
+/// end before that. A disk can take as long as it likes to note the offer.
+///
+/// In 36 passes, with a sync that took up to 200 ms longer, at most 16 pieces went before the
+/// note. With 1,000 pieces on the way, or no places kept for notes, it was more than 1,000.
 #[test]
 fn a_note_passes_large_files() {
     let note = &bytes("a note", 100)[..];
@@ -496,29 +516,30 @@ fn a_note_passes_large_files() {
     ] {
         let (mut pair, wire) = Pair::in_sync(|_| {});
         let gate = &wire.gates[from];
-        let start = gate.passed() + 50 * MB as u64;
-        gate.change(|flow| {
-            flow.until = start;
-            flow.mark = note.to_vec();
-        });
+        let questions = &wire.gates[1 - from];
+        gate.change(|flow| flow.until = flow.passed + 50 * MB as u64);
         for n in 0..12 {
             let size = if n == 0 { 500 * MB } else { 20 * MB };
             let file = bytes(&format!("video {n}"), size);
             std::fs::write(pair.path(from, MEDIA, &format!("video {n}")), file).unwrap();
         }
         gate.wait_held();
+        questions.hold();
+        gate.look_for(b"note.md");
         pair.change(from, folder, "note.md", Some(note));
 
         gate.open();
+        let offered = gate.wait_seen();
+        gate.look_for(note);
+        questions.open();
         pair.wait_for(1 - from, folder, "note.md", Some(note));
 
-        let at = gate.lock().marked_at.expect("the note passed");
-        let pieces = (at - start) / PIECE;
+        let pieces = (gate.wait_seen() - offered) / PIECE;
         println!(
             "{pieces} pieces before the note in {folder} from the {}",
             SIDES[from]
         );
-        assert!(pieces < 500, "{pieces} pieces before the note");
+        assert!(pieces < 250, "{pieces} pieces before the note");
     }
 }
 

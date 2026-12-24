@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
+/// At least what an audit waits for reports.
+const WAIT: Duration = Duration::from_secs(10);
 const ROUNDS: usize = 40;
 const FOLDERS: usize = 40;
 /// What the people do in one round. It takes longer than the scan.
@@ -81,6 +83,31 @@ fn change_unheard(outside: &Path, n: usize) -> File {
     let mut file = OpenOptions::new().append(true).open(outside).unwrap();
     write!(file, "{n}").unwrap();
     file
+}
+
+/// Moves the clock on after each scan, because nobody outside sees which one is the audit's.
+async fn audit_ends(
+    clock: &Jumps,
+    status: &mut watch::Receiver<FolderStatus>,
+    has_ended: impl Fn(&Option<Unnoticed>) -> bool,
+) -> Option<Unnoticed> {
+    let tripwire = RealClock.instant() + TRIPWIRE;
+    loop {
+        let now = status.borrow_and_update().clone();
+        let FolderStatus::Running { unnoticed, .. } = now else {
+            panic!("the folder has stopped: {now:?}");
+        };
+        if has_ended(&unnoticed) {
+            return unnoticed;
+        }
+        clock.0.send_modify(|ahead| *ahead += WAIT);
+        tokio::select! {
+            changed = status.changed() => changed.unwrap(),
+            () = RealClock.sleep_until(tripwire) => {
+                panic!("the audit does not end, and the last one found {unnoticed:?}")
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -144,20 +171,10 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
         go.send(round).unwrap();
         begin.recv().unwrap();
         clock.0.send_modify(|ahead| *ahead += HOUR);
-        let is_new = |s: &FolderStatus| match s {
-            FolderStatus::Running { unnoticed, .. } => unnoticed.is_some() && *unnoticed != last,
-            FolderStatus::Stopped { .. } => panic!("the folder has stopped: {s:?}"),
-        };
-        let found = tokio::select! {
-            now = status.wait_for(is_new) => now.unwrap().clone(),
-            () = RealClock.sleep_until(RealClock.instant() + TRIPWIRE) => {
-                panic!("round {round}: the audit finds nothing")
-            }
-        };
-        let FolderStatus::Running { unnoticed, .. } = found else {
-            unreachable!()
-        };
-        last = unnoticed;
+        // Every save has ended and been reported before the audit has waited long enough.
+        rest.recv().unwrap();
+        let ended = |now: &Option<Unnoticed>| now.is_some() && *now != last;
+        last = audit_ends(&clock, &mut status, ended).await;
         let Unnoticed { paths, .. } = last.as_ref().unwrap();
         let paths: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
         assert_eq!(paths, ["quiet/plan.md"], "round {round}");
@@ -165,7 +182,6 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
         measured.barrier().await.unwrap();
         barriers.push(RealClock.instant() - asked);
         drop(open);
-        rest.recv().unwrap();
     }
     drop(go);
     people.join().unwrap();
@@ -173,21 +189,7 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
     // Nothing is wrong any more, so the next audit ends the error.
     folder.wait_scan_current().await.unwrap();
     clock.0.send_modify(|ahead| *ahead += HOUR);
-    let is_over = |s: &FolderStatus| {
-        matches!(
-            s,
-            FolderStatus::Running {
-                unnoticed: None,
-                ..
-            }
-        )
-    };
-    tokio::select! {
-        now = status.wait_for(is_over) => drop(now.unwrap()),
-        () = RealClock.sleep_until(RealClock.instant() + TRIPWIRE) => {
-            panic!("the error does not end")
-        }
-    }
+    audit_ends(&clock, &mut status, Option::is_none).await;
     folder.close().await.unwrap();
 
     // Past the capture of the test runner: CI on macOS is where this number comes from.

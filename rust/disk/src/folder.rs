@@ -95,6 +95,13 @@ enum Heard {
 /// 60 ms was the slowest of 30 on btrfs.
 const BARRIER_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long after an audit a report can still come in before what it found is an error. The
+/// system shows a change a moment before it reports it, and a program can be paused between
+/// the two. So the barrier can overtake the report of a file that is being written. The
+/// longest that this took was 109 ms, with 48 threads on 4 cores, btrfs, Linux 7.3, 9,600
+/// writes. An error that comes once an hour can wait much longer than that.
+const LATE_REPORTS: Duration = Duration::from_secs(10);
+
 /// In `.attn`: which folder this is, wherever it is moved or copied to.
 const ID_FILE: &str = "folder-id";
 
@@ -138,7 +145,8 @@ pub enum FolderStatus {
 
 /// Entries that were not what the table said, although it was said to be up to date. The
 /// scan that finds them puts them into the table like any other change: a person may have
-/// made them, and the watcher lost the news.
+/// made them, and the watcher lost the news. One that the watcher reports within
+/// [`LATE_REPORTS`] is not among them, also when it reports another change of that entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unnoticed {
     pub found_at: SystemTime,
@@ -443,6 +451,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             missing: Missing::default(),
             scan_at: None,
             rescan_at: now,
+            audit: None,
             unsettled: false,
             waiting: Vec::new(),
         };
@@ -1144,9 +1153,19 @@ struct Actor<D: Disk, C: Clock> {
     scan_at: Option<Instant>,
     /// When to scan everything.
     rescan_at: Instant,
+    /// An audit under way.
+    audit: Option<Audit>,
     /// An apply failed and may have left its intent.
     unsettled: bool,
     waiting: Vec<Waiter>,
+}
+
+/// What an hourly scan found and the watcher has not reported. It is an error if that is
+/// still so when the audit ends.
+struct Audit {
+    found_at: SystemTime,
+    ends_at: Instant,
+    suspects: Vec<NfcPath>,
 }
 
 impl<D: Disk, C: Clock> Actor<D, C> {
@@ -1164,7 +1183,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let place = self.place.clone();
         let mut ended = self.scan().await;
         while ended.is_ok() && !place.stop.is_cancelled() {
-            let wake = [self.scan_at, self.missing.due_at()]
+            let audit_ends = self.audit.as_ref().map(|audit| audit.ends_at);
+            let wake = [self.scan_at, self.missing.due_at(), audit_ends]
                 .into_iter()
                 .flatten()
                 .fold(self.rescan_at, Instant::min);
@@ -1274,13 +1294,18 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let mut is_audit = false;
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
-            // This scan says it again if it finds more.
-            self.status.send_if_modified(|status| match status {
-                FolderStatus::Running { unnoticed, .. } => unnoticed.take().is_some(),
-                FolderStatus::Stopped { .. } => false,
-            });
             // Otherwise the watcher is new, or has said that it may have lost something.
             is_audit = !self.changed.all && self.root.is_some() && self.degraded().is_none();
+            if is_audit {
+                self.audit = Some(Audit {
+                    found_at: self.clock.now(),
+                    ends_at: now + LATE_REPORTS,
+                    suspects: Vec::new(),
+                });
+            } else {
+                self.audit = None;
+                self.set_unnoticed(None);
+            }
             self.changed.all = true;
             self.prune_trash().await;
             if self.degraded().is_some() {
@@ -1302,11 +1327,49 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             };
             self.look(gone, &due, false).await?;
         }
+        let ends_at = self.audit.as_ref().map(|audit| audit.ends_at);
+        if ends_at.is_some_and(|at| at <= self.clock.instant()) {
+            self.end_audit().await?;
+        }
         Ok(())
     }
 
-    /// One scan, and what it means for everyone who follows the folder. An audit also asks
-    /// whether the watcher has reported all that the scan found.
+    /// Every report of what the scan found has come in by now, if the watcher reports it
+    /// at all.
+    async fn end_audit(&mut self) -> Step {
+        let heard = self.flush().await;
+        self.drain().await?;
+        if let Some(audit) = self.audit.take() {
+            // A watcher that hears of nothing is what an audit is for.
+            let is_error = heard != Heard::Maybe && !audit.suspects.is_empty();
+            self.set_unnoticed(is_error.then(|| {
+                let mut paths = audit.suspects;
+                let count = paths.len();
+                paths.truncate(NAMED);
+                Unnoticed {
+                    found_at: audit.found_at,
+                    count,
+                    paths,
+                }
+            }));
+        }
+        if heard != Heard::All {
+            self.mark_all();
+        }
+        Ok(())
+    }
+
+    fn set_unnoticed(&self, found: Option<Unnoticed>) {
+        self.status.send_if_modified(|status| match status {
+            FolderStatus::Running { unnoticed, .. } if *unnoticed != found => {
+                *unnoticed = found;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    /// One scan, and what it means for everyone who follows the folder.
     async fn look(
         &mut self,
         scanned: Changed,
@@ -1341,38 +1404,28 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             report => report?,
         };
 
-        // Someone may have changed a file just before the scan read it. That is reported by
-        // now, if the watcher reports it at all.
-        let heard = match is_audit {
-            true => Some(self.flush().await),
-            false => None,
-        };
-        self.drain().await?;
-        let unnoticed = match heard {
-            None | Some(Heard::Maybe) => None,
-            // One that hears of nothing is what an audit is for.
-            Some(Heard::All | Heard::Nothing) => self.unnoticed(&scanned.paths, &report),
-        };
-        if matches!(heard, Some(Heard::Maybe | Heard::Nothing)) {
-            self.mark_all();
+        if is_audit {
+            let suspects = self.unreported(&scanned.paths, &report);
+            let ends_at = self.clock.instant() + LATE_REPORTS;
+            if let Some(audit) = &mut self.audit {
+                audit.suspects = suspects;
+                audit.ends_at = ends_at;
+            }
         }
+        self.drain().await?;
         for path in &report.unstable_paths {
             self.mark(path.clone());
         }
         let scanned = scanned.reach();
         self.missing.note(&scanned, &report, self.clock.instant());
-        self.announce(&scanned, report, unnoticed);
+        self.announce(&scanned, report);
         Ok(())
     }
 
     /// The entries that a full scan found changed, but for those that the watcher had
-    /// reported before it (`told`) or has since. None if nobody can say.
-    fn unnoticed(&self, told: &BTreeSet<NfcPath>, report: &ScanReport) -> Option<Vec<NfcPath>> {
-        if self.changed.all {
-            return None;
-        }
+    /// reported before it (`told`).
+    fn unreported(&self, told: &BTreeSet<NfcPath>, report: &ScanReport) -> Vec<NfcPath> {
         let mut told = told.clone();
-        told.extend(self.changed.paths.iter().cloned());
         told.extend(self.missing.since.keys().cloned());
         if let FolderStatus::Running {
             unreadable_paths, ..
@@ -1387,16 +1440,13 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         };
         let told = told.reach();
         let found = report.changed.iter().chain(&report.missing);
-        Some(
-            found
-                .filter(|p| !told.covers(p.as_str()))
-                .cloned()
-                .collect(),
-        )
+        found
+            .filter(|p| !told.covers(p.as_str()))
+            .cloned()
+            .collect()
     }
 
-    /// `audited` are the paths that nobody had reported, if this scan was an audit.
-    fn announce(&mut self, scanned: &Reach, report: ScanReport, audited: Option<Vec<NfcPath>>) {
+    fn announce(&mut self, scanned: &Reach, report: ScanReport) {
         let left: Vec<&NfcPath> = report
             .unstable_paths
             .iter()
@@ -1408,7 +1458,6 @@ impl<D: Disk, C: Clock> Actor<D, C> {
 
         let up_to_date = self.changed.is_empty() && self.missing.since.is_empty();
         let degraded = self.degraded();
-        let found_at = self.clock.now();
         let mut now_current = None;
         self.status.send_modify(|status| {
             let FolderStatus::Running {
@@ -1419,7 +1468,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 unreadable_paths,
                 watch_degraded,
                 trash_error: _,
-                unnoticed,
+                unnoticed: _,
             } = status
             else {
                 return;
@@ -1432,15 +1481,6 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             unreadable_paths.retain(|p| !scanned.covers(p.as_str()));
             unreadable_paths.extend(report.unreadable_paths);
             *watch_degraded = degraded;
-            if let Some(mut paths) = audited.filter(|paths| !paths.is_empty()) {
-                let count = paths.len();
-                paths.truncate(NAMED);
-                *unnoticed = Some(Unnoticed {
-                    found_at,
-                    count,
-                    paths,
-                });
-            }
             now_current = Some(ScanCurrent {
                 counter: *counter,
                 scan_gen: *scan_gen,
@@ -1578,6 +1618,10 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         if news.overflow || news.changed.all {
             self.mark_all();
         }
+        if let Some(audit) = &mut self.audit {
+            let told = news.changed.reach();
+            audit.suspects.retain(|p| !told.covers(p.as_str()));
+        }
         for path in news.changed.paths {
             self.mark(path);
         }
@@ -1592,6 +1636,10 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     fn mark_all(&mut self) {
         self.changed.all = true;
         self.changes_wait();
+        // Nobody can say any more what was reported.
+        if self.audit.take().is_some() {
+            self.set_unnoticed(None);
+        }
     }
 
     /// The delay counts from the first change, so a stream of them cannot hold

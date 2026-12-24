@@ -16,7 +16,7 @@ use std::time::Duration;
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, IgnoreRule,
-    LocalFolder, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
+    LocalFolder, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig, Unnoticed,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
@@ -741,18 +741,10 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
             .await
             .unwrap();
         (0..150).for_each(|n| m.write(&format!("{n}.md"), b"missed"));
-        let written = m.clock.instant();
-        let now = status
-            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 2, .. }))
-            .await
-            .unwrap()
-            .clone();
-        // An hour, and the time that the watcher gets to say something.
-        assert!(m.clock.instant() - written < Duration::from_secs(3_606));
-        let FolderStatus::Running { unnoticed, .. } = now else {
-            panic!("the folder has stopped");
-        };
-        let found = unnoticed.expect("an audit error");
+        // An hour, the time for late reports, and the time that the watcher gets to say
+        // something.
+        m.sleep(Duration::from_secs(3_616)).await;
+        let found = audit_error(&folder.status().borrow()).expect("an audit error");
         assert_eq!((found.count, found.paths.len()), (150, 100));
         assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
         // The watcher fails, so the next hourly scan is no audit. It ends the error all the same.
@@ -776,9 +768,17 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
     });
 }
 
+fn audit_error(status: &FolderStatus) -> Option<Unnoticed> {
+    match status {
+        FolderStatus::Running { unnoticed, .. } => unnoticed.clone(),
+        FolderStatus::Stopped { .. } => panic!("the folder has stopped: {status:?}"),
+    }
+}
+
 /// Something changed and no watcher reports it, in a folder that people use all the time.
 /// Whatever one of them does at whatever moment around the hourly scan, and however late the
-/// watcher tells of it, the audit names that one change and nothing else.
+/// watcher tells of it, also when a barrier overtakes the report, the audit names that one
+/// change and nothing else.
 #[test]
 fn an_audit_names_what_nobody_reported_whatever_people_do() {
     type Act = fn(&Machine);
@@ -802,7 +802,8 @@ fn an_audit_names_what_nobody_reported_whatever_people_do() {
             m.remove("new");
         }),
     ];
-    for watch_lag_us in [2_000, 500_000] {
+    let late = Duration::from_secs(5);
+    for (watch_lag_us, overtaken) in [(2_000, false), (500_000, false), (2_000, true)] {
         for (what, act) in acts {
             for ms in (0..=300).step_by(10) {
                 block_on(ms, async {
@@ -826,17 +827,18 @@ fn an_audit_names_what_nobody_reported_whatever_people_do() {
                     m.clock
                         .sleep_until(hour + Duration::from_millis(ms) - before)
                         .await;
-                    act(&m);
-                    m.sleep(Duration::from_secs(10)).await;
-                    let status = folder.status().borrow().clone();
-                    let FolderStatus::Running { unnoticed, .. } = status else {
-                        panic!("the folder has stopped");
-                    };
-                    let found = unnoticed.map(|found| found.paths);
+                    if overtaken {
+                        m.st.with_a_late_report(late, |_| act(&m));
+                    } else {
+                        act(&m);
+                    }
+                    m.sleep(Duration::from_secs(20)).await;
+                    let found = audit_error(&folder.status().borrow()).map(|found| found.paths);
                     assert_eq!(
                         found.as_deref(),
                         Some(&[path("quiet/plan.md")][..]),
-                        "{what}, {ms} ms after 200 ms before, late by {watch_lag_us} µs"
+                        "{what}, {ms} ms after 200 ms before, late by {watch_lag_us} µs, \
+                         overtaken: {overtaken}"
                     );
                     folder.close().await.unwrap();
                     m.all_tasks_end().await;
@@ -844,6 +846,94 @@ fn an_audit_names_what_nobody_reported_whatever_people_do() {
             }
         }
     }
+}
+
+/// An audit gives reports time to come in. Meanwhile it holds nobody up, and the error of
+/// the audit before stays. A folder can close at any time.
+#[test]
+fn an_audit_that_waits_for_reports_holds_nobody_up() {
+    block_on(1, async {
+        let m = Machine::new(&StorageConfig::default(), 1);
+        for name in ["a.md", "b.md", "c.md"] {
+            m.write(name, b"old");
+        }
+        let start = m.clock.instant();
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let unheard = |name: &str| {
+            let file = Path::new("/folder").join(name);
+            let save = |st: &Storage| st.user_write(&file, b"nobody hears", false);
+            m.st.without_a_report(save).unwrap();
+        };
+        let named = || audit_error(&folder.status().borrow()).map(|found| found.paths);
+        let mut before = None;
+        for (hour, name) in [(1, "a.md"), (2, "b.md")] {
+            unheard(name);
+            let hour = start + Duration::from_secs(hour * 3_600);
+            m.clock.sleep_until(hour + Duration::from_secs(5)).await;
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            assert_eq!(named(), before, "the audit has not ended");
+            let asked = m.clock.instant();
+            folder.wait_scan_current().await.unwrap();
+            assert!(m.clock.instant() - asked < Duration::from_secs(1));
+            m.clock.sleep_until(hour + Duration::from_secs(15)).await;
+            before = Some(vec![path(name)]);
+            assert_eq!(named(), before);
+        }
+        unheard("c.md");
+        let hour = start + Duration::from_secs(3 * 3_600);
+        m.clock.sleep_until(hour + Duration::from_secs(5)).await;
+        let asked = m.clock.instant();
+        folder.close().await.unwrap();
+        assert!(m.clock.instant() - asked < Duration::from_secs(1));
+        m.all_tasks_end().await;
+    });
+}
+
+/// The watcher loses news while an audit waits for reports, and with them the report of a
+/// change that the audit has seen. Nobody can say any more what was reported, so the audit
+/// names nothing, and the error of the one before ends.
+#[test]
+fn an_audit_ends_without_an_error_if_the_watcher_loses_news() {
+    block_on(1, async {
+        let cfg = StorageConfig {
+            watch_capacity: 4,
+            watch_lag_us: 0,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 1);
+        for name in ["a.md", "b.md"] {
+            m.write(name, b"old");
+        }
+        let start = m.clock.instant();
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let save = |name: &str| {
+            let file = Path::new("/folder").join(name);
+            m.st.user_write(&file, b"new", false).unwrap();
+        };
+        m.st.without_a_report(|_| save("a.md"));
+        let hour = |n: u64| start + Duration::from_secs(n * 3_600);
+        m.clock.sleep_until(hour(1) + Duration::from_secs(20)).await;
+        let named = || audit_error(&folder.status().borrow()).map(|found| found.paths);
+        assert_eq!(named(), Some(vec![path("a.md")]));
+
+        // The second scan sees this change, and its report is on its way.
+        m.clock
+            .sleep_until(hour(2) - Duration::from_millis(50))
+            .await;
+        m.st.with_a_late_report(Duration::from_secs(3_600), |_| save("b.md"));
+        m.clock.sleep_until(hour(2) + Duration::from_secs(5)).await;
+        assert_eq!(named(), Some(vec![path("a.md")]));
+        (0..10).for_each(|n| save(&format!("{n}.md")));
+        m.sleep(Duration::from_secs(1)).await;
+        assert_eq!(named(), None);
+        m.sleep(Duration::from_secs(20)).await;
+        assert_eq!(named(), None);
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
 }
 
 /// People write so much around the hourly scan that the watcher says it lost some of it. So

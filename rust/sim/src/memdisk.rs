@@ -195,6 +195,8 @@ struct State {
     changes: u64,
     /// Watches hear of nothing now.
     is_mute: bool,
+    /// How long after a change its report comes, if a barrier can overtake it.
+    late_report: Option<Duration>,
     trace: Fnv,
     fired: Fired,
     init_seq: u64,
@@ -773,10 +775,14 @@ impl State {
         let ino_at = |comps: &[String]| self.fss[fs].walk_unchecked(comps).ok().flatten();
         let ino = ino_at(&comps);
         let parent = comps.split_last().and_then(|(_, parent)| ino_at(parent));
-        let deliver_at = (self.watch_lag_us > 0).then(|| {
-            let extra = self.rng.below(self.watch_lag_us + 1).max(1);
-            sim_instant() + Duration::from_micros(extra)
+        let is_late = self.late_report.is_some();
+        let lag = self.late_report.or_else(|| {
+            (self.watch_lag_us > 0).then(|| {
+                let extra = self.rng.below(self.watch_lag_us + 1).max(1);
+                Duration::from_micros(extra)
+            })
         });
+        let deliver_at = lag.map(|lag| sim_instant() + lag);
         self.watches.retain(|w| {
             let Some(w) = w.upgrade() else { return false };
             let mut q = w.queue.lock().expect("watch lock");
@@ -796,7 +802,7 @@ impl State {
             let event = (path.to_path_buf(), moved.to_vec());
             match deliver_at {
                 _ if !heard => q.follows.retain(|f| !moved.contains(f)),
-                Some(at) => q.in_flight.push((at, event)),
+                Some(at) => q.in_flight.push(InFlight { at, is_late, event }),
                 None => q.deliver(event, w.watch_capacity),
             }
             if heard {
@@ -1449,6 +1455,7 @@ impl Storage {
             counted: None,
             changes: 0,
             is_mute: false,
+            late_report: None,
             watch_capacity: cfg.watch_capacity,
             life: Life::new(),
             death: None,
@@ -1576,6 +1583,16 @@ impl Storage {
         self.lock().is_mute = true;
         let done = act(self);
         self.lock().is_mute = false;
+        done
+    }
+
+    /// Everyone sees at once what `act` does, and the watches hear of it only `late` after
+    /// it. Real systems show a change a moment before they report it. Its program can be
+    /// paused between the two, and a barrier made then overtakes the report.
+    pub fn with_a_late_report<T>(&self, late: Duration, act: impl FnOnce(&Self) -> T) -> T {
+        self.lock().late_report = Some(late);
+        let done = act(self);
+        self.lock().late_report = None;
         done
     }
 
@@ -2633,7 +2650,7 @@ struct WatchShared {
 #[derive(Default)]
 struct WatchQueue {
     paths: BTreeSet<PathBuf>,
-    in_flight: Vec<(Instant, Event)>,
+    in_flight: Vec<InFlight>,
     /// The folders whose entries it hears of, by inode as inotify does.
     follows: BTreeSet<u64>,
     overflow: bool,
@@ -2646,6 +2663,13 @@ struct WatchQueue {
 
 /// What changed, and the folders to stop following.
 type Event = (PathBuf, Vec<u64>);
+
+struct InFlight {
+    at: Instant,
+    /// A barrier does not wait for it.
+    is_late: bool,
+    event: Event,
+}
 
 impl WatchQueue {
     fn deliver(&mut self, (path, moved): Event, cap: usize) {
@@ -2665,15 +2689,16 @@ impl WatchQueue {
         }
         let mut next_at: Option<Instant> = None;
         let pending = std::mem::take(&mut self.in_flight);
-        for (at, event) in pending {
+        for coming in pending {
+            let at = coming.at;
             if at <= now {
-                self.deliver(event, cap);
+                self.deliver(coming.event, cap);
             } else {
                 next_at = Some(match next_at {
                     Some(prev) => prev.min(at),
                     None => at,
                 });
-                self.in_flight.push((at, event));
+                self.in_flight.push(coming);
             }
         }
         next_at
@@ -2771,7 +2796,8 @@ impl Watch for MemWatch {
         }
         let target = {
             let q = self.0.queue.lock().expect("watch lock");
-            let max_in_flight = q.in_flight.iter().map(|(at, _)| *at).max();
+            let in_time = q.in_flight.iter().filter(|e| !e.is_late);
+            let max_in_flight = in_time.map(|e| e.at).max();
             let floor = sim_instant() + Duration::from_micros(self.0.watch_lag_us);
             max_in_flight.map_or(floor, |m| m.max(floor))
         };

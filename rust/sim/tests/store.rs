@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_disk::Disk;
 use attnsync_sim::{Fault, FaultKind, Item, Storage, StorageConfig, block_on};
 use attnsync_store::{
-    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, Hash,
     IntentCompletion, IntentOp, NewIntent, NfcPath, PathRow, Role, Store, StoreError,
 };
 use tokio_util::sync::CancellationToken;
@@ -199,17 +199,25 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .await
                 .unwrap();
             store.clear_intent(extra_id).await.unwrap();
+            store.begin_term("term-f".into()).await.unwrap();
             store
-                .transition_meta(
-                    Role::Home,
-                    "term-f".into(),
-                    FollowsUpdate::AdoptChain(vec![("term-0".into(), 0)]),
-                    false,
-                )
+                .switch_agreed_term("term-f".into(), 3, AgreedTermMode::DiscardRows)
                 .await
                 .unwrap();
+            let (_, rows) = store.snapshot().await.unwrap();
+            let upserts = rows
+                .into_iter()
+                .map(|PathRow { path, kind, .. }| AgreedRow { path, kind })
+                .collect();
             store
-                .transition_meta(Role::Home, "term-f".into(), FollowsUpdate::Keep, true)
+                .record_agreed_batch(AgreedBatch {
+                    upserts,
+                    deletes: vec![],
+                    stamp: AgreedStamp {
+                        term: "term-f".into(),
+                        counter: 3,
+                    },
+                })
                 .await
                 .unwrap();
             store.close().await.unwrap();
@@ -331,7 +339,8 @@ fn vfs_opens_committed_schema_v1_fixture_loaded_into_memdisk() {
         let (meta, paths) = store.snapshot().await.unwrap();
         assert_eq!(meta.role, Role::Home);
         assert_eq!(meta.counter, 1);
-        assert_eq!(meta.follows, vec![("term-zero".to_owned(), 12)]);
+        assert!(store.trusts("term-zero", 1).await.unwrap());
+        assert!(!store.trusts("term-zero", 2).await.unwrap());
         assert_eq!(paths.len(), 4);
         assert_eq!(store.list_agreed().await.unwrap().len(), 2);
         assert_eq!(store.list_offers().await.unwrap().len(), 3);
@@ -1033,31 +1042,24 @@ fn vfs_storage_full_returns_io_storage_full_and_preserves_prior_commits() {
 }
 
 #[test]
-fn vfs_follows_meta_and_drop_without_close_survive_power_loss() {
+fn vfs_terms_and_drop_without_close_survive_power_loss() {
     block_on(42, async {
         let db_dir = PathBuf::from("/f/.attn");
         let st = Storage::new(&StorageConfig::default(), 42);
         st.user_mkdir(&db_dir).unwrap();
         let db = db_dir.join("index.sqlite");
         let disk = st.disk();
-        let store = Store::open(
-            &db,
-            disk.db_backend(),
-            Role::Outpost,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-        let expected_meta = store
-            .transition_meta(
-                Role::Outpost,
-                "term-9".into(),
-                FollowsUpdate::AdoptChain(vec![("term-8".into(), 50)]),
-                false,
-            )
+        let store = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
             .await
             .unwrap();
+
+        store.begin_term("term-8".into()).await.unwrap();
+        store
+            .apply_scan_batch(vec![file_row("a", 1, 1)], vec![], true)
+            .await
+            .unwrap();
+        store.begin_term("term-9".into()).await.unwrap();
+        let expected_meta = store.meta().await.unwrap();
 
         st.arm(Fault {
             after: 0,
@@ -1084,6 +1086,9 @@ fn vfs_follows_meta_and_drop_without_close_survive_power_loss() {
         .await
         .unwrap();
         assert_eq!(reopened.meta().await.unwrap(), expected_meta);
+        assert_eq!(expected_meta.term, "term-9");
+        assert!(reopened.trusts("term-8", 1).await.unwrap());
+        assert!(!reopened.trusts("term-8", 2).await.unwrap());
         reopened.close().await.unwrap();
     });
 }
@@ -1406,4 +1411,27 @@ fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
         }
     }
     assert!(cases > 500, "{cases}");
+}
+
+/// A home that has begun very many terms still knows the newest 10,000 that have ended.
+/// Older ones go, so that the table does not grow for ever.
+#[test]
+fn a_home_forgets_only_its_oldest_terms() {
+    block_on(0, async {
+        let st = Storage::new(&StorageConfig::default(), 0);
+        st.user_mkdir(Path::new("/f/.attn")).unwrap();
+        let db = PathBuf::from("/f/.attn/index.sqlite");
+        let backend = st.disk().db_backend();
+        let store = Store::open(&db, backend, Role::Home, CancellationToken::new());
+        let store = store.await.unwrap();
+        // The last one has not ended.
+        for n in 0..10_002 {
+            store.begin_term(format!("term {n}")).await.unwrap();
+        }
+        for (n, is_known) in [(0, false), (1, true), (5_000, true), (10_001, true)] {
+            let trusted = store.trusts(&format!("term {n}"), 0).await.unwrap();
+            assert_eq!(trusted, is_known, "term {n}");
+        }
+        store.close().await.unwrap();
+    });
 }

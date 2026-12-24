@@ -251,7 +251,7 @@ pub struct Backoff(Duration);
 
 impl Backoff {
     const FIRST: Duration = Duration::from_secs(1);
-    const LONGEST: Duration = Duration::from_secs(60);
+    pub const LONGEST: Duration = Duration::from_secs(60);
 
     pub fn new() -> Self {
         Self(Self::FIRST)

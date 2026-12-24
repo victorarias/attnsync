@@ -257,21 +257,6 @@ pub struct IntentCompletion {
     pub accepted_keep_last: usize,
 }
 
-/// How [`crate::Store::transition_meta`] updates the `follows` chain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FollowsUpdate {
-    /// Leave the existing `follows` chain unchanged.
-    Keep,
-    /// Close this store's own current term at the store's own `meta.counter`
-    /// and append `(current_term, current_counter)` to `follows` (no-op if the
-    /// current term is empty).
-    CloseOwnTerm,
-    /// Replace `follows` with a chain adopted from an upstream Home (e.g.
-    /// during Home Move or Go-era changeover). Rejects any entry naming this
-    /// store's own current term with `end_counter > meta.counter`.
-    AdoptChain(Vec<(String, u64)>),
-}
-
 /// Folder role in attnsync's Home/Outpost model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -296,7 +281,16 @@ impl Role {
     }
 }
 
-/// Folder metadata (`meta` + `follows` tables).
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Role::Home => "a home",
+            Role::Outpost => "an outpost",
+        })
+    }
+}
+
+/// Folder metadata (the `meta` table).
 ///
 /// `counter` is owned strictly by [`crate::Store`] and only advances
 /// monotonically; callers cannot write or decrease it.
@@ -305,7 +299,6 @@ pub struct FolderMeta {
     pub role: Role,
     pub term: String,
     pub counter: u64,
-    pub follows: Vec<(String, u64)>,
     pub agreed_term: String,
     pub agreed_counter: u64,
 }

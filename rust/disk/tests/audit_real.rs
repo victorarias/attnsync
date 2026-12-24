@@ -137,7 +137,7 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
             trash: TrashConfig::new(base.join("trash")),
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("here").unwrap(),
-            initial_role: Role::Home,
+            role: Role::Home,
             random: Random::system(),
         },
         &tracker,

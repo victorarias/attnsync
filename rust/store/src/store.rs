@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsString, c_int};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -20,10 +20,10 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_schema};
 use crate::types::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
-    FollowsUpdate, Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer,
-    OfferedChange, PathRow, Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time,
-    system_time_to_parts, u64_to_ordered_i64,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Hash,
+    Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow,
+    Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time, system_time_to_parts,
+    u64_to_ordered_i64,
 };
 use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsFile, VfsSlot};
 
@@ -42,6 +42,14 @@ const NATIVE_QUEUE_CAPACITY: usize = 64;
 // - 1000 pages (~4.1 MiB WAL): p50 = 29.0 ms, max = 52.8 ms
 // 512 pages (~2 MiB) keeps WAL overhead bounded while staying at ~11 ms p50.
 const WAL_CHECKPOINT_PAGES: u32 = 512;
+
+/// How many ended terms a home remembers. An outpost that agreed in an older one compares
+/// by content. A term begins when the folder opens. A healthy one does that when the program
+/// starts: this is a year of 27 starts a day. The worst that the engine's pauses let through
+/// is a folder that holds for a minute, fails four times in a row, and so on: five in 75 s,
+/// for 41 hours. Receipt: they take 450 KB, and a look for one that is not there 0.5 ms
+/// (ai-sandbox, 2026-12-24).
+const FOLLOWS_KEPT: i64 = 10_000;
 
 static INIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1375,108 +1383,56 @@ impl Store {
         .await
     }
 
-    /// Atomically transitions `role`, `term`, and `follows`, optionally
-    /// freezing `paths` into `agreed` stamped with the store's own current
-    /// `(term, counter)` (for Home Move).
+    /// The home's table was opened: a new term begins, and the one before ends at the
+    /// present counter. The counter goes on.
     ///
-    /// Local `meta.counter` is owned exclusively by [`Store`] and is never
-    /// overwritten or decreased by callers. When closing the store's own term
-    /// ([`FollowsUpdate::CloseOwnTerm`]), the end counter comes strictly from
-    /// the store's own `counter`.
-    pub async fn transition_meta(
-        &self,
-        new_role: Role,
-        new_term: String,
-        follows: FollowsUpdate,
-        freeze_agreed: bool,
-    ) -> Result<FolderMeta, StoreError> {
+    /// Intents may be open. Those of a home name no term, and what their recovery changes
+    /// belongs to the new one.
+    pub async fn begin_term(&self, new: String) -> Result<(), StoreError> {
         self.check_ready()?;
-        let encoded_adopt = match follows {
-            FollowsUpdate::Keep => None,
-            FollowsUpdate::CloseOwnTerm => Some(None),
-            FollowsUpdate::AdoptChain(chain) => {
-                let mut v = Vec::with_capacity(chain.len());
-                for (t, c) in chain {
-                    v.push((t, u64_to_ordered_i64(c, "follows.end_counter")?));
-                }
-                Some(Some(v))
-            }
-        };
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                check_no_pending_intents(tx, "switch agreed term")?;
-                let (cur_term, cur_counter): (String, i64) = tx
-                    .query_row("SELECT term, counter FROM meta WHERE id = 1", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .map_err(map_sqlite_err)?;
-
-                if freeze_agreed {
-                    tx.execute("DELETE FROM agreed", [])
-                        .map_err(map_sqlite_err)?;
-                    // The table keeps rows on ignored paths, also when their
-                    // folder's row is gone. Those are nobody's agreement.
-                    let mut folders = BTreeSet::new();
-                    let mut upsert = prepare_upsert_agreed(tx)?;
-                    for PathRow { path, kind, .. } in query_all_paths(tx)? {
-                        stop.check()?;
-                        if path.parent().is_some_and(|dir| !folders.contains(&dir)) {
-                            continue;
-                        }
-                        if kind == EntryKind::Folder {
-                            folders.insert(path.clone());
-                        }
-                        exec_upsert_agreed(&mut upsert, &AgreedRow { path, kind })?;
-                    }
-                    drop(upsert);
-                    tx.execute(
-                        "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2 WHERE id = 1",
-                        params![cur_term, cur_counter],
-                    )
-                    .map_err(map_sqlite_err)?;
+                let FolderMeta { role, term, .. } = read_meta(tx)?;
+                if role != Role::Home || new.is_empty() || new == term {
+                    let why = format!("a term {new:?} after {term:?}, of the role {role:?}");
+                    return Err(StoreError::InvalidArgument(why));
                 }
-
-                match &encoded_adopt {
-                    None => {}
-                    Some(None) => {
-                        // Close our own current term using the store's own counter.
-                        if !cur_term.is_empty() {
-                            tx.execute(
-                                "INSERT INTO follows (term, end_counter) VALUES (?1, ?2)",
-                                params![cur_term, cur_counter],
-                            )
-                            .map_err(map_sqlite_err)?;
-                        }
-                    }
-                    Some(Some(chain)) => {
-                        if !cur_term.is_empty()
-                            && chain.iter().any(|(t, end)| *t == cur_term && *end > cur_counter)
-                        {
-                            return Err(StoreError::InvalidArgument(format!(
-                                "follows end_counter for current term {cur_term:?} exceeds store counter {cur_counter}"
-                            )));
-                        }
-                        tx.execute("DELETE FROM follows", [])
-                            .map_err(map_sqlite_err)?;
-                        for (t, c) in chain {
-                            stop.check()?;
-                            tx.execute(
-                                "INSERT INTO follows (term, end_counter) VALUES (?1, ?2)",
-                                params![t, c],
-                            )
-                            .map_err(map_sqlite_err)?;
-                        }
-                    }
-                }
-
                 tx.execute(
-                    "UPDATE meta SET role = ?1, term = ?2 WHERE id = 1",
-                    params![new_role.as_str(), new_term],
+                    "INSERT INTO follows (term, end_counter)
+                     SELECT term, counter FROM meta WHERE id = 1 AND term != ''",
+                    [],
                 )
                 .map_err(map_sqlite_err)?;
-
-                read_meta(tx)
+                tx.execute(
+                    "DELETE FROM follows WHERE seq <= (SELECT MAX(seq) FROM follows) - ?1",
+                    [FOLLOWS_KEPT],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute("UPDATE meta SET term = ?1 WHERE id = 1", [new])
+                    .map_err(map_sqlite_err)?;
+                Ok(())
             })
+        })
+        .await
+    }
+
+    /// Whether what was agreed on at `(term, counter)` is from this home's past: from the
+    /// present term and not past the counter, or from one before and not past its end. More
+    /// than that comes from a table that was lost.
+    pub async fn trusts(&self, term: &str, counter: u64) -> Result<bool, StoreError> {
+        let term = term.to_owned();
+        // No counter here is past it.
+        let Ok(counter) = i64::try_from(counter) else {
+            return Ok(false);
+        };
+        self.exec(false, move |conn, _stop, _rb| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE term = ?1 AND counter >= ?2)
+                     OR EXISTS (SELECT 1 FROM follows WHERE term = ?1 AND end_counter >= ?2)",
+                params![term, counter],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)
         })
         .await
     }
@@ -3209,27 +3165,10 @@ fn read_meta(conn: &Connection) -> Result<FolderMeta, StoreError> {
         )
         .map_err(map_sqlite_err)?;
 
-    let mut stmt = conn
-        .prepare("SELECT term, end_counter FROM follows ORDER BY seq ASC")
-        .map_err(map_sqlite_err)?;
-    let rows = stmt
-        .query_map([], |r| {
-            let t: String = r.get(0)?;
-            let c: i64 = r.get(1)?;
-            Ok((t, c))
-        })
-        .map_err(map_sqlite_err)?;
-    let mut follows = Vec::new();
-    for item in rows {
-        let (t, c) = item.map_err(map_sqlite_err)?;
-        follows.push((t, ordered_i64_to_u64(c, "follows.end_counter")?));
-    }
-
     Ok(FolderMeta {
         role: Role::from_str(&role_s)?,
         term,
         counter: ordered_i64_to_u64(counter_i, "counter")?,
-        follows,
         agreed_term,
         agreed_counter: ordered_i64_to_u64(agreed_counter_i, "agreed_counter")?,
     })

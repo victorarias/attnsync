@@ -174,7 +174,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
                 trash: TrashConfig::new(cfg.trash_dir.clone()),
                 ignores: IgnoreList::new(spec.ignores.clone()),
                 machine: cfg.machine.clone(),
-                initial_role: match spec.role {
+                role: match spec.role {
                     RoleSpec::Home => Role::Home,
                     RoleSpec::OutpostOf(_) => Role::Outpost,
                 },

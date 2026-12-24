@@ -28,7 +28,7 @@ use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::MachineTag;
 use attnsync_store::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
-    FollowsUpdate, NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
+    NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -115,8 +115,8 @@ pub struct FolderConfig {
     pub trash: TrashConfig,
     pub ignores: IgnoreList,
     pub machine: MachineTag,
-    /// The role of a new table. An existing one keeps its own.
-    pub initial_role: Role,
+    /// The role of this machine. The folder does not open with the table of another role.
+    pub role: Role,
     pub random: Random,
 }
 
@@ -162,6 +162,8 @@ const NAMED: usize = 100;
 pub enum FolderError {
     Swap(SwapError),
     OtherFolder(OtherFolder),
+    /// The table is the one of a machine with this role. Nothing has been touched.
+    OtherRole(Role),
     /// The folder stopped, now or before the call.
     Stopped(String),
 }
@@ -171,6 +173,7 @@ impl fmt::Display for FolderError {
         match self {
             FolderError::Swap(e) => write!(f, "{e}"),
             FolderError::OtherFolder(e) => write!(f, "{e}"),
+            FolderError::OtherRole(role) => write!(f, "the folder's table is the one of {role}"),
             FolderError::Stopped(reason) => write!(f, "the folder stopped: {reason}"),
         }
     }
@@ -372,12 +375,16 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let store = Store::open_tracked(
             &database,
             disk.db_backend(),
-            cfg.initial_role,
+            cfg.role,
             table_stop.clone(),
             tracker,
         );
         let store = stoppable(&stop, &table_stop, store).await?;
         let ready = async {
+            let role = store.meta().await?.role;
+            if role != cfg.role {
+                return Err(FolderError::OtherRole(role));
+            }
             let id = folder_id(&disk, &root, &store, &cfg.random).await?;
 
             let stage_dir = attn.join("stage");
@@ -404,6 +411,13 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 hook,
                 stop: stop.clone(),
             };
+            if role == Role::Home {
+                // The term before ends where the table stands now. What recovery and the
+                // scan add is news of this opening: if the table is from a backup, others
+                // may have agreed on something else at the same counter.
+                let term = format!("{:032x}", cfg.random.next());
+                store.begin_term(term).await?;
+            }
             recover_intents(&disk, &clock, &store, &place.swap_context()).await?;
             Ok((Arc::new(place), store.meta().await?.counter))
         };
@@ -716,17 +730,9 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         self.with_store(|s| Box::pin(s.list_conflicts())).await
     }
 
-    pub async fn transition_meta(
-        &self,
-        new_role: Role,
-        new_term: String,
-        follows: FollowsUpdate,
-        freeze_agreed: bool,
-    ) -> Result<FolderMeta, FolderError> {
-        self.with_store(move |s| {
-            Box::pin(s.transition_meta(new_role, new_term, follows, freeze_agreed))
-        })
-        .await
+    pub async fn trusts(&self, term: String, counter: u64) -> Result<bool, FolderError> {
+        self.with_store(move |s| Box::pin(async move { s.trusts(&term, counter).await }))
+            .await
     }
 
     /// Stops the task and closes the table, so the folder can open again at

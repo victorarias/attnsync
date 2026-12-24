@@ -98,7 +98,7 @@ impl Machine {
             trash: TrashConfig::new(TRASH),
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("mac").unwrap(),
-            initial_role: Role::Home,
+            role: Role::Home,
             random: self.random.clone(),
         }
     }

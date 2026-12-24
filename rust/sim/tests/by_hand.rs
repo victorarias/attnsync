@@ -15,7 +15,7 @@ use attnsync_link::{
     Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, Problem, Refusal, Status,
     TermId, Welcome,
 };
-use attnsync_sim::{Item, MemDisk, SimClock, Storage, StorageConfig, block_on};
+use attnsync_sim::{Fault, FaultKind, Item, MemDisk, SimClock, Storage, StorageConfig, block_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -1235,4 +1235,64 @@ fn an_audit_covers_everything_that_syncs() {
         assert_eq!(digest, Hash(*expected.finalize().as_bytes()));
         home.stop().await;
     });
+}
+
+/// A folder that opens and fails again and again begins a new term each time at the home,
+/// and an outpost forgets old terms. So the engine waits longer each time, up to a minute.
+/// Once the folder has held for a minute, a failure is a new one.
+#[test]
+fn a_folder_that_fails_soon_after_it_opens_waits_longer_each_time() {
+    block_on(1, async {
+        let home = ByHand::new(RoleSpec::Home, 1 << 16).await;
+        let fails_for = async |n: usize| {
+            home.storage.arm(Fault {
+                after: 0,
+                kind: FaultKind::Fail,
+                under: Some("/data".into()),
+            });
+            let file = Path::new(ROOT).join(format!("{n}.md"));
+            home.storage.user_write(&file, b"new", false).unwrap();
+            home.has_errors(|errors| !errors.is_empty()).await;
+            let failed = home.clock.instant();
+            home.has_errors(<[_]>::is_empty).await;
+            (home.clock.instant() - failed).as_secs()
+        };
+        let mut waits = Vec::new();
+        for n in 0..8 {
+            waits.push(fails_for(n).await);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+
+        for (n, held_for, wait) in [(8, 59, 60), (9, 60, 1)] {
+            let until = home.clock.instant() + Duration::from_secs(held_for);
+            home.clock.sleep_until(until).await;
+            assert_eq!(fails_for(n).await, wait, "after {held_for} s");
+        }
+        home.stop().await;
+    });
+}
+
+/// The table of a home is no use to an outpost, nor the other way round. The engine says
+/// so, and changes nothing: a person may have started it with the wrong settings.
+#[test]
+fn a_table_of_another_role_is_an_error() {
+    let outpost = RoleSpec::OutpostOf(OTHER.into());
+    for (was, is) in [(RoleSpec::Home, outpost.clone()), (outpost, RoleSpec::Home)] {
+        block_on(0, async {
+            let before = ByHand::new(was.clone(), 1 << 20).await;
+            let storage = before.storage.clone();
+            before.stop().await;
+            let table = || storage.tree(Path::new("/data"), &[]);
+            let held = table();
+
+            let after = ByHand::begin(storage.clone(), storage.restart(), is.clone());
+            let about_the_role = |e: &Problem| e.what.contains("table is the one of");
+            after.has_errors(|all| all.iter().any(about_the_role)).await;
+            after.stop().await;
+            assert!(table() == held, "{was:?} as {is:?} changed the table");
+
+            let again = ByHand::start(storage.clone(), storage.restart(), was.clone()).await;
+            again.stop().await;
+        });
+    }
 }

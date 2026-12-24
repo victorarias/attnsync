@@ -143,13 +143,16 @@ pub async fn serve<D: Disk, C: Clock>(
         inbox,
         sent: watch::Sender::new(None),
     };
-    let view = open.view();
+    let trusted = match hello.agreed {
+        Some((term, at)) => match open.folder.trusts(term.0, at).await {
+            Ok(trusted) => trusted,
+            Err(why) => return End::Folder(why.to_string()),
+        },
+        None => false,
+    };
     let welcome = Welcome {
-        term: attnsync_link::TermId(view.meta.term.clone()),
-        // A counter that this home has not reached is from a table that was lost.
-        trusted: hello
-            .agreed
-            .is_some_and(|(term, at)| term.0 == view.meta.term && at <= view.meta.counter),
+        term: attnsync_link::TermId(open.view().meta.term.clone()),
+        trusted,
         ignores: folder.ignores_for_peer(&open),
     };
     if conn.out.send(Frame::Welcome(port, welcome)).await.is_err() {

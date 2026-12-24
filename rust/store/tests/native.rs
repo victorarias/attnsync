@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_store::{
-    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, FollowsUpdate, Hash,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, Hash,
     IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow, Role,
     Store, StoreError, Written,
 };
@@ -96,15 +96,7 @@ async fn populate_fixture(db_path: &Path) {
         .expect("open fixture store");
     store.set_folder_id("folder-one").await.unwrap();
 
-    store
-        .transition_meta(
-            Role::Home,
-            "term-alpha".into(),
-            FollowsUpdate::AdoptChain(vec![("term-zero".into(), 12)]),
-            false,
-        )
-        .await
-        .unwrap();
+    store.begin_term("term-zero".into()).await.unwrap();
 
     let pre_1970 = UNIX_EPOCH - Duration::new(0, 500_000_000);
     let post_2025 = UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_789);
@@ -163,6 +155,7 @@ async fn populate_fixture(db_path: &Path) {
         .await
         .unwrap();
     assert_eq!(c, 1);
+    store.begin_term("term-alpha".into()).await.unwrap();
 
     store
         .switch_agreed_term("term-alpha".into(), 0, AgreedTermMode::DiscardRows)
@@ -302,7 +295,8 @@ async fn opens_committed_schema_v1_fixture_and_reads_all_tables() {
     assert_eq!(meta.role, Role::Home);
     assert_eq!(meta.term, "term-alpha");
     assert_eq!(meta.counter, 1);
-    assert_eq!(meta.follows, vec![("term-zero".to_owned(), 12)]);
+    assert!(store.trusts("term-zero", 1).await.unwrap());
+    assert!(!store.trusts("term-zero", 2).await.unwrap());
     assert_eq!(meta.agreed_term, "term-alpha");
     assert_eq!(meta.agreed_counter, 1);
 
@@ -957,7 +951,7 @@ async fn a_rename_moves_all_that_is_below_the_name() {
 }
 
 #[tokio::test]
-async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() {
+async fn complete_intent_accepted_insertion_order_and_pruning() {
     let (_tmp, root) = temp_root();
     let db_path = root.join("intents.db");
     let store = Store::open(
@@ -1098,66 +1092,6 @@ async fn complete_intent_accepted_insertion_order_pruning_and_transition_meta() 
 
     assert_eq!(store.meta().await.unwrap().agreed_term, "term-remote");
     assert_eq!(store.meta().await.unwrap().agreed_counter, 4);
-
-    // `transition_meta` adopts upstream chain, rejects forged own-term end > counter,
-    // and `CloseOwnTerm` records the store's own exact `counter`.
-    let m1 = store
-        .transition_meta(
-            Role::Home,
-            "term-home-1".into(),
-            FollowsUpdate::AdoptChain(vec![("term \"quoted\" \\ \n\t café 😀".into(), 0)]),
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(m1.counter, 4);
-    assert_eq!(m1.term, "term-home-1");
-
-    // Trying to forge an end_counter > store counter (4) for current term fails!
-    let forged = store
-        .transition_meta(
-            Role::Home,
-            "term-home-2".into(),
-            FollowsUpdate::AdoptChain(vec![("term-home-1".into(), 9999)]),
-            false,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(forged, StoreError::InvalidArgument(_)),
-        "{forged:?}"
-    );
-    assert!(!store.is_poisoned());
-
-    // Bump counter to 5, then close our own term & freeze `agreed` atomically:
-    // the end counter (5) comes strictly from the store itself.
-    let c5 = store
-        .apply_scan_batch(vec![sample_file("extra.md", 9, false, 9, t)], vec![], true)
-        .await
-        .unwrap();
-    assert_eq!(c5, 5);
-    let m2 = store
-        .transition_meta(
-            Role::Outpost,
-            "term-home-2".into(),
-            FollowsUpdate::CloseOwnTerm,
-            true,
-        )
-        .await
-        .unwrap();
-    assert_eq!(m2.role, Role::Outpost);
-    assert_eq!(m2.term, "term-home-2");
-    assert_eq!(m2.counter, 5, "counter must stay owned by store");
-    assert_eq!(m2.agreed_term, "term-home-1");
-    assert_eq!(m2.agreed_counter, 5);
-    assert_eq!(
-        m2.follows,
-        vec![
-            ("term \"quoted\" \\ \n\t café 😀".to_owned(), 0),
-            ("term-home-1".to_owned(), 5),
-        ]
-    );
-    assert_eq!(store.list_agreed().await.unwrap().len(), 3);
 
     store.close().await.unwrap();
 }
@@ -1949,4 +1883,71 @@ async fn a_long_wal_is_whole_after_the_next_open() {
     assert_eq!(store.damage().await.unwrap(), None);
     assert!(store.list_paths(None).await.unwrap() == rows, "rows differ");
     store.close().await.unwrap();
+}
+
+/// An outpost's list counts for a home if the home has been where it was agreed on.
+#[tokio::test]
+async fn a_home_trusts_what_is_from_its_own_past() {
+    let (_tmp, root) = temp_root();
+    let open = |name: &str, role| {
+        let db = root.join(name);
+        async move { Store::open(&db, DbBackend::Native, role, CancellationToken::new()).await }
+    };
+    let store = open("home.db", Role::Home).await.unwrap();
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let change = |name: &str| vec![sample_file(name, 1, false, 1, t)];
+
+    store.begin_term("one".into()).await.unwrap();
+    store
+        .apply_scan_batch(change("a"), vec![], true)
+        .await
+        .unwrap();
+    store
+        .apply_scan_batch(change("b"), vec![], true)
+        .await
+        .unwrap();
+    store.begin_term("two".into()).await.unwrap();
+    store
+        .apply_scan_batch(change("c"), vec![], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.meta().await.unwrap().counter,
+        3,
+        "the counter goes on"
+    );
+    store.close().await.unwrap();
+
+    let store = open("home.db", Role::Home).await.unwrap();
+    for (term, counter, is_past) in [
+        ("two", 0, true),
+        ("two", 3, true),
+        ("two", 4, false),
+        ("one", 0, true),
+        ("one", 2, true),
+        ("one", 3, false),
+        ("one", u64::MAX, false),
+        ("another", 0, false),
+        ("", 0, false),
+    ] {
+        let trusted = store.trusts(term, counter).await.unwrap();
+        assert_eq!(trusted, is_past, "({term:?}, {counter})");
+    }
+
+    for wrong in ["", "two"] {
+        let refused = store.begin_term(wrong.into()).await.unwrap_err();
+        assert!(
+            matches!(refused, StoreError::InvalidArgument(_)),
+            "{refused}"
+        );
+    }
+    store.close().await.unwrap();
+
+    let outpost = open("outpost.db", Role::Outpost).await.unwrap();
+    let refused = outpost.begin_term("three".into()).await.unwrap_err();
+    assert!(
+        matches!(refused, StoreError::InvalidArgument(_)),
+        "{refused}"
+    );
+    outpost.close().await.unwrap();
 }

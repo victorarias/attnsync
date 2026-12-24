@@ -95,7 +95,7 @@ impl Machine {
                 trash: TrashConfig::new(self.base.join("trash")),
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
-                initial_role: Role::Home,
+                role: Role::Home,
                 random: Random::system(),
             },
             hook,

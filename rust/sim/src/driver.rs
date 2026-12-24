@@ -1162,8 +1162,8 @@ impl<'p, S: System> Sim<'p, S> {
         let Some(data) = S::DATA.map(Path::new) else {
             return;
         };
-        // A backup is made while the home works, so its term goes on after it.
-        if what != Table::Saved || !self.plan.home_moves {
+        // A backup is made while the engine works, so a home's term goes on after it.
+        if what != Table::Saved {
             self.stop_machine(m).await;
         }
         self.check_tables(m);
@@ -1382,7 +1382,7 @@ impl<'p, S: System> Sim<'p, S> {
                 let what = match self.rng.below(3) {
                     0 => Table::Saved,
                     1 if self.plan.home_moves && self.rng.chance(75) => Table::AllRestored,
-                    1 if self.plan.home_moves || m != self.home => Table::Restored,
+                    1 => Table::Restored,
                     2 if self.plan.home_moves && self.rng.chance(50) => Table::AllRestored,
                     _ => Table::Lost,
                 };

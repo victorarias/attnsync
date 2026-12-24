@@ -829,9 +829,6 @@ fn an_edit_survives_that_many_files_are_deleted_elsewhere() {
 
 /// A table is lost, or a backup takes its place, at any moment of the script. No bytes
 /// are lost, and the machines end up the same.
-///
-/// The home's backup is missing here: its table has to start a new term then, which
-/// comes with the move of a home.
 #[test]
 fn a_table_can_be_lost_or_restored() {
     let script = a_bit_of_everything();
@@ -839,6 +836,7 @@ fn a_table_can_be_lost_or_restored() {
         (HOME, Table::Lost),
         (1, Table::Lost),
         (2, Table::Lost),
+        (HOME, Table::Restored),
         (1, Table::Restored),
         (2, Table::Restored),
     ] {
@@ -859,6 +857,27 @@ fn a_table_can_be_lost_or_restored() {
             }
         }
     }
+}
+
+/// The home goes back to a backup that has `c.md`, and a table that does not know it yet. So
+/// what the engine finds as it opens brings the counter to where it was when all agreed on
+/// `b.md`. That `b.md` is not here does not mean that somebody deleted it.
+#[test]
+fn a_home_from_a_backup_deletes_nothing_that_came_after_it() {
+    let after = "after the backup";
+    let script = [
+        write(HOME, "c.md", "just before the backup"),
+        Step::Table(HOME, Table::Saved),
+        write(HOME, "b.md", after),
+        Step::Wait(1_000),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Wait(1_000),
+    ];
+    let out = play::<Real>(1, &plan(), &script);
+    assert!(!out.failed(), "{out}");
+    let b = out.home.get("b.md");
+    let is_there = matches!(b, Some(Item::File { content, .. }) if content == after.as_bytes());
+    assert!(is_there, "{:?}", out.home);
 }
 
 /// The home has lost its table, and an old backup of its files is there. What an outpost

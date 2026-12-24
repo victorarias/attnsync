@@ -12,7 +12,6 @@ use attnsync_disk::{
 };
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Heard, Ignores, Problem, Status};
-use attnsync_store::{FollowsUpdate, Role};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -201,12 +200,18 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     async fn open_again_and_again(&self, tracker: &TaskTracker, ctx: &CancellationToken) {
         let mut backoff = Backoff::new();
         loop {
-            let why = tokio::select! {
+            let (why, held_for) = tokio::select! {
                 biased;
                 () = ctx.cancelled() => return,
-                why = self.open_once(tracker, ctx, &mut backoff) => why,
+                ended = self.open_once(tracker, ctx) => ended,
             };
             self.set_open(Opened::No(why));
+            // At a home each opening begins a term, and a folder can open each time and fail
+            // at work: an almost full disk has room for the one and not for the other. So
+            // that it opened is no sign that it will hold.
+            if held_for >= Backoff::LONGEST {
+                backoff = Backoff::new();
+            }
             let again_at = self.clock.instant() + backoff.next();
             tokio::select! {
                 biased;
@@ -216,19 +221,24 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
-    /// Opens the folder and stays until it stops. Returns why.
+    /// Opens the folder and stays until it stops. Returns why, and how long it was open.
     async fn open_once(
         &self,
         tracker: &TaskTracker,
         ctx: &CancellationToken,
-        backoff: &mut Backoff,
-    ) -> String {
+    ) -> (String, Duration) {
         let open = match self.open_folder(tracker, ctx).await {
             Ok(open) => Arc::new(open),
-            Err(e) => return e.to_string(),
+            Err(e) => return (e.to_string(), Duration::ZERO),
         };
-        *backoff = Backoff::new();
+        let opened = self.clock.instant();
         self.set_open(Opened::Yes(open.clone()));
+        let why = self.stay_open(&open).await;
+        (why, self.clock.instant() - opened)
+    }
+
+    /// Returns why the folder stopped.
+    async fn stay_open(&self, open: &Open<D, C>) -> String {
         let mut status = open.folder.status();
         loop {
             let counter = match &*status.borrow_and_update() {
@@ -261,20 +271,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             ctx.child_token(),
         )
         .await?;
-        let open = Open::new(self.disk.clone(), self.clock.clone(), folder).await?;
-        let meta = open.view().meta.clone();
-        if meta.role != self.config.initial_role {
-            let what = format!("its table is the one of an {:?}", meta.role);
-            return Err(FolderError::Stopped(what));
-        }
-        if meta.role == Role::Home && meta.term.is_empty() {
-            let term = format!("{:032x}", self.random.next());
-            open.folder
-                .transition_meta(Role::Home, term, FollowsUpdate::Keep, false)
-                .await?;
-            open.look().await?;
-        }
-        Ok(open)
+        Open::new(self.disk.clone(), self.clock.clone(), folder).await
     }
 
     /// Waits until `path` is as wanted, or says why it will not be.

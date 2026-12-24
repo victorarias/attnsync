@@ -1311,109 +1311,97 @@ fn vfs_seeded_checkpoint_cancel_keeps_committed_ok_and_survives_power_loss() {
     );
 }
 
+/// After a failed fsync, a system reads the new bytes and takes them for written, though
+/// they are not on the disk. The next fsync says that all is well. Or it reads the old bytes
+/// again. Then the power goes, at any step of what comes after. The table is whole each time,
+/// and has each commit that was confirmed.
 #[test]
-fn vfs_reopen_after_failed_wal_fsync_then_power_loss_keeps_db_intact() {
-    // Regression test for Orchestrator Finding #5:
-    // After a committed batch, a subsequent batch whose WAL fsync fails, a
-    // reopen (which runs `wal_checkpoint(TRUNCATE)`), and a power loss before
-    // any new commit, `-wal` truncation MUST have been synced before handing
-    // out `Store` — otherwise `-wal` reverts on power loss over the newer main
-    // DB and `PRAGMA integrity_check` fails.
-    let db_dir = PathBuf::from("/f/.attn");
-    let db = db_dir.join("i.db");
-    let mut verified_cases = 0usize;
+fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
+    let dir = PathBuf::from("/f/.attn");
+    let db = dir.join("i.db");
+    // Long names, and more of them each time: a commit changes many pages and adds some.
+    let rows = |hash: u8| -> Vec<PathRow> {
+        let name = |i| format!("{:04}-{}", (i * 37) % 1000, "x".repeat(60));
+        let many = 40 + 10 * u64::from(hash);
+        (0..many).map(|i| file_row(&name(i), hash, i)).collect()
+    };
+    let open = async |st: &Storage| {
+        Store::open(
+            &db,
+            st.disk().db_backend(),
+            Role::Home,
+            CancellationToken::new(),
+        )
+        .await
+    };
+    // Two commits and a close. Says after each what a power loss must not take.
+    let work = async |st: &Storage, first: u8, acked: &AtomicU64| -> Result<(), StoreError> {
+        let store = open(st).await?;
+        for hash in [first, first + 1] {
+            store.apply_scan_batch(rows(hash), vec![], true).await?;
+            acked.store(u64::from(hash), Ordering::Relaxed);
+        }
+        store.close().await
+    };
+    let fault = |after, kind| Fault {
+        after,
+        kind,
+        under: Some(dir.clone()),
+    };
+    let run = async |seed, failed, stop| {
+        // Another one for each case: it draws which bytes the system reads again.
+        let seed = (seed << 32) + (failed << 16) + stop;
+        let st = Storage::new(&StorageConfig::default(), seed);
+        st.user_mkdir(&dir).expect("a folder");
+        let acked = AtomicU64::new(0);
+        work(&st, 1, &acked).await.expect("no fault yet");
+        st.arm(fault(failed, FaultKind::Fail));
+        let _ = work(&st, 3, &acked).await;
+        if st.fired().failed_syncs == 0 {
+            return st.fired();
+        }
+        // A part of this write gets to the disk, and nothing else that was not synced.
+        let lose_unsynced = true;
+        st.arm(fault(stop, FaultKind::Torn { lose_unsynced }));
+        let done = work(&st, 5, &acked).await;
+        let fired = st.fired();
+        st.disarm();
+        let what = format!("seed {seed:#x}, failed at {failed}, power loss at {stop}");
+        if fired.crashes == 0 {
+            done.unwrap_or_else(|e| panic!("{what}: a sync that failed before: {e}"));
+        }
+        st.restart();
 
-    for seed in 0..4u64 {
-        for fail_after in 0..80u64 {
-            let hit = block_on(seed, async {
-                let st = Storage::new(&StorageConfig::default(), seed);
-                st.user_mkdir(&db_dir).unwrap();
-                let disk = st.disk();
-                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
-                    .await
-                    .unwrap();
-                let make_rows = |a: u64, b: u64, h: u8| -> Vec<PathRow> {
-                    (a..b)
-                        .map(|i| {
-                            file_row(&format!("{:04}-{}", (i * 37) % 1000, "x".repeat(60)), h, i)
-                        })
-                        .collect()
-                };
-                s.apply_scan_batch(make_rows(0, 200 + seed, 1), vec![], true)
-                    .await
-                    .unwrap();
-                s.close().await.unwrap();
-
-                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
-                    .await
-                    .unwrap();
-                s.apply_scan_batch(make_rows(5, 6, 3), vec![], true)
-                    .await
-                    .unwrap();
-                let before = s.full_snapshot().await.unwrap();
-
-                st.arm(Fault {
-                    after: fail_after,
-                    kind: FaultKind::Fail,
-                    under: Some(db_dir.clone()),
-                });
-                let res = s
-                    .apply_scan_batch(make_rows(500, 540 + 3 * seed, 2), vec![], true)
-                    .await;
-                st.disarm();
-                if res.is_ok() {
-                    s.close().await.unwrap();
-                    return false;
+        let store = open(&st).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(store.damage().await.expect("a check"), None, "{what}");
+        let (_, paths, _) = store.full_snapshot().await.expect("rows");
+        let has = match paths.first().map(|row| &row.kind) {
+            Some(EntryKind::File { hash, .. }) => hash.0[0],
+            other => panic!("{what}: {other:?}"),
+        };
+        let mut whole = rows(has);
+        whole.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(paths, whole, "{what}: half a commit");
+        let acked = acked.load(Ordering::Relaxed);
+        assert!(u64::from(has) >= acked, "{what}: {has} lost {acked}");
+        store.close().await.expect("a close");
+        fired
+    };
+    // Each count goes on until there is no such step any more.
+    let mut cases = 0;
+    for seed in 0..2_u64 {
+        'failed: for failed in 0.. {
+            for stop in 0.. {
+                let fired = block_on(0, run(seed, failed, stop));
+                if fired.failed_writes == 0 {
+                    break 'failed;
                 }
-                drop(s);
-
-                // Reopen without power loss: if the unsynced WAL frames from the
-                // failed commit were recovered & checkpointed, `seen != before`.
-                let s = Store::open(&db, disk.db_backend(), Role::Home, CancellationToken::new())
-                    .await
-                    .unwrap();
-                let seen = s.full_snapshot().await.unwrap();
-                if seen == before {
-                    s.close().await.unwrap();
-                    return false;
+                if fired.failed_syncs == 0 || fired.crashes == 0 {
+                    break;
                 }
-
-                // Now simulate power loss before any new commit.
-                trigger_power_loss(&st, &disk).await;
-                drop(s);
-
-                let disk2 = st.restart();
-                let reopened = Store::open(
-                    &db,
-                    disk2.db_backend(),
-                    Role::Home,
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "DB open failed after reopen + power loss (seed={seed}, fail_after={fail_after}): {e:?}"
-                    )
-                });
-                let after_loss = reopened.full_snapshot().await.unwrap_or_else(|e| {
-                    panic!(
-                        "DB corrupted after reopen + power loss (seed={seed}, fail_after={fail_after}): {e:?}"
-                    )
-                });
-                assert_eq!(
-                    after_loss, seen,
-                    "reopened state changed after power loss (seed={seed}, fail_after={fail_after})"
-                );
-                reopened.close().await.unwrap();
-                true
-            });
-            if hit {
-                verified_cases += 1;
+                cases += 1;
             }
         }
     }
-    assert!(
-        verified_cases >= 4,
-        "expected at least 4 recovered-WAL cases across seeds, got {verified_cases}"
-    );
+    assert!(cases > 500, "{cases}");
 }

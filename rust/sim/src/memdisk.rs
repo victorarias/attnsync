@@ -208,6 +208,8 @@ pub struct Fired {
     pub losses: u64,
     pub torn: u64,
     pub failed_writes: u64,
+    /// Of those, how many were the fsync of a file.
+    pub failed_syncs: u64,
     /// Those of them that would have deleted a file.
     pub failed_deletes: u64,
 }
@@ -1288,7 +1290,23 @@ impl State {
 
     /// A failed fsync: every byte of the file not yet durable is dropped
     /// from write-back for good.
+    /// A system may drop pages that it takes for written, and read them from the disk again.
+    /// After a failed fsync that brings back the old bytes. Only the database is ever read
+    /// again after one: the engine throws a stage file away.
+    fn may_drop_lost_pages(&mut self, fs: usize, ino: u64) {
+        if self.fss[fs].inode(ino).writeback_lost.is_empty() || !self.rng.chance(50) {
+            return;
+        }
+        let inode = self.fss[fs].inode_mut(ino);
+        if let Body::File { data, durable } = &mut inode.body {
+            for (i, _) in (inode.writeback_lost.iter().enumerate()).filter(|(_, lost)| **lost) {
+                data[i] = durable.get(i).copied().unwrap_or(0);
+            }
+        }
+    }
+
     fn writeback_failed(&mut self, fs: usize, ino: u64) {
+        self.fired.failed_syncs += 1;
         let inode = self.fss[fs].inode_mut(ino);
         if let Body::File { data, durable } = &inode.body {
             let lost = &mut inode.writeback_lost;
@@ -2471,6 +2489,7 @@ impl VfsDisk for MemDisk {
                         format!("{} is read-only", path.display()),
                     ));
                 }
+                st.may_drop_lost_pages(fs, ino);
                 if let Some(inode) = st.fss[fs].inodes.get_mut(&ino) {
                     inode.open_count += 1;
                 }

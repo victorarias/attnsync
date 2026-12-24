@@ -25,7 +25,7 @@ use crate::types::{
     OfferedChange, PathRow, Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time,
     system_time_to_parts, u64_to_ordered_i64,
 };
-use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsSlot};
+use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsFile, VfsSlot};
 
 // Bounded backpressure queue for Native's single-folder SQLite thread. One
 // folder runs a serialized actor plus at most a handful of concurrent readers
@@ -666,6 +666,22 @@ impl Store {
                     Err(err)
                 }
             }
+        })
+        .await
+    }
+
+    /// What SQLite finds wrong with the table, or None. It reads all of it, so the
+    /// simulation and the tests use this, and the engine does not.
+    pub async fn damage(&self) -> Result<Option<String>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| {
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check;")
+                .map_err(map_sqlite_err)?;
+            let found = stmt
+                .query_map([], |r| r.get(0))
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<String>>>)
+                .map_err(map_sqlite_err)?;
+            Ok((found != ["ok"]).then(|| found.join(", ")))
         })
         .await
     }
@@ -1738,14 +1754,14 @@ fn native_create_exclusive(parent: &Path, name: &std::ffi::OsStr) -> io::Result<
     Ok(())
 }
 
-fn open_existing_connection(
+/// Connects to a database that exists, and holds its lock from then on.
+fn connect(
     real_path: &Path,
     vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
-    rolling_back: Arc<AtomicBool>,
-) -> Result<ConnState, StoreError> {
+) -> Result<Connection, StoreError> {
     // Open WITHOUT `SQLITE_OPEN_CREATE` and WITHOUT `SQLITE_OPEN_URI`.
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = match vfs_info {
+    let conn = match vfs_info {
         Some((slot, _)) => {
             Connection::open_with_flags_and_vfs(slot.virtual_path(), flags, VFS_NAME)
         }
@@ -1753,8 +1769,7 @@ fn open_existing_connection(
     }
     .map_err(map_sqlite_err)?;
 
-    let wal_pages = Arc::new(AtomicU32::new(0));
-    let init_res = (|| -> Result<(), StoreError> {
+    let checked = (|| -> Result<(), StoreError> {
         apply_base_pragmas(&conn, vfs_info.is_none())?;
 
         // Check `user_version` BEFORE switching to WAL or mutating the DB, so
@@ -1771,7 +1786,35 @@ fn open_existing_connection(
                 "existing database has user_version 0 (uninitialized or foreign)".into(),
             ));
         }
+        Ok(())
+    })();
+    if let Err(err) = checked {
+        disable_ckpt_on_close(&conn);
+        return Err(err);
+    }
+    Ok(conn)
+}
 
+fn open_existing_connection(
+    real_path: &Path,
+    vfs_info: Option<(&VfsSlot, &dyn VfsDisk)>,
+    rolling_back: Arc<AtomicBool>,
+) -> Result<ConnState, StoreError> {
+    let mut conn = connect(real_path, vfs_info)?;
+    let wal_path = wal_path_for(real_path);
+    // Under the lock, so nobody else writes the `-wal` meanwhile.
+    let written_again = write_wal_again(&wal_path, vfs_info.map(|(_, v)| v));
+    if !matches!(written_again, Ok(false)) {
+        disable_ckpt_on_close(&conn);
+        drop(conn);
+        written_again.map_err(StoreError::Io)?;
+        // This connection read the `-wal` before it was durable, and may have seen
+        // commits in it that are gone by now. The next one reads what is durable.
+        conn = connect(real_path, vfs_info)?;
+    }
+
+    let wal_pages = Arc::new(AtomicU32::new(0));
+    let init_res = (|| -> Result<(), StoreError> {
         enable_wal_verified(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sqlite_err)?;
@@ -1782,7 +1825,6 @@ fn open_existing_connection(
         // syncing `-wal`, a power loss before the next commit can revert the
         // truncation while the main DB retains the checkpointed frames, leaving
         // the database malformed.
-        let wal_path = wal_path_for(real_path);
         run_wal_checkpoint_truncate(&conn, &wal_path, vfs_info.map(|(_, v)| v))?;
 
         let wal_pages_hook = wal_pages.clone();
@@ -1815,7 +1857,7 @@ fn open_existing_connection(
 
     Ok(ConnState {
         conn: Some(conn),
-        wal_path: wal_path_for(real_path),
+        wal_path,
         wal_pages,
         rolling_back,
     })
@@ -1992,15 +2034,89 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(wal)
 }
 
-fn sync_wal_file(wal_path: &Path, vfs: Option<&dyn VfsDisk>) -> Result<(), StoreError> {
-    match vfs {
-        Some(v) => match v.open_file(wal_path, false, false, false) {
-            Ok((mut f, _)) => f.sync().map_err(StoreError::Io),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::Io(e)),
-        },
-        None => native_sync_file_if_exists(wal_path).map_err(StoreError::Io),
+/// The `-wal`, opened beside SQLite. Never the main file: on POSIX, closing any
+/// handle to that one gives up SQLite's lock on it.
+enum WalFile {
+    Vfs(Box<dyn VfsFile>),
+    Native(rustix::fd::OwnedFd),
+}
+
+impl WalFile {
+    fn open(path: &Path, vfs: Option<&dyn VfsDisk>) -> io::Result<Option<Self>> {
+        let opened = match vfs {
+            Some(v) => (v.open_file(path, false, false, false)).map(|(file, _)| Self::Vfs(file)),
+            None => native_open_file(path).map(Self::Native),
+        };
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
+
+    /// How many bytes it read. None at the end of the file.
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Vfs(file) => file.read_at(offset, buf),
+            Self::Native(fd) => Ok(rustix::io::pread(fd, buf, offset)?),
+        }
+    }
+
+    fn write_at(&mut self, mut offset: u64, mut bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Vfs(file) => file.write_at(offset, bytes),
+            Self::Native(fd) => {
+                while !bytes.is_empty() {
+                    let written = rustix::io::pwrite(&*fd, bytes, offset)?;
+                    offset += written as u64;
+                    bytes = &bytes[written..];
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        match self {
+            Self::Vfs(file) => file.sync(),
+            Self::Native(fd) => native_fsync_fd(fd),
+        }
+    }
+}
+
+fn sync_wal_file(wal_path: &Path, vfs: Option<&dyn VfsDisk>) -> Result<(), StoreError> {
+    match WalFile::open(wal_path, vfs).map_err(StoreError::Io)? {
+        Some(mut wal) => wal.sync().map_err(StoreError::Io),
+        None => Ok(()),
+    }
+}
+
+/// Writes what is in the `-wal` once more, in place, and syncs it. Whether there was
+/// anything in it. After a clean close there is not.
+///
+/// When an fsync fails, Linux takes the pages for written all the same. A program still
+/// reads the new bytes, and the next fsync says that all is well, but they are not on the
+/// disk. SQLite would take the commit that failed for a good one and copy it into the
+/// main file. A power loss halfway would leave the main file in pieces, and nothing in
+/// the `-wal` to mend it. Bytes that are written again are on the disk after the sync.
+fn write_wal_again(wal_path: &Path, vfs: Option<&dyn VfsDisk>) -> io::Result<bool> {
+    let Some(mut wal) = WalFile::open(wal_path, vfs)? else {
+        return Ok(false);
+    };
+    let mut buf = vec![0; 1 << 20];
+    let mut offset = 0;
+    loop {
+        let read = wal.read_at(offset, &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        wal.write_at(offset, &buf[..read])?;
+        offset += read as u64;
+    }
+    if offset > 0 {
+        wal.sync()?;
+    }
+    Ok(offset > 0)
 }
 
 fn run_wal_checkpoint_truncate(
@@ -2061,24 +2177,15 @@ fn native_sync_dir(dir: &Path) -> io::Result<()> {
     native_fsync_fd(&fd)
 }
 
-fn native_sync_file_if_exists(path: &Path) -> io::Result<()> {
+fn native_open_file(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags, openat};
-    use rustix::io::Errno;
 
-    let Some(fname) = path.file_name() else {
-        return Ok(());
-    };
+    let fname = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let parent_fd = open_native_dir(db_parent(path))?;
-    match openat(
-        &parent_fd,
-        fname,
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => native_fsync_fd(&fd),
-        Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(io::Error::from(e)),
-    }
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(openat(&parent_fd, fname, flags, Mode::empty())?)
 }
 
 fn with_write_tx<T>(

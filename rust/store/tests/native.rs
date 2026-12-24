@@ -1923,3 +1923,30 @@ async fn an_answer_after_a_restart_still_means_something() {
     assert!(store.list_offers().await.unwrap().is_empty());
     store.close().await.unwrap();
 }
+
+/// The program ends without a close, and the `-wal` stays: longer than the piece in which
+/// the next open writes it again. All of it is still there afterwards.
+#[tokio::test]
+async fn a_long_wal_is_whole_after_the_next_open() {
+    let (_tmp, root) = temp_root();
+    let db = root.join("i.db");
+    let open = || Store::open(&db, DbBackend::Native, Role::Home, CancellationToken::new());
+    let store = open().await.unwrap();
+    let row = |i: u32| {
+        let path = format!("{i:05}-{}", "x".repeat(80));
+        sample_file(&path, i as u8, false, u64::from(i), UNIX_EPOCH)
+    };
+    let rows: Vec<PathRow> = (0..4_000).map(row).collect();
+    store
+        .apply_scan_batch(rows.clone(), vec![], true)
+        .await
+        .unwrap();
+    drop(store);
+    let wal = std::fs::metadata(root.join("i.db-wal")).unwrap().len();
+    assert!(wal > 1 << 20, "{wal} bytes are no long -wal");
+
+    let store = open().await.unwrap();
+    assert_eq!(store.damage().await.unwrap(), None);
+    assert!(store.list_paths(None).await.unwrap() == rows, "rows differ");
+    store.close().await.unwrap();
+}

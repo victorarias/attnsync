@@ -1313,8 +1313,8 @@ fn vfs_seeded_checkpoint_cancel_keeps_committed_ok_and_survives_power_loss() {
 
 /// After a failed fsync, a system reads the new bytes and takes them for written, though
 /// they are not on the disk. The next fsync says that all is well. Or it reads the old bytes
-/// again. Then the power goes, at any step of what comes after. The table is whole each time,
-/// and has each commit that was confirmed.
+/// again. Then the power goes, or another step fails, at any step of what comes after. The
+/// table is whole each time, and has each commit that was confirmed.
 #[test]
 fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
     let dir = PathBuf::from("/f/.attn");
@@ -1348,7 +1348,7 @@ fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
         kind,
         under: Some(dir.clone()),
     };
-    let run = async |seed, failed, stop| {
+    let run = async |seed, failed, kind, stop| {
         // Another one for each case: it draws which bytes the system reads again.
         let seed = (seed << 32) + (failed << 16) + stop;
         let st = Storage::new(&StorageConfig::default(), seed);
@@ -1358,16 +1358,15 @@ fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
         st.arm(fault(failed, FaultKind::Fail));
         let _ = work(&st, 3, &acked).await;
         if st.fired().failed_syncs == 0 {
-            return st.fired();
+            return (st.fired(), true);
         }
-        // A part of this write gets to the disk, and nothing else that was not synced.
-        let lose_unsynced = true;
-        st.arm(fault(stop, FaultKind::Torn { lose_unsynced }));
+        st.arm(fault(stop, kind));
         let done = work(&st, 5, &acked).await;
         let fired = st.fired();
         st.disarm();
-        let what = format!("seed {seed:#x}, failed at {failed}, power loss at {stop}");
-        if fired.crashes == 0 {
+        let what = format!("seed {seed:#x}, failed at {failed}, then {kind:?} at {stop}");
+        let is_over = fired.crashes == 0 && fired.failed_writes == 1;
+        if is_over {
             done.unwrap_or_else(|e| panic!("{what}: a sync that failed before: {e}"));
         }
         st.restart();
@@ -1385,18 +1384,21 @@ fn vfs_failed_sync_then_power_loss_at_any_later_step_keeps_the_table_whole() {
         let acked = acked.load(Ordering::Relaxed);
         assert!(u64::from(has) >= acked, "{what}: {has} lost {acked}");
         store.close().await.expect("a close");
-        fired
+        (fired, is_over)
     };
+    // Of the write that tears, a part gets to the disk, and nothing else that was not synced.
+    let lose_unsynced = true;
+    let kinds = [FaultKind::Torn { lose_unsynced }, FaultKind::Fail];
     // Each count goes on until there is no such step any more.
     let mut cases = 0;
-    for seed in 0..2_u64 {
-        'failed: for failed in 0.. {
+    'failed: for failed in 0.. {
+        for (seed, kind) in [(0_u64, kinds[0]), (1, kinds[0]), (2, kinds[1])] {
             for stop in 0.. {
-                let fired = block_on(0, run(seed, failed, stop));
+                let (fired, is_over) = block_on(0, run(seed, failed, kind, stop));
                 if fired.failed_writes == 0 {
                     break 'failed;
                 }
-                if fired.failed_syncs == 0 || fired.crashes == 0 {
+                if is_over {
                     break;
                 }
                 cases += 1;

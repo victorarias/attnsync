@@ -967,41 +967,45 @@ fn an_audit_ends_without_an_error_if_the_watcher_loses_news() {
 }
 
 /// People write so much around the hourly scan that the watcher says it lost some of it. So
-/// the engine knew that it did not know all, and that is no audit error.
+/// the engine knew that it did not know all, and that is no audit error. The last loss comes
+/// before the scan, or after it.
 #[test]
 fn what_a_watcher_says_it_lost_is_no_audit_error() {
-    block_on(1, async {
-        let cfg = StorageConfig {
-            watch_capacity: 4,
-            // So the scan begins when the hour is up, to the millisecond.
-            max_latency_us: 0,
-            ..StorageConfig::default()
-        };
-        let m = Machine::new(&cfg, 1);
-        let hour = m.clock.instant() + Duration::from_secs(3_600);
-        let folder = m.open().await;
-        folder.wait_scan_current().await.unwrap();
-        for ms in 0..100 {
-            let at = hour + Duration::from_millis(ms) - Duration::from_millis(50);
-            m.clock.sleep_until(at).await;
-            (0..10).for_each(|n| m.write(&format!("{ms}-{n}"), b"new"));
-        }
-        folder.wait_scan_current().await.unwrap();
-        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
-        let status = folder.status().borrow().clone();
-        assert!(
-            matches!(
-                status,
-                FolderStatus::Running {
-                    unnoticed: None,
-                    ..
-                }
-            ),
-            "{status:?}"
-        );
-        folder.close().await.unwrap();
-        m.all_tasks_end().await;
-    });
+    for losses in [1, 100] {
+        block_on(1, async {
+            let cfg = StorageConfig {
+                watch_capacity: 4,
+                // So the scan begins when the hour is up, to the millisecond.
+                max_latency_us: 0,
+                ..StorageConfig::default()
+            };
+            let m = Machine::new(&cfg, 1);
+            let hour = m.clock.instant() + Duration::from_secs(3_600);
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            for ms in 0..losses {
+                let at = hour + Duration::from_millis(ms) - Duration::from_millis(50);
+                m.clock.sleep_until(at).await;
+                (0..10).for_each(|n| m.write(&format!("{ms}-{n}"), b"new"));
+            }
+            // The verdict of an audit would be here by then.
+            m.sleep(Duration::from_secs(20)).await;
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            let status = folder.status().borrow().clone();
+            assert!(
+                matches!(
+                    status,
+                    FolderStatus::Running {
+                        unnoticed: None,
+                        ..
+                    }
+                ),
+                "{status:?}"
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
 }
 
 /// The watcher has failed, as when the system has no more watches to give, and

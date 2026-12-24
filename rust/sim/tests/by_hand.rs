@@ -42,6 +42,7 @@ impl Link for Stream {
 /// The engine, and the other end of its connection.
 struct ByHand {
     engine: Engine<MemDisk, SimClock>,
+    role: RoleSpec,
     storage: Storage,
     clock: SimClock,
     stream: DuplexStream,
@@ -71,19 +72,20 @@ impl ByHand {
             CancellationToken::new(),
             storage.clock(),
         );
-        let drawn = AtomicU64::new(1);
+        // An engine leaves out the lowest bit where SQLite has no room for it.
+        let drawn = AtomicU64::new(2);
         let cfg = EngineConfig {
             data_dir: "/data".into(),
             trash_dir: "/trash".into(),
             machine: MachineTag::parse(ENGINE).expect("a machine tag"),
-            random: Random::new(move || u128::from(drawn.fetch_add(1, Ordering::Relaxed))),
+            random: Random::new(move || u128::from(drawn.fetch_add(2, Ordering::Relaxed))),
         };
         let folder = FolderSpec {
             id: FOLDER.into(),
             root: ROOT.into(),
             marker: ".attn/marker".into(),
             ignores: Vec::new(),
-            role,
+            role: role.clone(),
         };
         let engine = Engine::open(&cfg, vec![folder], &disk, clock.clone(), &tracker, &ctx);
         let mut events = engine.events();
@@ -97,6 +99,7 @@ impl ByHand {
         }
         Self {
             engine,
+            role,
             storage,
             clock,
             stream: tokio::io::duplex(1).0,
@@ -172,6 +175,12 @@ impl ByHand {
 
     /// Answers the outpost's hello as a home without files.
     async fn greets(&mut self) {
+        self.greets_with(1, Vec::new()).await;
+    }
+
+    /// Answers the outpost's hello as a home that has `files`. It took no offer that is
+    /// still open.
+    async fn greets_with(&mut self, counter: u64, files: Vec<Entry>) {
         let Some(Frame::Hello(port, hello)) = self.hear().await else {
             panic!("an outpost says hello first");
         };
@@ -181,16 +190,55 @@ impl ByHand {
             trusted: hello.agreed.is_some(),
             ignores: ignores(),
         };
+        let changes = Msg::Changes {
+            put: files,
+            gone: Vec::new(),
+        };
         let recent = Msg::RecentAnswer {
-            counter: 1,
+            counter,
             accepted: Vec::new(),
         };
         self.say(&[
             Frame::Welcome(port, welcome),
-            Frame::Folder(port, Msg::At { counter: 1 }),
+            Frame::Folder(port, changes),
+            Frame::Folder(port, Msg::At { counter }),
             Frame::Folder(port, recent),
         ])
         .await;
+    }
+
+    /// The outpost's next offer about `path`, and where the answer goes.
+    async fn offers(&mut self, path: &str) -> (Port, OpId, Change) {
+        while let Some(frame) = self.hear().await {
+            if let Frame::Folder(port, Msg::Offer { op, change }) = frame {
+                let (Change::Put {
+                    new: Entry { path: p, .. },
+                    ..
+                }
+                | Change::Delete { path: p, .. }
+                | Change::RenameCase { from: p, .. }) = &change;
+                if p.as_str() == path {
+                    return (port.turned(), op, change);
+                }
+            }
+        }
+        panic!("the outpost has gone");
+    }
+
+    /// What the home has, as it says in its first state.
+    async fn first_state(&mut self) -> Vec<Entry> {
+        let recent = Msg::Recent { ops: Vec::new() };
+        self.say(&[hello(0), Frame::Folder(Port::mine(0), recent)])
+            .await;
+        let mut has = Vec::new();
+        while let Some(frame) = self.hear().await {
+            match frame {
+                Frame::Folder(_, Msg::Changes { put, .. }) => has.extend(put),
+                Frame::Folder(_, Msg::At { .. }) => return has,
+                _ => {}
+            }
+        }
+        panic!("the home has gone");
     }
 
     /// The home's state after it accepted offer `op`.
@@ -306,13 +354,14 @@ impl ByHand {
         self.tracker.wait().await;
     }
 
-    /// The program of an outpost dies now, and starts again.
-    async fn dies(self) -> Self {
+    /// The program dies now, and starts again. Meanwhile a person does `act`.
+    async fn dies(self, act: impl FnOnce(&Storage)) -> Self {
         // From here on, nothing it writes gets to the disk.
-        let storage = self.storage.clone();
+        let (storage, role) = (self.storage.clone(), self.role.clone());
         let disk = storage.restart();
         self.stop().await;
-        let mut again = Self::start(storage, disk, RoleSpec::OutpostOf(OTHER.into())).await;
+        act(&storage);
+        let mut again = Self::start(storage, disk, role).await;
         again.connect(1 << 20).await;
         again
     }
@@ -894,11 +943,106 @@ fn an_outpost_that_dies_still_knows_what_it_offered() {
         let written = outpost.storage.user_write(note, b"a note", true);
         written.expect("an edit");
         let (_, op) = outpost.is_offered().await;
-        let mut outpost = outpost.dies().await;
+        let mut outpost = outpost.dies(|_| ()).await;
         outpost.greets().await;
         let asks = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Recent { ops }) if ops.contains(&op));
         assert!(outpost.hears(asks).await, "it has forgotten {op:?}");
         outpost.stop().await;
+    });
+}
+
+/// So many new files that a first scan takes much longer than a connection.
+fn write_many(storage: &Storage) {
+    for n in 0..300 {
+        let path = format!("/notes/many/{n}");
+        let written = storage.user_write(Path::new(&path), path.as_bytes(), true);
+        written.expect("an edit");
+    }
+}
+
+/// Someone deletes a note on an outpost. Before the home has taken that, the program ends,
+/// and the note is put back. The table still says that it is deleted. When the program
+/// starts, it first looks at the disk. Otherwise the home would delete the note.
+#[test]
+fn an_outpost_that_starts_offers_what_is_on_its_disk() {
+    block_on(0, async {
+        let mut outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        outpost.greets().await;
+        let note = Path::new("/notes/note.md");
+        let written = outpost.storage.user_write(note, b"a note", true);
+        written.expect("an edit");
+        let (port, op, Change::Put { new, .. }) = outpost.offers("note.md").await else {
+            panic!("it offers a new file");
+        };
+        let changes = Msg::Changes {
+            put: vec![new.clone()],
+            gone: Vec::new(),
+        };
+        let answer = Msg::Answer {
+            op,
+            counter: 2,
+            result: Ok(()),
+        };
+        let accepted = [changes, Msg::At { counter: 2 }, answer];
+        let accepted = accepted.map(|msg| Frame::Folder(port, msg));
+        outpost.say(&accepted).await;
+        outpost.storage.user_remove(note).expect("a delete");
+        let (_, _, change) = outpost.offers("note.md").await;
+        assert!(matches!(change, Change::Delete { .. }), "{change:?}");
+
+        let back = b"it is back";
+        let mut outpost = outpost
+            .dies(|storage| {
+                write_many(storage);
+                storage.user_write(note, back, true).expect("an edit");
+            })
+            .await;
+        outpost.greets_with(2, vec![new]).await;
+        let (_, _, change) = outpost.offers("note.md").await;
+        let is_right = |new: &Entry| new.size == back.len() as u64;
+        assert!(
+            matches!(&change, Change::Put { new, .. } if is_right(new)),
+            "{change:?}"
+        );
+        outpost.stop().await;
+    });
+}
+
+/// The same at the home: one note was edited and a deleted one put back while the program
+/// did not run. The first state that an outpost hears has both. Otherwise it would delete
+/// the one, and get the old text of the other.
+#[test]
+fn a_home_that_starts_says_what_is_on_its_disk() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let (edited, deleted) = (Path::new("/notes/a.md"), Path::new("/notes/z.md"));
+        for note in [edited, deleted] {
+            let written = home.storage.user_write(note, b"a note", true);
+            written.expect("an edit");
+        }
+        home.say(&[hello(0)]).await;
+        let has_both = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Changes { put, .. }) if put.len() == 2);
+        assert!(home.hears(has_both).await);
+        home.storage.user_remove(deleted).expect("a delete");
+        let has_one = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Changes { gone, .. }) if gone.len() == 1);
+        assert!(home.hears(has_one).await);
+
+        let text = b"another text";
+        let mut home = home
+            .dies(|storage| {
+                write_many(storage);
+                for note in [edited, deleted] {
+                    storage.user_write(note, text, true).expect("an edit");
+                }
+            })
+            .await;
+        let has = home.first_state().await;
+        for name in ["a.md", "z.md"] {
+            let entry = has.iter().find(|entry| entry.path.as_str() == name);
+            let size = entry.map(|entry| entry.size);
+            assert_eq!(size, Some(text.len() as u64), "{name}");
+        }
+        home.stop().await;
     });
 }
 

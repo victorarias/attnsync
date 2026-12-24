@@ -1,0 +1,3 @@
+An outpost got an old backup of its table and offered a file from it that was deleted
+since. The home still had that content as a conflict copy, so it made the file, and
+deleted it 76 ms later. The judge took the old copy for what had become of the file.

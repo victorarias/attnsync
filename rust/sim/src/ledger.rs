@@ -146,7 +146,7 @@ pub fn under_their_names(tree: &Tree) -> BTreeSet<Value> {
 }
 
 /// The conflict copies of what the file itself holds too.
-fn doubled(tree: &Tree) -> impl Iterator<Item = (&String, Value)> {
+pub fn doubled(tree: &Tree) -> impl Iterator<Item = (&String, Value)> {
     let named = under_their_names(tree);
     tree.iter()
         .filter(|(path, item)| !matches!(item, Item::Dir) && fold_key(path) != original(path))
@@ -317,6 +317,11 @@ impl Ledger {
         Some(self.made.get(v)?.by)
     }
 
+    /// Whether a machine can hold this in the file and in a conflict copy of it too.
+    pub fn may_be_doubled(&self, v: &Value) -> bool {
+        self.was_forgotten || self.doubled.contains(v)
+    }
+
     /// Whether a person replaced this, and it may come back all the same.
     pub fn may_return(&self, v: &Value) -> bool {
         let made = self.made.get(v);
@@ -442,7 +447,7 @@ impl Ledger {
             }
         }
         for (path, v) in doubled(tree) {
-            if !self.was_forgotten && !self.doubled.contains(&v) {
+            if !self.may_be_doubled(&v) {
                 found.renamed.push(format!(
                     "machine {m} holds {path}, and the file itself holds the same"
                 ));

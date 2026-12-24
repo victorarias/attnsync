@@ -9,7 +9,7 @@ use attnsync_kernel::fold_key;
 
 use crate::clock::now;
 use crate::driver::{HOME, Kind, MachineId};
-use crate::ledger::{Ledger, Value, under_their_names, value, values};
+use crate::ledger::{Ledger, Value, doubled, under_their_names, value, values};
 use crate::memdisk::{Item, Tree};
 
 /// How long an engine may take to put what it moved aside under another name.
@@ -275,7 +275,13 @@ impl Handling {
                 let took = self.away[m].get(*v).copied().unwrap_or(came);
                 let old = self.named.get(*v).is_some_and(|at| took > *at + LOOKED);
                 let is_copy = !named.contains(*v);
+                // An outpost can offer again what the home has only as a conflict copy, from
+                // an old table, and take it back. Then the copy is not what became of it.
+                let was_doubled = ledger.may_be_doubled(v)
+                    && doubled(before).any(|(_, d)| d == **v)
+                    && !is_there(after, &v.0);
                 old && is_copy
+                    && !was_doubled
                     && !had_copies.contains(*v)
                     && !ledger.is_respelled(&v.0)
                     && !ledger.may_return(v)

@@ -15,7 +15,7 @@ use attnsync_link::{
     Change, Ended, Entry, Frame, Hello, Ignores, Link, Msg, OpId, Port, Problem, Refusal, Status,
     TermId, Welcome,
 };
-use attnsync_sim::{MemDisk, SimClock, Storage, StorageConfig, block_on};
+use attnsync_sim::{Item, MemDisk, SimClock, Storage, StorageConfig, block_on};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -65,8 +65,27 @@ impl ByHand {
         by_hand
     }
 
-    /// The engine starts on what `disk` holds. Nothing is connected.
+    /// The engine starts on what `disk` holds, and has opened its folder. Nothing is
+    /// connected.
     async fn start(storage: Storage, disk: MemDisk, role: RoleSpec) -> Self {
+        let started = Self::begin(storage, disk, role);
+        started.has_errors(<[_]>::is_empty).await;
+        started
+    }
+
+    /// Waits until the folder's errors are as wanted.
+    async fn has_errors(&self, wanted: impl Fn(&[Problem]) -> bool) {
+        let mut events = self.engine.events();
+        loop {
+            let status = self.engine.status(FOLDER, OTHER).expect("the folder");
+            if wanted(&status.errors) {
+                return;
+            }
+            events.changed().await.expect("the engine runs");
+        }
+    }
+
+    fn begin(storage: Storage, disk: MemDisk, role: RoleSpec) -> Self {
         let (tracker, ctx, clock) = (
             TaskTracker::new(),
             CancellationToken::new(),
@@ -88,15 +107,6 @@ impl ByHand {
             role: role.clone(),
         };
         let engine = Engine::open(&cfg, vec![folder], &disk, clock.clone(), &tracker, &ctx);
-        let mut events = engine.events();
-        while !engine
-            .status(FOLDER, OTHER)
-            .expect("the folder")
-            .errors
-            .is_empty()
-        {
-            events.changed().await.expect("the engine runs");
-        }
         Self {
             engine,
             role,
@@ -1044,6 +1054,62 @@ fn a_home_that_starts_says_what_is_on_its_disk() {
         }
         home.stop().await;
     });
+}
+
+/// The table is damaged on the disk, at its start or further in. The engine says so. It does
+/// not take the table for an empty one, tells nobody anything, and touches no file. Once
+/// someone deletes the table, the folder goes on.
+#[test]
+fn a_table_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
+    let outpost = RoleSpec::OutpostOf(OTHER.into());
+    for (role, from) in [
+        (RoleSpec::Home, 0),
+        (RoleSpec::Home, 4096),
+        (outpost.clone(), 0),
+        (outpost, 4096),
+    ] {
+        block_on(0, async {
+            let before = ByHand::new(role.clone(), 1 << 20).await;
+            let storage = before.storage.clone();
+            let note = Path::new("/notes/note.md");
+            storage.user_write(note, b"a note", true).expect("an edit");
+            before.stop().await;
+
+            let (data, table) = (Path::new("/data"), Path::new("/data/notes.sqlite"));
+            let Some(Item::File { mut content, .. }) =
+                storage.tree(data, &[]).remove("notes.sqlite")
+            else {
+                panic!("it has a table");
+            };
+            content[from..].fill(0x5a);
+            let written = storage.user_write(table, &content, false);
+            written.expect("damage");
+            let files = |storage: &Storage| {
+                let notes = storage.tree(Path::new(ROOT), &[".attn"]);
+                (storage.tree(data, &[]).remove("notes.sqlite"), notes)
+            };
+            let damaged = files(&storage);
+
+            let mut after = ByHand::begin(storage.clone(), storage.restart(), role.clone());
+            let about_the_table = |e: &Problem| e.what.contains("database");
+            after
+                .has_errors(|all| all.iter().any(about_the_table))
+                .await;
+            after.connect(1 << 20).await;
+            after.say(&[hello(0)]).await;
+            let minute = after.clock.instant() + Duration::from_secs(60);
+            let clock = after.clock.clone();
+            tokio::select! {
+                said = after.hears(is_change) => assert!(!said, "{role:?} says what it has"),
+                () = clock.sleep_until(minute) => {}
+            }
+            assert!(files(&storage) == damaged, "{role:?} changed a file");
+
+            storage.user_remove(table).expect("a delete");
+            after.has_errors(<[_]>::is_empty).await;
+            after.stop().await;
+        });
+    }
 }
 
 /// A laptop was in sync, slept for ten minutes, and wakes up. Until it has heard from the

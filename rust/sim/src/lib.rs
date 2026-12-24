@@ -16,6 +16,12 @@
 //! What an engine takes away on the way, nobody having replaced it, is back at once,
 //! and in a conflict the home's version keeps the name (`handling`).
 //!
+//! With `Plan::home_moves` the driver also plays attn's part in moving the home: it asks the
+//! home to freeze, lets the target take over, and ends the move or rolls it back, while
+//! people work on, also where the folder is closed ([`Turn`]). Machines get old backups back
+//! meanwhile. A home must not change its agreed list, and one term and counter must mean one
+//! content for ever, whatever backup came back (`tables`).
+//!
 //! Then faults stop, the engines must converge, the folders must be equal, and
 //! what people wrote must be there: each content that nobody saw and replaced,
 //! and none that somebody did (`ledger`). Every task must end when its engine
@@ -51,8 +57,8 @@ mod workload;
 
 pub use clock::SimClock;
 pub use driver::{
-    ENGINE_DIR, FOLDER, Failure, HOME, Kind, Machine, MachineId, Outcome, Plan, Stats, Step,
-    System, TRASH, Table, block_on, play, run,
+    ENGINE_DIR, FOLDER, Failure, HOME, Kind, Machine, MachineId, NewRole, Outcome, Plan, Stats,
+    Step, System, TRASH, Table, Turn, block_on, play, run,
 };
 pub use life::Life;
 pub use link::{Conn, SimLink, SimRead, SimWrite, connect};

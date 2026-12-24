@@ -55,6 +55,7 @@ fn there(made: io::Result<()>) -> io::Result<()> {
 
 impl System for Real {
     type Node = Node;
+    type Frozen = ();
 
     async fn start(m: Machine) -> io::Result<Node> {
         let (data, trash) = (Path::new(DATA), Path::new(TRASH));
@@ -69,7 +70,7 @@ impl System for Real {
         let role = if m.is_home() {
             RoleSpec::Home
         } else {
-            RoleSpec::OutpostOf(name(HOME))
+            RoleSpec::OutpostOf(name(m.home))
         };
         let cfg = EngineConfig {
             data_dir: data.into(),
@@ -164,6 +165,7 @@ impl System for Real {
         let agreed = store.list_agreed().await.expect("agreed rows");
         let offers = store.list_offers().await.expect("offers").len();
         let tables = Tables {
+            is_home: meta.role == Role::Home,
             term: meta.term,
             counter: meta.counter,
             originals: rows.iter().filter_map(original).collect(),

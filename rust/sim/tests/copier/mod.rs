@@ -43,6 +43,7 @@ pub enum Node {
 
 impl<const BUG: u8> System for Copier<BUG> {
     type Node = Node;
+    type Frozen = ();
 
     async fn start(m: Machine) -> io::Result<Node> {
         if BUG == LEAKS_A_TASK {

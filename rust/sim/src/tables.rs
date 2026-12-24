@@ -15,6 +15,8 @@ const OFFERS: usize = 64;
 /// What the table of one machine says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tables {
+    /// Whether it is the table of a home.
+    pub is_home: bool,
     pub term: String,
     pub counter: u64,
     /// What is in the folder.
@@ -34,6 +36,10 @@ pub struct History {
     /// after the other.
     held: Vec<BTreeSet<(String, Kind)>>,
     states: BTreeMap<(String, u64), BTreeMap<String, Kind>>,
+    /// The machines that are or were the home.
+    homes: BTreeSet<MachineId>,
+    /// What the agreed list of each machine says while it is the home.
+    kept: Vec<Option<BTreeMap<String, Kind>>>,
 }
 
 fn kind_of(item: &Item) -> Kind {
@@ -54,7 +60,19 @@ impl History {
         Self {
             held: vec![BTreeSet::new(); machines],
             states: BTreeMap::new(),
+            homes: BTreeSet::from([HOME]),
+            kept: vec![None; machines],
         }
+    }
+
+    pub fn home_is(&mut self, m: MachineId) {
+        self.homes.insert(m);
+        self.kept[m] = None;
+    }
+
+    /// The agreed list of machine `m` can be another one from now on.
+    pub fn forgets(&mut self, m: MachineId) {
+        self.kept[m] = None;
     }
 
     /// Machine `m` went from `before` to `after`.
@@ -68,6 +86,7 @@ impl History {
     /// What is wrong with the table of machine `m`.
     pub fn check(&mut self, m: MachineId, tables: &Tables) -> Option<String> {
         let Tables {
+            is_home,
             term,
             counter,
             rows,
@@ -90,13 +109,23 @@ impl History {
                 Some(format!("{original}{}", &path[end..]))
             });
             let names: Vec<String> = old_names.chain([path.clone()]).collect();
-            for who in [m, HOME] {
-                let held = |name: &String| self.held[who].contains(&(fold_key(name), kind.clone()));
-                if !names.iter().any(held) {
-                    return Some(format!(
-                        "machine {m} says that {path} was agreed as {kind:?}, and machine {who} never held that"
-                    ));
-                }
+            let held = |who: &MachineId| {
+                let held = &self.held[*who];
+                names
+                    .iter()
+                    .any(|name| held.contains(&(fold_key(name), kind.clone())))
+            };
+            let nobody = if !held(&m) {
+                Some("that machine")
+            } else if !self.homes.iter().any(held) {
+                Some("a home")
+            } else {
+                None
+            };
+            if let Some(who) = nobody {
+                return Some(format!(
+                    "machine {m} says that {path} was agreed as {kind:?}, and {who} never held that"
+                ));
             }
             let folder = path.rfind('/').map(|i| &path[..i]);
             if folder.is_some_and(|folder| agreed.get(folder) != Some(&Kind::Folder)) {
@@ -110,11 +139,19 @@ impl History {
                 "machine {m} noted {offers} offers, more than the home remembers"
             ));
         }
-        if m == HOME && *counter > 0 {
+        if *is_home {
+            let kept = self.kept[m].get_or_insert_with(|| agreed.clone());
+            if kept != agreed {
+                return Some(format!(
+                    "machine {m} is the home and has changed its agreed list from {kept:?} to {agreed:?}"
+                ));
+            }
+        }
+        if *is_home && !term.is_empty() && *counter > 0 {
             let state = (term.clone(), *counter);
             if let Some(before) = self.states.get(&state) {
                 if before != rows {
-                    return Some(format!("the home's {state:?} means two things"));
+                    return Some(format!("{state:?} of a home means two things"));
                 }
             } else {
                 self.states.insert(state, rows.clone());

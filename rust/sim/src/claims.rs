@@ -67,6 +67,8 @@ pub struct Rule {
     pub watch_lag: Duration,
     /// When the home's engine started.
     pub home_up: Instant,
+    /// When another machine became the home. All that it has is news then.
+    pub moved_at: Option<Instant>,
     /// How long an engine takes to notice that its link is silent.
     pub deadline: Duration,
 }
@@ -174,6 +176,7 @@ impl Changes {
             }
             let at_home = h.last.iter().filter(|(other, _)| leads_there(other));
             let changed = at_home.map(|(_, change)| change.at).max();
+            let changed = changed.max(rule.moved_at);
             let told = changed.and_then(|at| match h.tree.contains_key(path) {
                 true => Some(up.max(Some(at))? + TOLD),
                 false => Some(up.max(last)? + DELETE_TOLD),

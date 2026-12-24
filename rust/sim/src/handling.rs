@@ -43,6 +43,7 @@ pub const OPENED: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct Handling {
+    home: MachineId,
     /// On each machine, what an engine took away and nobody had replaced, and when.
     away: Vec<BTreeMap<Value, Instant>>,
     /// Of these, what the engine had swapped in just before, over something that a person
@@ -116,6 +117,7 @@ fn is_there(tree: &Tree, path: &str) -> bool {
 impl Handling {
     pub fn new(machines: usize) -> Self {
         Self {
+            home: HOME,
             away: vec![BTreeMap::new(); machines],
             swapped_out: vec![BTreeSet::new(); machines],
             swapped_in: vec![BTreeMap::new(); machines],
@@ -244,7 +246,7 @@ impl Handling {
                 self.held[m].insert(key, now());
             }
         }
-        if m != HOME {
+        if m != self.home {
             return None;
         }
         for (path, _) in self.at_home.extract_if(.., |path, _| !there.contains(path)) {
@@ -276,10 +278,11 @@ impl Handling {
                 let old = self.named.get(*v).is_some_and(|at| took > *at + LOOKED);
                 let is_copy = !named.contains(*v);
                 // An outpost can offer again what the home has only as a conflict copy, from
-                // an old table, and take it back. Then the copy is not what became of it.
+                // an old table, and take it back. Or a person deletes one of the two, also on
+                // another machine. Then the copy is not what became of it.
                 let was_doubled = ledger.may_be_doubled(v)
-                    && doubled(before).any(|(_, d)| d == **v)
-                    && !is_there(after, &v.0);
+                    && (ledger.was_let_go_in_place(v)
+                        || doubled(before).any(|(_, d)| d == **v) && !is_there(after, &v.0));
                 old && is_copy
                     && !was_doubled
                     && !had_copies.contains(*v)
@@ -307,7 +310,7 @@ impl Handling {
     /// It has to compare again then, before it puts something else there. For that an
     /// outpost needs its connection, and the home needs none.
     fn was_respelled(&self, m: MachineId, name: &str, freed: Instant) -> bool {
-        m != HOME
+        m != self.home
             && self.respelled[m].iter().any(|(respelled, at)| {
                 let is_close = freed <= *at + LOOKED && *at <= freed + LOOKED;
                 is_close && name.starts_with(respelled.as_str()) && are_related(respelled, name)
@@ -355,7 +358,7 @@ impl Handling {
     pub fn crashed(&mut self, m: MachineId, tree: &Tree) {
         self.away[m].clear();
         self.freed[m].clear();
-        if m == HOME {
+        if m == self.home {
             let named = under_their_names(tree);
             self.named.retain(|v, _| named.contains(v));
         }
@@ -368,6 +371,24 @@ impl Handling {
 
     pub fn stopped(&mut self, m: MachineId) {
         self.stopping[m] = None;
+    }
+
+    /// Machine `m` is the home from now on, and holds `tree`. What the last home had at a
+    /// name too, the home has had there since then.
+    pub fn home_is(&mut self, m: MachineId, tree: &Tree) {
+        self.home = m;
+        self.connected[m] = None;
+        self.freed[m].clear();
+        let there: BTreeSet<String> = tree.keys().map(|path| fold_key(path)).collect();
+        let named = under_their_names(tree);
+        self.at_home.retain(|path, _| there.contains(path));
+        self.named.retain(|v, _| named.contains(v));
+        for path in there {
+            self.at_home.entry(path).or_insert_with(now);
+        }
+        for v in named {
+            self.named.entry(v).or_insert_with(now);
+        }
     }
 
     pub fn connects(&mut self, m: MachineId) {

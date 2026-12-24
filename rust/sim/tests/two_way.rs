@@ -4,12 +4,16 @@
 
 mod small;
 
-use attnsync_sim::{Fnv, Kind, Outcome, Plan, Rng, Stats, check, check_corpus, run, seeds};
+use attnsync_sim::{
+    Act, Fnv, HOME, Item, Kind, MachineId, Outcome, Plan, Rng, Stats, Step, Table, Turn, check,
+    check_corpus, play, run, seeds,
+};
 use small::*;
 
 const CORPUS: &str = "small";
 const CORPUS_QUIET: &str = "small-quiet";
 const CORPUS_CASES: &str = "small-cases";
+const CORPUS_MOVES: &str = "small-moves";
 
 /// Seeds the gate runs. CI adds fresh ones.
 const FIXED_SEEDS: u64 = 64;
@@ -60,6 +64,16 @@ fn quiet_plan() -> Plan {
     }
 }
 
+/// The home moves, and some moves are rolled back. Tables are lost, and old ones come
+/// back, with the old folder or without it.
+fn plan_with_home_moves() -> Plan {
+    Plan {
+        home_moves: true,
+        table_losses: true,
+        ..plan()
+    }
+}
+
 /// People also change the case of names. It has a plan of its own because the
 /// ledger can say less then.
 fn plan_with_case_renames() -> Plan {
@@ -83,10 +97,35 @@ fn the_correct_engine_passes_with_case_renames() {
 }
 
 #[test]
+fn the_correct_engine_passes_with_home_moves() {
+    check::<Small<CORRECT>>(CORPUS_MOVES, &plan_with_home_moves(), FIXED_SEEDS);
+}
+
+#[test]
 fn corpus_replays() {
     check_corpus::<Small<CORRECT>>(CORPUS, &plan());
     check_corpus::<Small<CORRECT>>(CORPUS_QUIET, &quiet_plan());
     check_corpus::<Small<CORRECT>>(CORPUS_CASES, &plan_with_case_renames());
+    check_corpus::<Small<CORRECT>>(CORPUS_MOVES, &plan_with_home_moves());
+}
+
+/// Nor if the home never moved, or no move was undone or refused.
+#[test]
+fn the_runs_do_all_that_can_become_of_a_move() {
+    let mut all = Stats::default();
+    for seed in seeds(FIXED_SEEDS) {
+        all += run::<Small<CORRECT>>(seed, &plan_with_home_moves()).stats;
+    }
+    println!("{all:?}");
+    for n in [
+        all.takeovers,
+        all.refused_takeovers,
+        all.rollbacks,
+        all.alone,
+        all.homes_restored,
+    ] {
+        assert!(n > 0, "{all:?}");
+    }
 }
 
 /// A passing run proves nothing if nobody worked or no two people collided.
@@ -229,4 +268,253 @@ fn catches_an_executable_bit_that_stays() {
 #[test]
 fn catches_a_conflict_between_equal_files() {
     caught::<EQUAL_IS_A_CONFLICT>(Kind::GaveWay);
+}
+
+#[test]
+fn catches_a_home_that_writes_its_agreed_list() {
+    caught_in::<WRITES_ITS_LIST_AS_HOME>(&plan_with_home_moves(), Kind::FalseTable);
+}
+
+#[test]
+fn catches_an_outpost_that_is_done_without_a_stamp() {
+    caught_in::<IS_DONE_WITHOUT_A_STAMP>(&plan_with_home_moves(), Kind::NotConverged);
+}
+
+#[test]
+fn catches_a_freeze_that_does_not_look_again() {
+    caught_in::<FREEZES_LATE>(&plan_with_home_moves(), Kind::Lost);
+}
+
+fn write(m: MachineId, path: &str, content: &str) -> Step {
+    let act = Act::Write {
+        path: path.into(),
+        content: content.into(),
+        by_rename: false,
+    };
+    Step::Person(m, act)
+}
+
+/// The correct engine passes the script, and the one with the defect fails it as `kind`.
+fn caught_by<const BUG: u8>(script: &[Step], kind: Kind) -> Outcome {
+    let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), script);
+    assert!(!out.failed(), "the correct engine: {out}");
+    let wrong = play::<Small<BUG>>(1, &plan_with_home_moves(), script);
+    assert!(wrong.has(kind), "the planted defect did not show: {wrong}");
+    out
+}
+
+/// How many files of the home hold `content`.
+fn times_there(out: &Outcome, content: &str) -> usize {
+    let holds =
+        |item: &&Item| matches!(item, Item::File { content: c, .. } if c == content.as_bytes());
+    out.home.values().filter(holds).count()
+}
+
+/// A person deletes one of two equal copies. The other one must stay.
+#[test]
+fn catches_the_loss_of_the_other_one_of_two_equal_copies() {
+    let edit = "there twice";
+    let copy = "a.sync-conflict-m1-deadbeef";
+    let script = [
+        Step::Silence(1),
+        write(1, "a", edit),
+        write(1, copy, edit),
+        delete(1, copy),
+        write(HOME, "a", "the home's"),
+        Step::Silence(1),
+        Step::Wait(4_000),
+    ];
+    let out = caught_by::<DROPS_THE_LOSER>(&script, Kind::Lost);
+    assert_eq!(times_there(&out, edit), 1);
+}
+
+const MOVED: [Step; 3] = [
+    Step::Move(Turn::Begin(1)),
+    Step::Move(Turn::TakeOver),
+    Step::Wait(1_000),
+];
+
+/// The third outpost past the counter. Outpost 2 agrees with the home on an edit, and then
+/// the home gets a backup from before it. The home moves. The new one must not take what
+/// outpost 2 says for something it knows: the edit would give way to the older version.
+#[test]
+fn catches_trust_in_a_term_past_its_end() {
+    let edit = "agreed after the backup";
+    let script = [
+        Step::Table(HOME, Table::Saved),
+        Step::Silence(1),
+        write(2, "a", edit),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Silence(1),
+        Step::Wait(1_000),
+    ];
+    let back = [Step::Silence(2), Step::Wait(1_000)];
+    let script = [&script[..], &MOVED, &back].concat();
+    let out = caught_by::<TRUSTS_A_WHOLE_TERM>(&script, Kind::Lost);
+    assert_eq!(times_there(&out, edit), 1);
+}
+
+/// The same without the move, and the home goes on in the term of the backup. It counts to
+/// where outpost 2 was, with something else there.
+#[test]
+fn catches_a_term_that_goes_on_after_a_backup() {
+    let edit = "agreed after the backup";
+    let script = [
+        Step::Table(HOME, Table::Saved),
+        Step::Silence(1),
+        write(2, "a", edit),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Table(HOME, Table::AllRestored),
+        write(HOME, "b.md", "one"),
+        Step::Wait(1_000),
+        write(HOME, "b.md", "two"),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Silence(1),
+        Step::Wait(1_000),
+    ];
+    let out = caught_by::<KEEPS_ITS_TERM>(&script, Kind::Lost);
+    assert_eq!(times_there(&out, edit), 1);
+}
+
+/// The backup is made after one edit and just before another, and the home's next scan sees
+/// both. So does the first scan after the backup is put back, but only one is there then.
+/// If the old term ended after that scan, both states would have one counter.
+#[test]
+fn catches_a_term_that_ends_after_the_first_scan() {
+    let edit = "just after the backup";
+    let there_and_back = [&MOVED[..], &[Step::Move(Turn::RollBack), Step::Wait(1_000)]].concat();
+    let script = [
+        Step::Silence(1),
+        write(HOME, "b.md", "just before the backup"),
+        Step::Table(HOME, Table::Saved),
+        write(HOME, "a", edit),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Silence(1),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Wait(1_000),
+    ];
+    let script = [there_and_back, script.to_vec()].concat();
+    let out = caught_by::<ENDS_ITS_TERM_LATE>(&script, Kind::Lost);
+    assert_eq!(times_there(&out, edit), 1);
+}
+
+#[test]
+fn catches_a_target_that_does_not_take_over() {
+    caught_by::<REFUSES_TO_TAKE_OVER>(&MOVED, Kind::NotConverged);
+}
+
+fn delete(m: MachineId, path: &str) -> Step {
+    let entries = vec![(path.into(), false)];
+    Step::Person(m, Act::Delete { entries })
+}
+
+const ROLLED_BACK: [Step; 2] = [Step::Move(Turn::RollBack), Step::Wait(1_000)];
+
+/// The target's list from before the move still counts after a rollback: a file that a person
+/// deleted there meanwhile stays deleted.
+#[test]
+fn catches_a_target_that_gives_the_home_back_without_its_list() {
+    let deleted = [delete(1, "a"), Step::Wait(1_000)];
+    let script = [&MOVED[..], &deleted, &ROLLED_BACK].concat();
+    caught_by::<GIVES_BACK_WITHOUT_ITS_LIST>(&script, Kind::Returned);
+}
+
+/// Outpost 2 never meets the target. What it did meanwhile counts after the rollback.
+#[test]
+fn catches_a_home_that_resumes_without_the_terms_before() {
+    let script = [
+        Step::Move(Turn::Begin(1)),
+        Step::Silence(2),
+        Step::Move(Turn::TakeOver),
+        delete(2, "a"),
+    ];
+    let script = [&script[..], &ROLLED_BACK].concat();
+    caught_by::<RESUMES_WITHOUT_THE_TERMS>(&script, Kind::Returned);
+}
+
+/// A person at the target gives a new file another executable bit, and the closed old home
+/// gets another file there. After the rollback the bit can give way, but not the bytes.
+#[test]
+fn catches_the_loss_of_bytes_with_a_new_executable_bit() {
+    let bit = Act::SetExecutable {
+        path: "b.md".into(),
+        exec: true,
+    };
+    let made = [
+        write(1, "b.md", "only at the target"),
+        Step::Wait(1_000),
+        Step::Person(1, bit),
+        Step::Wait(1_000),
+        write(HOME, "b.md", "at the closed old home"),
+    ];
+    let script = [&MOVED[..], &made, &ROLLED_BACK].concat();
+    caught_by::<DROPS_THE_LOSER>(&script, Kind::Lost);
+}
+
+/// What a rollback excuses is over once all are in sync again.
+#[test]
+fn catches_an_old_version_that_comes_back_after_a_rollback() {
+    let after = [
+        Step::Move(Turn::RollBack),
+        Step::Wait(2_000),
+        write(1, "a", "after the rollback"),
+        Step::Wait(3_000),
+    ];
+    let script = [&MOVED[..], &after].concat();
+    caught_by::<KEEPS_THE_OLD_VERSION>(&script, Kind::Returned);
+}
+
+/// The target goes back to a backup after the home froze. It lacks an edit then that outpost
+/// 2 has, so it must not become the home.
+#[test]
+fn catches_a_target_that_does_not_hold_what_the_home_froze_at() {
+    let edit = "after the target's backup";
+    let script = [
+        Step::Table(1, Table::Saved),
+        write(2, "a", edit),
+        Step::Wait(1_000),
+        Step::Move(Turn::Begin(1)),
+        Step::Wait(1_000),
+        Step::Table(1, Table::AllRestored),
+        Step::Move(Turn::TakeOver),
+        Step::Wait(1_000),
+    ];
+    let out = caught_by::<TAKES_OVER_BLINDLY>(&script, Kind::Lost);
+    assert_eq!(out.stats.refused_takeovers, 1);
+    assert_eq!(times_there(&out, edit), 1);
+}
+
+/// Outpost 2 loses the answer to an offer that the old home accepted, and asks the new home.
+/// If that does not know, outpost 2 makes a conflict copy of what it had offered.
+#[test]
+fn catches_a_move_that_forgets_what_was_accepted() {
+    let mut caught = 0;
+    for ms in 0..200 {
+        let script = [
+            write(2, "a", "offered"),
+            Step::Wait(ms),
+            Step::Silence(2),
+            Step::Wait(1_000),
+        ];
+        let after = [
+            write(1, "a", "on top of it"),
+            Step::Wait(1_000),
+            Step::Silence(2),
+            Step::Wait(1_000),
+        ];
+        let script = [&script[..], &MOVED, &after].concat();
+        let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+        assert!(!out.failed(), "silent after {ms} ms: {out}");
+        let wrong = play::<Small<FORGETS_WHAT_WAS_TAKEN>>(1, &plan_with_home_moves(), &script);
+        caught += usize::from(wrong.has(Kind::Returned));
+    }
+    println!("caught in {caught} of 200 moments");
+    assert!(caught > 0);
 }

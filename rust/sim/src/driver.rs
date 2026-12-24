@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -23,9 +23,15 @@ use crate::rng::{Fnv, Rng};
 use crate::tables::{History, Tables};
 use crate::workload::{self, Act, Did};
 
+mod moves;
+
+use moves::Move;
+pub use moves::{NewRole, Turn};
+
 pub type MachineId = usize;
 
-/// The home is machine 0; outposts are 1 to `Plan::outposts`.
+/// The machine that is the home when a run begins. The others, up to `Plan::outposts`,
+/// are outposts.
 pub const HOME: MachineId = 0;
 
 /// The synced folder, at the same path on every machine.
@@ -40,6 +46,10 @@ pub const TRASH: &str = "/trash";
 
 /// The table of one machine is read after this many steps, and at the end all are.
 const TABLES_EVERY: usize = 5;
+
+/// How often the seed draws a turn of a home move, in percent of the steps. A run of 200
+/// steps then gets 16 turns, which is about four moves.
+const TURN_PERCENT: u64 = 8;
 
 /// How often, in simulated time, the driver asks whether all is in sync while
 /// it waits for convergence. Simulated time costs nothing.
@@ -67,6 +77,8 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 /// What one engine instance gets from its machine.
 pub struct Machine {
     pub id: MachineId,
+    /// Which machine is the home now.
+    pub home: MachineId,
     pub disk: MemDisk,
     pub clock: SimClock,
     /// Every task the engine starts goes here. It must be empty soon after
@@ -80,7 +92,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn is_home(&self) -> bool {
-        self.id == HOME
+        self.id == self.home
     }
 }
 
@@ -133,6 +145,38 @@ pub trait System: 'static {
         Vec::new()
     }
 
+    /// What a home that has ended its role hands to the next one.
+    type Frozen: Clone + Send + 'static;
+
+    /// Waits until `target` is in sync, and ends the home's role at that state. None once
+    /// `ctx` is cancelled: then nothing has changed. None too if the engine stops: then
+    /// [`System::frozen`] has the answer, if there is one.
+    fn freeze(
+        node: &Self::Node,
+        target: MachineId,
+        ctx: CancellationToken,
+    ) -> impl Future<Output = Option<Self::Frozen>> + Send + 'static {
+        let _ = (node, target, ctx);
+        async { None }
+    }
+
+    /// What `freeze` answered, read again from the table. None if this machine did not end
+    /// its role. No engine has the folder open.
+    fn frozen(machine: Machine) -> impl Future<Output = io::Result<Option<Self::Frozen>>> {
+        drop(machine);
+        async { Ok(None) }
+    }
+
+    /// Changes the role that the table says. False if it is refused. It can be asked again,
+    /// also after a crash. No engine has the folder open.
+    fn change_role(
+        machine: Machine,
+        to: NewRole<Self::Frozen>,
+    ) -> impl Future<Output = io::Result<bool>> {
+        drop((machine, to));
+        async { Err(io::ErrorKind::Unsupported.into()) }
+    }
+
     /// The folder with the engine's table, if it keeps one.
     const DATA: Option<&'static str> = None;
 
@@ -175,6 +219,9 @@ pub struct Plan {
     pub sleeps: bool,
     /// Machines lose their table, or outposts get an old one back. Used with `everyone`.
     pub table_losses: bool,
+    /// The home moves to another machine and may come back. With `table_losses`, the home
+    /// also gets an old table back, and any machine an old table with the old folder.
+    pub home_moves: bool,
     /// How long, in simulated time, the engines get to converge once the workload
     /// and the faults stop.
     pub converge_within: Duration,
@@ -204,6 +251,7 @@ impl Default for Plan {
             silence: None,
             sleeps: false,
             table_losses: false,
+            home_moves: false,
             // The copier needs well under a second.
             converge_within: Duration::from_secs(600),
             storage: StorageConfig::default(),
@@ -312,6 +360,8 @@ pub enum Step {
     Table(MachineId, Table),
     /// The machine stops, and leaves out this name when it starts again.
     Ignore(MachineId, String),
+    /// The next turn of a home move.
+    Move(Turn),
 }
 
 /// What can happen to a table while no engine has it open.
@@ -323,6 +373,8 @@ pub enum Table {
     Lost,
     /// The backup takes its place, or it is gone if there is none.
     Restored,
+    /// The same, and the folder goes back to what it was then too.
+    AllRestored,
 }
 
 /// The result of one run. Two runs of one seed give equal outcomes.
@@ -365,6 +417,15 @@ pub struct Stats {
     pub failed_writes: u64,
     /// Tables that were lost or restored from a backup.
     pub tables_lost: u64,
+    /// Of these, the ones of a home that got a backup back.
+    pub homes_restored: u64,
+    /// Machines that took over the home, and those that refused to.
+    pub takeovers: u64,
+    pub refused_takeovers: u64,
+    /// Moves that were rolled back, and those of them in which the old home did not wait
+    /// for the target.
+    pub rollbacks: u64,
+    pub alone: u64,
     pub connections: u64,
     pub cuts: u64,
     pub silences: u64,
@@ -389,6 +450,11 @@ impl std::ops::AddAssign for Stats {
         self.torn += o.torn;
         self.failed_writes += o.failed_writes;
         self.tables_lost += o.tables_lost;
+        self.homes_restored += o.homes_restored;
+        self.takeovers += o.takeovers;
+        self.refused_takeovers += o.refused_takeovers;
+        self.rollbacks += o.rollbacks;
+        self.alone += o.alone;
         self.connections += o.connections;
         self.cuts += o.cuts;
         self.silences += o.silences;
@@ -498,6 +564,15 @@ struct Slot<S: System> {
     running: Option<Running<S>>,
 }
 
+/// A copy of a machine's table, and of its folder at the same moment.
+#[derive(Clone, Default)]
+struct Backup {
+    table: Tree,
+    folder: Tree,
+    /// The machine still had to fetch something.
+    is_midway: bool,
+}
+
 /// A connection that the outpost has given up, and the home may not have yet.
 struct Left {
     peer: MachineId,
@@ -517,7 +592,11 @@ struct Sim<'p, S: System> {
     plan: &'p Plan,
     rng: Rng,
     slots: Vec<Slot<S>>,
-    /// By outpost id; index 0 is unused.
+    /// The machine that is the home, or was the last one while none is.
+    home: MachineId,
+    /// A home move that has not ended.
+    moving: Option<Move<S::Frozen>>,
+    /// By outpost id; the home has none.
     conns: Vec<Option<Connection>>,
     /// By outpost id: the last time its link was silent, and the step until
     /// which it stays away.
@@ -530,8 +609,9 @@ struct Sim<'p, S: System> {
     read_at: Vec<Option<u64>>,
     /// How many writes had failed on each machine.
     failed: Vec<u64>,
-    /// The backup of each machine's table.
-    saved: Vec<Tree>,
+    saved: Vec<Backup>,
+    /// Whether a machine has got a table from a backup, and nobody has looked at its role.
+    has_backup: Vec<bool>,
     /// What each table said when somebody last looked.
     tables: Vec<Tables>,
     /// The names that each machine leaves out.
@@ -540,10 +620,20 @@ struct Sim<'p, S: System> {
     forgot: Option<Instant>,
     /// In which step each machine lost its table, for as long.
     lost_at: BTreeMap<MachineId, usize>,
+    /// The machines whose table is gone or from a backup since then. The others in `lost_at`
+    /// have theirs, and it is no use to the home they have now.
+    lost_table: BTreeSet<MachineId>,
+    /// The machines that have given the home back since then. Their lists are from before the
+    /// move and say nothing of a file that came in it. So a new executable bit gives way there.
+    gave_back: BTreeSet<MachineId>,
+    /// One of them was the home.
+    home_forgot: bool,
     /// When each machine was first seen dead, while it is.
     died: Vec<Option<Instant>>,
     /// When the home's engine last started.
     home_up: Instant,
+    /// When the machine that is the home now became it, if it was not always.
+    moved_at: Option<Instant>,
     /// By outpost id: since when the home serves no connection to it, while it
     /// does not.
     unserved: Vec<Option<Instant>>,
@@ -596,6 +686,8 @@ impl<'p, S: System> Sim<'p, S> {
             seed,
             plan,
             rng,
+            home: HOME,
+            moving: None,
             conns: slots.iter().map(|_| None).collect(),
             silences: vec![None; slots.len()],
             away_until: vec![0; slots.len()],
@@ -603,13 +695,18 @@ impl<'p, S: System> Sim<'p, S> {
             changes: Changes::new(slots.len()),
             read_at: vec![None; slots.len()],
             failed: vec![0; slots.len()],
-            saved: vec![Tree::new(); slots.len()],
+            saved: vec![Backup::default(); slots.len()],
+            has_backup: vec![false; slots.len()],
             tables: vec![Tables::default(); slots.len()],
             ignores: vec![Vec::new(); slots.len()],
             forgot: None,
             lost_at: BTreeMap::new(),
+            lost_table: BTreeSet::new(),
+            gave_back: BTreeSet::new(),
+            home_forgot: false,
             died: vec![None; slots.len()],
             home_up: now(),
+            moved_at: None,
             unserved: vec![None; slots.len()],
             seen: vec![None; slots.len()],
             seen_old: vec![None; slots.len()],
@@ -652,8 +749,8 @@ impl<'p, S: System> Sim<'p, S> {
                 content: format!("on every machine: {path}").into_bytes(),
                 by_rename: false,
             };
-            self.person(HOME, |storage| write.run(storage, Path::new(FOLDER)));
-            for o in 1..self.slots.len() {
+            self.person(self.home, |storage| write.run(storage, Path::new(FOLDER)));
+            for o in self.outposts() {
                 write.run(&self.slots[o].storage, Path::new(FOLDER));
                 let tree = self.tree(o);
                 self.history.saw(o, self.changes.tree(o), &tree);
@@ -725,8 +822,12 @@ impl<'p, S: System> Sim<'p, S> {
                 Step::Silence(o) => self.silence_or_resume(*o),
                 Step::Table(m, what) => self.change_table(*m, *what).await,
                 Step::Ignore(m, name) => self.ignore(*m, name).await,
+                Step::Move(turn) => self.turn(*turn).await,
             }
             self.check_claims();
+            for m in 0..self.slots.len() {
+                self.check_tables(m);
+            }
         }
         self.step = script.len();
         self.finish().await
@@ -738,6 +839,9 @@ impl<'p, S: System> Sim<'p, S> {
             slot.storage.disarm();
         }
         while self.resume_left() {}
+        while let Some(turn) = self.last_turn() {
+            self.turn(turn).await;
+        }
         let deadline = now() + self.plan.converge_within;
         let mut resolve_at = now() + RESOLVE_NAMES_EVERY;
         loop {
@@ -749,7 +853,7 @@ impl<'p, S: System> Sim<'p, S> {
             if now() >= resolve_at {
                 resolve_at = now() + RESOLVE_NAMES_EVERY;
                 for o in 0..self.slots.len() {
-                    let act = workload::agree_on_spelling(&self.tree(o), &self.tree(HOME));
+                    let act = workload::agree_on_spelling(&self.tree(o), &self.tree(self.home));
                     if let Some(act) = act {
                         self.note(format!("{o} {act:?}"));
                         self.stats.spellings_settled += 1;
@@ -770,10 +874,10 @@ impl<'p, S: System> Sim<'p, S> {
             self.pass(CONVERGE_POLL, CONVERGE_POLL).await;
         }
         let errors = |o| {
-            let home = self.alive(HOME);
+            let home = self.alive(self.home);
             home.map_or_else(Vec::new, |home| S::errors(&home.node, o))
         };
-        let errors = (1..self.slots.len()).map(errors).collect();
+        let errors = self.outposts().into_iter().map(errors).collect();
         let audits = (0..self.slots.len()).map(|m| self.audits(m)).collect();
         if self.all_agree() {
             // An outpost's last word is what lets the home delete what it kept for it.
@@ -811,7 +915,7 @@ impl<'p, S: System> Sim<'p, S> {
         }
         Outcome {
             seed: self.seed,
-            home: self.tree(HOME),
+            home: self.tree(self.home),
             tables: self.tables.clone(),
             errors,
             audits,
@@ -823,6 +927,15 @@ impl<'p, S: System> Sim<'p, S> {
             trace: trace.value(),
             stats,
         }
+    }
+
+    fn outposts(&self) -> Vec<MachineId> {
+        (0..self.slots.len()).filter(|m| *m != self.home).collect()
+    }
+
+    fn any_outpost(&mut self) -> MachineId {
+        let n = self.rng.index(self.plan.outposts);
+        self.outposts()[n]
     }
 
     fn alive(&self, id: MachineId) -> Option<&Running<S>> {
@@ -841,7 +954,7 @@ impl<'p, S: System> Sim<'p, S> {
     /// Everyone holds the same, and nobody edits anything. So no engine has a reason to
     /// change a folder. Something can still be waiting for its next try.
     async fn stay_as_they_are(&mut self) {
-        let agreed = self.tree(HOME);
+        let agreed = self.tree(self.home);
         let end = now() + QUIET;
         while now() < end {
             self.recover().await;
@@ -859,8 +972,9 @@ impl<'p, S: System> Sim<'p, S> {
     /// Starts every machine that is not running, and connects every outpost
     /// whose connection ended.
     async fn recover(&mut self) {
+        self.hear_of_freeze().await;
         for id in 0..self.slots.len() {
-            loop {
+            while !self.stays_closed(id) {
                 let dead = self.slots[id].storage.death().is_some();
                 if self.slots[id].running.is_some() && !dead {
                     break;
@@ -869,27 +983,21 @@ impl<'p, S: System> Sim<'p, S> {
                     self.stop(id, r.tracker, r.ctx, "it crashed").await;
                 }
                 self.check_handling(id);
-                let disk = self.slots[id].storage.restart();
-                let tracker = TaskTracker::new();
-                let ctx = CancellationToken::new();
-                let machine = Machine {
-                    id,
-                    disk,
-                    clock: self.slots[id].clock.clone(),
-                    tracker: tracker.clone(),
-                    ctx: ctx.clone(),
-                    folder: PathBuf::from(FOLDER),
-                    ignores: self.ignores[id].clone(),
-                };
+                self.look_at_backup(id);
+                if self.has_frozen(id).await {
+                    break;
+                }
+                let machine = self.machine(id);
+                let (tracker, ctx) = (machine.tracker.clone(), machine.ctx.clone());
                 self.note(format!("start {id}"));
                 let at = self.slots[id].clock.now();
                 self.ledger.stopped(at..=at + OPENED);
-                let started = S::start(machine).await;
+                let started = self.look_until(S::start(machine)).await;
                 let died = self.slots[id].storage.death().is_some();
                 match started {
                     Ok(node) => {
                         self.slots[id].running = Some(Running { node, tracker, ctx });
-                        if id == HOME {
+                        if id == self.home {
                             self.home_up = now();
                         }
                         if !died {
@@ -907,7 +1015,8 @@ impl<'p, S: System> Sim<'p, S> {
                 }
             }
         }
-        for o in 1..self.slots.len() {
+        self.ask_to_freeze();
+        for o in self.outposts() {
             if let Some(c) = &self.conns[o] {
                 let ended = c.ended.load(Ordering::SeqCst);
                 // An outpost that gave up on a silent link dials again, while
@@ -926,21 +1035,21 @@ impl<'p, S: System> Sim<'p, S> {
                     });
                 }
             }
-            if self.step < self.away_until[o].min(self.plan.steps) {
+            if self.is_cut_off(o) || self.step < self.away_until[o].min(self.plan.steps) {
                 continue;
             }
             let link_seed = self.rng.next_u64();
-            let (Some(home), Some(outpost)) = (self.alive(HOME), self.alive(o)) else {
+            let (Some(home), Some(outpost)) = (self.alive(self.home), self.alive(o)) else {
                 continue;
             };
             let (a, b, conn) = link::connect(
                 self.plan.link_buffer,
                 link_seed,
-                &self.slots[HOME].storage.life(),
+                &self.slots[self.home].storage.life(),
                 &self.slots[o].storage.life(),
             );
             let ended = Arc::new(AtomicUsize::new(0));
-            for (running, peer, end, side) in [(home, o, a, 1), (outpost, HOME, b, 2)] {
+            for (running, peer, end, side) in [(home, o, a, 1), (outpost, self.home, b, 2)] {
                 let serve = S::serve(&running.node, peer, end);
                 let (conn, ended) = (conn.clone(), ended.clone());
                 running.tracker.spawn(async move {
@@ -954,9 +1063,28 @@ impl<'p, S: System> Sim<'p, S> {
             self.stats.connections += 1;
             self.conns[o] = Some(Connection { conn, ended });
             self.handling.connects(o);
+            self.meets(o);
             if let Some(s) = &mut self.silences[o] {
                 s.until.get_or_insert(now());
+                // The home counts from here if this connection goes silent at once.
+                s.noticed_by = now() + self.plan.silence.unwrap_or_default();
             }
+        }
+    }
+
+    /// What an engine or a call on the closed folder of machine `id` gets. Whatever ran
+    /// there has stopped.
+    fn machine(&self, id: MachineId) -> Machine {
+        let slot = &self.slots[id];
+        Machine {
+            id,
+            home: if self.is_cut_off(id) { id } else { self.home },
+            disk: slot.storage.restart(),
+            clock: slot.clock.clone(),
+            tracker: TaskTracker::new(),
+            ctx: CancellationToken::new(),
+            folder: PathBuf::from(FOLDER),
+            ignores: self.ignores[id].clone(),
         }
     }
 
@@ -969,11 +1097,14 @@ impl<'p, S: System> Sim<'p, S> {
     ) {
         ctx.cancel();
         tracker.close();
-        let drained = tokio::select! {
-            biased;
-            () = tracker.wait() => true,
-            () = sleep(DRAIN_DEADLINE) => false,
+        let drain = async {
+            tokio::select! {
+                biased;
+                () = tracker.wait() => true,
+                () = sleep(DRAIN_DEADLINE) => false,
+            }
         };
+        let drained = self.look_until(drain).await;
         if !drained {
             self.fail(
                 Kind::TaskLeak,
@@ -982,6 +1113,25 @@ impl<'p, S: System> Sim<'p, S> {
                     tracker.len()
                 ),
             );
+        }
+    }
+
+    /// Waits for something that a machine does while it is not running. What it and the others
+    /// do meanwhile is seen in its order.
+    async fn look_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+        let mut done = std::pin::pin!(done);
+        loop {
+            let is_done = tokio::select! {
+                biased;
+                is_done = &mut done => Some(is_done),
+                () = self.changed.notified() => None,
+            };
+            for other in 0..self.slots.len() {
+                self.check_handling(other);
+            }
+            if let Some(done) = is_done {
+                return done;
+            }
         }
     }
 
@@ -1000,6 +1150,8 @@ impl<'p, S: System> Sim<'p, S> {
             self.check_handling(m);
         }
         self.ignores[m].push(name.to_owned());
+        // The judge sees less of the lists from now on.
+        (0..self.slots.len()).for_each(|m| self.history.forgets(m));
         // For the judges it is as if people had taken it out of every folder.
         for m in 0..self.slots.len() {
             self.person(m, |_| None);
@@ -1010,30 +1162,71 @@ impl<'p, S: System> Sim<'p, S> {
         let Some(data) = S::DATA.map(Path::new) else {
             return;
         };
-        self.stop_machine(m).await;
+        // A backup is made while the home works, so its term goes on after it.
+        if what != Table::Saved || !self.plan.home_moves {
+            self.stop_machine(m).await;
+        }
+        self.check_tables(m);
         let storage = &self.slots[m].storage;
         if what == Table::Saved {
-            self.saved[m] = storage.tree(data, &[]);
+            self.saved[m] = Backup {
+                table: storage.tree(data, &[]),
+                folder: storage.tree(Path::new(FOLDER), &[ENGINE_DIR]),
+                is_midway: m != self.home && !self.alive(m).is_some_and(|r| S::is_done(&r.node)),
+            };
             return;
         }
-        let files = storage.tree(data, &[]);
-        for (path, _) in files.iter().rev().filter(|(_, i)| **i != Item::Dir) {
-            storage.user_remove(&data.join(path)).expect("a table");
-        }
-        if what == Table::Restored {
-            for (path, item) in &self.saved[m] {
-                if let Item::File { content, .. } = item {
-                    let path = data.join(path);
-                    storage.user_write(&path, content, false).expect("a table");
-                }
-            }
+        let table = match what {
+            Table::Restored | Table::AllRestored => self.saved[m].table.clone(),
+            Table::Saved | Table::Lost => Tree::new(),
+        };
+        self.has_backup[m] = !table.is_empty();
+        put_back(storage, data, &table, &[]).expect("a table");
+        if what == Table::AllRestored && self.has_backup[m] {
+            self.folder_goes_back(m);
         }
         self.stats.tables_lost += 1;
+        self.stats.homes_restored += u64::from(m == self.home && self.has_backup[m]);
         self.handling.missed_by_table(m);
         self.handling.crashed(m, self.changes.tree(m));
+        self.history.forgets(m);
+        self.loses_its_table(m);
+    }
+
+    fn loses_its_table(&mut self, m: MachineId) {
+        self.lost_table.insert(m);
+        self.home_forgot |= m == self.home;
+        self.lost_what_was_agreed(m);
+    }
+
+    /// From now until all agree again, the agreed list of machine `m` is gone, or not
+    /// trusted.
+    fn lost_what_was_agreed(&mut self, m: MachineId) {
         self.forgot = Some(now());
         self.lost_at.insert(m, self.step);
         self.excuse_what_is_forgotten(None);
+    }
+
+    /// The folder of a machine that is stopped becomes what its backup says.
+    fn folder_goes_back(&mut self, m: MachineId) {
+        let before = self.changes.tree(m).clone();
+        let folder = Path::new(FOLDER);
+        put_back(
+            &self.slots[m].storage,
+            folder,
+            &self.saved[m].folder,
+            &[ENGINE_DIR],
+        )
+        .expect("a folder");
+        let after = self.tree(m);
+        let others = (0..self.slots.len()).filter(|other| *other != m);
+        let others: Vec<&Tree> = others.map(|other| self.changes.tree(other)).collect();
+        self.ledger.goes_back(&before, &after, &others);
+        self.ledger.times(&self.times(m), &before, &after);
+        self.history.saw(m, &before, &after);
+        self.handling.saw(m, &before, &after, true, &self.ledger);
+        self.changes.saw(m, after, true);
+        self.acted_at = now();
     }
 
     /// What a person replaced on a machine just before it lost its table can have been on
@@ -1066,7 +1259,7 @@ impl<'p, S: System> Sim<'p, S> {
         if self.forgot.is_none() {
             return;
         }
-        let lost = |m| self.lost_at.contains_key(&HOME) || self.lost_at.contains_key(&m);
+        let lost = |m| self.home_forgot || self.lost_at.contains_key(&m);
         for m in 0..self.slots.len() {
             for v in values(self.changes.tree(m)) {
                 let is_now = |at| step.is_none_or(|step| at == step);
@@ -1074,6 +1267,9 @@ impl<'p, S: System> Sim<'p, S> {
                     .forget(&v, |at, by| is_now(at) && (lost(m) || lost(by)));
                 if self.lost_at.contains_key(&m) {
                     self.ledger.forget_bit(&v, is_now);
+                }
+                if self.gave_back.contains(&m) {
+                    self.ledger.forget_own_bit(&v, m, is_now);
                 }
             }
         }
@@ -1092,14 +1288,14 @@ impl<'p, S: System> Sim<'p, S> {
                     format!("{HOME}/{}/{:x}", self.step, self.rng.next_u64()).into_bytes();
                 let by_rename = self.rng.chance(50);
                 let path = Path::new(FOLDER).join(&name);
-                self.person(HOME, |storage| {
+                self.person(self.home, |storage| {
                     storage.user_write(&path, &content, by_rename).ok()?;
                     Some(Did::Write)
                 });
             }
             35..45 => {
                 let name = self.plan.names[self.rng.index(self.plan.names.len())].clone();
-                self.person(HOME, |storage| {
+                self.person(self.home, |storage| {
                     storage.user_remove(&Path::new(FOLDER).join(&name)).ok()?;
                     Some(Did::Delete)
                 });
@@ -1114,35 +1310,43 @@ impl<'p, S: System> Sim<'p, S> {
         }
     }
 
+    /// A person does something that the seed draws.
+    fn somebody_works(&mut self, m: MachineId) {
+        self.check_handling(m);
+        let act = workload::draw(
+            &mut self.rng,
+            &workload::At {
+                step: self.step,
+                m,
+                tree: self.changes.tree(m),
+                home: self.changes.tree(self.home),
+            },
+            self.plan,
+            &self.ledger,
+        );
+        if let Some(act) = act {
+            self.note(format!("{m} {}", act.describe()));
+            self.person(m, |storage| act.run(storage, Path::new(FOLDER)));
+        }
+    }
+
     async fn act_everyone(&mut self) {
         if self.rng.chance(20) {
             self.resume_left();
         }
+        if self.plan.home_moves && self.rng.chance(TURN_PERCENT) {
+            self.draw_turn().await;
+        }
         match self.rng.below(100) {
             0..50 => {
                 let m = self.rng.index(self.slots.len());
-                self.check_handling(m);
-                let act = workload::draw(
-                    &mut self.rng,
-                    &workload::At {
-                        step: self.step,
-                        m,
-                        tree: self.changes.tree(m),
-                        home: self.changes.tree(HOME),
-                    },
-                    self.plan,
-                    &self.ledger,
-                );
-                if let Some(act) = act {
-                    self.note(format!("{m} {}", act.describe()));
-                    self.person(m, |storage| act.run(storage, Path::new(FOLDER)));
-                }
+                self.somebody_works(m);
             }
             50..56 if self.plan.crashes => self.arm_crash(),
             56..58 if self.plan.crashes => self.arm_failure(),
             58..63 if self.plan.cuts => self.arm_cut(),
             63..66 if self.plan.cuts => {
-                let o = 1 + self.rng.index(self.plan.outposts);
+                let o = self.any_outpost();
                 self.away_until[o] = self.step + 1 + self.rng.index(20);
                 if let Some(c) = &self.conns[o] {
                     c.conn.cut();
@@ -1151,11 +1355,11 @@ impl<'p, S: System> Sim<'p, S> {
                 self.note(format!("away {o} until step {}", self.away_until[o]));
             }
             66..70 if self.plan.silence.is_some() => {
-                let o = 1 + self.rng.index(self.plan.outposts);
+                let o = self.any_outpost();
                 self.silence_or_resume(o);
             }
             70..73 if self.plan.silence.is_some() => {
-                let o = 1 + self.rng.index(self.plan.outposts);
+                let o = self.any_outpost();
                 if let Some(c) = &self.conns[o] {
                     c.conn.leave(1);
                     self.begin_silence(o);
@@ -1164,15 +1368,40 @@ impl<'p, S: System> Sim<'p, S> {
             }
             73..76 if self.plan.sleeps => self.sleep_and_wake(),
             // Rare, because the judges know less after it.
-            76..78 if self.plan.table_losses && self.rng.chance(10) => {
-                let m = self.rng.index(self.slots.len());
+            76..78
+                if self.plan.table_losses
+                    && self.rng.chance(if self.plan.home_moves { 50 } else { 10 }) =>
+            {
+                // A table that goes back does harm at the home, and at the target of a move.
+                let m = match self.moving_to() {
+                    _ if !self.plan.home_moves => self.rng.index(self.slots.len()),
+                    Some(to) if self.rng.chance(33) => to,
+                    _ if self.rng.chance(50) => self.home,
+                    _ => self.rng.index(self.slots.len()),
+                };
                 let what = match self.rng.below(3) {
                     0 => Table::Saved,
-                    1 if m != HOME => Table::Restored,
+                    1 if self.plan.home_moves && self.rng.chance(75) => Table::AllRestored,
+                    1 if self.plan.home_moves || m != self.home => Table::Restored,
+                    2 if self.plan.home_moves && self.rng.chance(50) => Table::AllRestored,
                     _ => Table::Lost,
                 };
+                if what == Table::AllRestored && self.saved[m].is_midway && self.is_frozen_for(m) {
+                    return;
+                }
                 self.note(format!("table of {m}: {what:?}"));
-                self.change_table(m, what).await;
+                if self.plan.home_moves && what == Table::Saved {
+                    // The backup of every night.
+                    for m in 0..self.slots.len() {
+                        self.change_table(m, what).await;
+                    }
+                } else {
+                    self.change_table(m, what).await;
+                }
+                if self.plan.home_moves && self.rng.chance(50) {
+                    // Before the next engine looks.
+                    self.somebody_works(m);
+                }
             }
             _ => {
                 let mut ms = self.rng.below(3_000);
@@ -1215,7 +1444,9 @@ impl<'p, S: System> Sim<'p, S> {
         let before = self.changes.tree(m).clone();
         let did = act(&self.slots[m].storage);
         let after = self.tree(m);
-        self.ledger.person(self.step, m, &before, &after);
+        let others = (0..self.slots.len()).filter(|other| *other != m);
+        let others: Vec<&Tree> = others.map(|other| self.changes.tree(other)).collect();
+        self.ledger.person(self.step, m, &before, &after, &others);
         self.ledger.times(&self.times(m), &before, &after);
         self.history.saw(m, &before, &after);
         let unnoted = self.handling.unnoted(m, &before, &after);
@@ -1269,7 +1500,7 @@ impl<'p, S: System> Sim<'p, S> {
     }
 
     fn arm_cut(&mut self) {
-        let o = 1 + self.rng.index(self.plan.outposts);
+        let o = self.any_outpost();
         let side = self.rng.index(2);
         let bytes = self.rng.below(512);
         if let Some(c) = &self.conns[o] {
@@ -1314,7 +1545,7 @@ impl<'p, S: System> Sim<'p, S> {
         self.slots[m].clock.jump(i64::try_from(ms).unwrap_or(0));
         self.stats.sleeps += 1;
         self.note(format!("{m} slept {ms}"));
-        if m == HOME {
+        if m == self.home {
             // It can tell that it has heard from nobody for so long.
             for s in self.silences.iter_mut().flatten() {
                 s.noticed_by = s.noticed_by.min(now());
@@ -1375,16 +1606,19 @@ impl<'p, S: System> Sim<'p, S> {
     }
 
     fn all_in_sync(&self) -> bool {
-        let Some(home) = self.alive(HOME) else {
+        let Some(home) = self.alive(self.home) else {
             return false;
         };
-        (1..self.slots.len()).all(|o| S::in_sync(&home.node, o))
+        self.outposts()
+            .into_iter()
+            .all(|o| S::in_sync(&home.node, o))
     }
 
     fn rule(&self) -> Rule {
         Rule {
             watch_lag: Duration::from_micros(self.plan.storage.watch_lag_us),
             home_up: self.home_up,
+            moved_at: self.moved_at,
             deadline: self.plan.silence.unwrap_or_default(),
         }
     }
@@ -1424,7 +1658,7 @@ impl<'p, S: System> Sim<'p, S> {
         if is_down {
             self.handling.crashed(m, self.changes.tree(m));
         }
-        let (tree, home) = (self.changes.tree(m), self.changes.tree(HOME));
+        let (tree, home) = (self.changes.tree(m), self.changes.tree(self.home));
         let away = self.handling.away_too_long(m, tree, home, &self.ledger);
         let empty = self.handling.empty_too_long(m, tree, home);
         let empty = empty.filter(|_| S::KEEPS_TIMES_AND_NAMES);
@@ -1446,19 +1680,26 @@ impl<'p, S: System> Sim<'p, S> {
             self.unserved[m] = (!served).then(|| self.unserved[m].unwrap_or_else(now));
         }
         if self.plan.everyone && self.all_agree() {
-            let home = self.changes.tree(HOME);
-            if (1..self.slots.len()).all(|o| self.changes.tree(o) == home) {
+            let home = self.changes.tree(self.home);
+            if self
+                .outposts()
+                .into_iter()
+                .all(|o| self.changes.tree(o) == home)
+            {
                 self.ledger.all_agree(home);
                 // In the first moment each may still say what was true before. The
                 // home can do so for longer: it needs its deadline to notice that an
                 // outpost behind a silent link has lost its table and started again.
                 // That outpost says it only once it has compared.
                 let done = |o| self.alive(o).is_some_and(|r| S::is_done(&r.node));
-                if (1..self.slots.len()).all(done) {
+                if self.outposts().into_iter().all(done) {
                     self.forgot = self.forgot.filter(|at| now() <= *at + INSTANT);
                     if self.forgot.is_none() {
                         self.lost_at.clear();
-                        self.ledger.loss_is_over(self.changes.tree(HOME));
+                        self.lost_table.clear();
+                        self.gave_back.clear();
+                        self.home_forgot = false;
+                        self.ledger.loss_is_over(self.changes.tree(self.home));
                     }
                 }
             }
@@ -1478,8 +1719,12 @@ impl<'p, S: System> Sim<'p, S> {
         } else if let Some(found) = found {
             self.fail(Kind::FalseAudit, found);
         }
-        let Some(home) = self.alive(HOME) else { return };
-        let mut false_claims: Vec<String> = (1..self.slots.len())
+        let Some(home) = self.alive(self.home) else {
+            return;
+        };
+        let mut false_claims: Vec<String> = self
+            .outposts()
+            .into_iter()
             .filter(|o| S::in_sync(&home.node, *o))
             // A crash can undo writes, and the home hears of it at once, but not
             // before.
@@ -1493,19 +1738,19 @@ impl<'p, S: System> Sim<'p, S> {
                 }
                 let why = self
                     .changes
-                    .false_claim(HOME, o, self.silences[o], &self.rule())?;
+                    .false_claim(self.home, o, self.silences[o], &self.rule())?;
                 Some(format!(
                     "the home said outpost {o} was in sync, and {why}: {}",
-                    diff(self.changes.tree(HOME), self.changes.tree(o), o)
+                    diff(self.changes.tree(self.home), self.changes.tree(o), o)
                 ))
             })
             .collect();
-        for o in 1..self.slots.len() {
+        for o in self.outposts() {
             let is_done = self
                 .alive(o)
                 .is_some_and(|outpost| S::is_done(&outpost.node));
             let is_new = |at: Option<Instant>| at.is_some_and(|at| now() <= at + INSTANT);
-            if !is_done || is_new(self.died[HOME]) || self.unserved[o].is_some() {
+            if !is_done || is_new(self.died[self.home]) || self.unserved[o].is_some() {
                 continue;
             }
             // What an audit has just found is on its way to the outpost, as any edit.
@@ -1513,10 +1758,10 @@ impl<'p, S: System> Sim<'p, S> {
                 continue;
             }
             let silence = self.silences[o];
-            if let Some(why) = self.changes.false_idle(HOME, o, silence, &self.rule()) {
+            if let Some(why) = self.changes.false_idle(self.home, o, silence, &self.rule()) {
                 false_claims.push(format!(
                     "outpost {o} said that it had nothing left to do, and {why}: {}",
-                    diff(self.changes.tree(HOME), self.changes.tree(o), o)
+                    diff(self.changes.tree(self.home), self.changes.tree(o), o)
                 ));
             }
         }
@@ -1554,15 +1799,18 @@ impl<'p, S: System> Sim<'p, S> {
         clippy::disallowed_methods,
         reason = "the judge reads a copy, and the engines wait meanwhile"
     )]
-    fn check_tables(&mut self, m: MachineId) {
-        let Some(data) = S::DATA else { return };
+    fn read_tables(&self, m: MachineId) -> Option<Tables> {
+        let data = S::DATA?;
         let storage = &self.slots[m].storage;
         // A commit that is not synced yet is in the file, and its engine has told nobody. A
         // power loss may still undo it. Opening the table syncs it first.
         if storage.has_unsynced(Path::new(data)) {
-            return;
+            return None;
         }
         let files = storage.tree(Path::new(data), &[]);
+        if files.is_empty() {
+            return Some(Tables::default());
+        }
         let read = move || {
             block_on(0, async {
                 let config = StorageConfig {
@@ -1580,7 +1828,13 @@ impl<'p, S: System> Sim<'p, S> {
             })
         };
         let tables = std::thread::scope(|threads| threads.spawn(read).join());
-        let mut tables = tables.expect("the table opens");
+        Some(tables.expect("the table opens"))
+    }
+
+    fn check_tables(&mut self, m: MachineId) {
+        let Some(mut tables) = self.read_tables(m) else {
+            return;
+        };
         tables.agreed.retain(|path, _| !self.is_ignored(path));
         let wrong = self.history.check(m, &tables);
         self.tables[m] = tables;
@@ -1633,8 +1887,8 @@ impl<'p, S: System> Sim<'p, S> {
     }
 
     fn check_trees(&mut self) {
-        let home = self.tree(HOME);
-        for o in 1..self.slots.len() {
+        let home = self.tree(self.home);
+        for o in self.outposts() {
             let t = self.tree(o);
             if home != t {
                 let detail = diff(&home, &t, o);
@@ -1674,6 +1928,34 @@ impl<'p, S: System> Sim<'p, S> {
             }
         }
     }
+}
+
+/// Makes the folder `root` hold `tree`, and leaves alone what is the same. Names in `skip`
+/// stay as they are.
+fn put_back(storage: &Storage, root: &Path, tree: &Tree, skip: &[&str]) -> io::Result<()> {
+    let now = storage.tree(root, skip);
+    for (path, item) in now.iter().rev() {
+        let at = root.join(path);
+        match item {
+            _ if tree.get(path) == Some(item) => {}
+            Item::Dir => storage.user_remove_dir(&at)?,
+            _ => storage.user_remove(&at)?,
+        }
+    }
+    for (path, item) in tree.iter().filter(|(p, item)| now.get(*p) != Some(item)) {
+        let at = root.join(path);
+        match item {
+            Item::Dir => storage.user_mkdir(&at)?,
+            Item::Symlink(target) => storage.user_symlink(target, &at)?,
+            Item::File { content, exec } => {
+                storage.user_write(&at, content, false)?;
+                if *exec {
+                    storage.user_set_mode(&at, 0o755)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn describe(item: Option<&Item>) -> String {

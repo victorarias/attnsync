@@ -52,6 +52,8 @@ pub struct Ledger {
     was_forgotten: bool,
     /// What became such a copy, once all agreed again.
     doubled: BTreeSet<Value>,
+    /// The names under which people let go of a content while a machine still had it.
+    let_go: BTreeMap<Value, BTreeSet<String>>,
     /// The conflict copies that an engine left in a folder above that of the file.
     left_above: BTreeMap<Value, LeftAbove>,
 }
@@ -64,7 +66,7 @@ struct LeftAbove {
     replaced: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Made {
     by: (usize, MachineId),
     replaced: Option<(usize, MachineId)>,
@@ -76,6 +78,10 @@ struct Made {
     /// A person made it from the file with the other executable bit, so an
     /// engine that keeps that one undoes what the person did.
     from_twin: bool,
+    /// The same, for good.
+    was_twin: bool,
+    /// When and where people replaced it, or let go of one of two equal ones.
+    let_go_by: BTreeSet<(usize, MachineId)>,
     /// Every machine held the same and knew it when a person had replaced this and
     /// it was gone, so nothing brings it back.
     over: bool,
@@ -130,6 +136,12 @@ pub fn values(tree: &Tree) -> BTreeSet<Value> {
         .collect()
 }
 
+/// Every name under which each value is there.
+fn names(tree: &Tree) -> impl Iterator<Item = (Value, String)> {
+    let files = tree.iter().filter(|(_, item)| **item != Item::Dir);
+    files.map(|(path, item)| (value(path, item), fold_key(path)))
+}
+
 fn folders(tree: &Tree) -> BTreeSet<String> {
     tree.iter()
         .filter(|(_, item)| matches!(item, Item::Dir))
@@ -167,9 +179,23 @@ fn spellings(tree: &Tree) -> BTreeMap<String, &str> {
         .collect()
 }
 
+impl Made {
+    fn was_let_go(&self) -> bool {
+        self.replaced.is_some() || self.excused
+    }
+}
+
 impl Ledger {
-    /// A person changed machine `m` from `before` to `after` at once.
-    pub fn person(&mut self, step: usize, m: MachineId, before: &Tree, after: &Tree) {
+    /// A person changed machine `m` from `before` to `after` at once. `others` is what the
+    /// other machines hold.
+    pub fn person(
+        &mut self,
+        step: usize,
+        m: MachineId,
+        before: &Tree,
+        after: &Tree,
+        others: &[&Tree],
+    ) {
         let (old, new) = (spellings(before), spellings(after));
         for (path, spelling) in new {
             let was = old.get(&path).copied();
@@ -190,11 +216,17 @@ impl Ledger {
         for new in has.difference(&had) {
             self.folders.entry(new.clone()).or_default();
         }
+        // Also whoever moves a folder with a file and an equal conflict copy of it.
+        let had: BTreeSet<Value> = doubled(before).map(|(_, v)| v).collect();
+        let made = doubled(after).map(|(_, v)| v);
+        self.doubled.extend(made.filter(|v| !had.contains(v)));
+        let let_go = self.let_go_of(before, after, others);
         let named = under_their_names(after);
         let (before, after) = (values(before), values(after));
         for gone in before.difference(&after) {
             if let Some(made) = self.made.get_mut(gone) {
                 made.replaced.get_or_insert((step, m));
+                made.let_go_by.insert((step, m));
             }
             if let Some(copy) = self.left_above.get_mut(gone) {
                 copy.replaced = true;
@@ -207,6 +239,8 @@ impl Ledger {
                 undone: self.made.contains_key(new),
                 has_its_name: named.contains(new),
                 from_twin: twin(new).is_some_and(|twin| before.contains(&twin)),
+                was_twin: twin(new).is_some_and(|twin| before.contains(&twin)),
+                let_go_by: BTreeSet::new(),
                 over: false,
                 excused: false,
             };
@@ -215,6 +249,44 @@ impl Ledger {
             let undone = before.is_none_or(|before| before.replaced.is_some());
             assert!(undone, "the workload made one content twice");
         }
+        for v in let_go {
+            self.excuse(&v);
+            if let Some(made) = self.made.get_mut(&v) {
+                made.let_go_by.insert((step, m));
+            }
+        }
+    }
+
+    /// Two outposts can each make a conflict copy of one content. If one person deletes the
+    /// one, and another person the other, nobody has replaced the last of them, and it goes
+    /// all the same. And if a person replaces the only one that their machine has, the other
+    /// one still comes. Returns what that is now true of.
+    fn let_go_of(&mut self, before: &Tree, after: &Tree, others: &[&Tree]) -> Vec<Value> {
+        let (had, has): (BTreeSet<_>, BTreeSet<_>) =
+            (names(before).collect(), names(after).collect());
+        let mut gone = BTreeSet::new();
+        for (v, name) in had.difference(&has) {
+            self.let_go
+                .entry(v.clone())
+                .or_default()
+                .insert(name.clone());
+            gone.insert(v.clone());
+        }
+        for (v, name) in has.difference(&had) {
+            if let Some(let_go) = self.let_go.get_mut(v) {
+                let_go.remove(name);
+            }
+        }
+        let elsewhere: BTreeSet<_> = others.iter().flat_map(|tree| names(tree)).collect();
+        gone.retain(|v| {
+            let let_go = &self.let_go[v];
+            let mut held = has.union(&elsewhere).filter(|(held, _)| held == v);
+            match has.iter().any(|(held, _)| held == v) {
+                true => held.all(|(_, name)| let_go.contains(name)),
+                false => held.any(|(_, name)| !let_go.contains(name)),
+            }
+        });
+        gone.into_iter().collect()
     }
 
     /// An engine changed a machine from `before` to `after`. If the folder of a file goes
@@ -309,11 +381,57 @@ impl Ledger {
         }
     }
 
+    /// The same for the bit that a person on machine `m` gave to what it has here.
+    pub fn forget_own_bit(
+        &mut self,
+        here: &Value,
+        m: MachineId,
+        forgotten: impl Fn(usize) -> bool,
+    ) {
+        if let Some(made) = self.made.get_mut(here).filter(|made| made.by.1 == m) {
+            made.from_twin &= !forgotten(made.by.0);
+        }
+    }
+
     /// All hold `tree`, and nothing is on its way that the lost table would have known.
     pub fn loss_is_over(&mut self, tree: &Tree) {
         if std::mem::take(&mut self.was_forgotten) {
             self.doubled.extend(doubled(tree).map(|(_, v)| v));
         }
+    }
+
+    /// The folder of a machine went back from `before` to `after`, which is an older one.
+    /// `others` is what the other machines hold. What no other machine has is gone for good.
+    /// What a person had replaced since then may come back.
+    pub fn goes_back(&mut self, before: &Tree, after: &Tree, others: &[&Tree]) {
+        let (had, holds) = (values(before), values(after));
+        let elsewhere: BTreeSet<Value> = others.iter().flat_map(|tree| values(tree)).collect();
+        for v in had.difference(&holds).filter(|v| !elsewhere.contains(*v)) {
+            self.excuse(v);
+        }
+        for v in holds.difference(&had) {
+            let made = self.made.get_mut(v);
+            if let Some(made) = made.filter(|made| made.replaced.is_some()) {
+                made.excused = true;
+                made.over = false;
+            }
+        }
+        let elsewhere: BTreeSet<String> = others.iter().flat_map(|tree| folders(tree)).collect();
+        for gone in folders(before).difference(&folders(after)) {
+            if !elsewhere.contains(gone) {
+                self.folders.insert(gone.clone(), true);
+            }
+        }
+    }
+
+    /// Whether a person replaced this, or people let go of it under all its names.
+    pub fn was_let_go(&self, v: &Value) -> bool {
+        self.made.get(v).is_some_and(Made::was_let_go)
+    }
+
+    /// The same, or only under its own name, while a conflict copy of it stayed.
+    pub fn was_let_go_in_place(&self, v: &Value) -> bool {
+        self.was_let_go(v) || self.let_go.get(v).is_some_and(|names| names.contains(&v.0))
     }
 
     /// In which step and on which machine a person replaced this.
@@ -389,7 +507,9 @@ impl Ledger {
 
     /// The same, for what a machine lacks only for a moment.
     pub fn is_away(&self, v: &Value, holds: &BTreeSet<Value>) -> bool {
-        self.is_missing(v, holds) && !self.made[v].undone
+        // If a person lets go of one of two equal copies, a machine can lose that one before it
+        // gets the other.
+        self.is_missing(v, holds) && !self.made[v].undone && !self.let_go.contains_key(v)
     }
 
     /// How many things people made at `path` that are no folder.
@@ -411,8 +531,13 @@ impl Ledger {
     fn twin_is_enough(&self, v: &Value, made: &Made, holds: &BTreeSet<Value>) -> bool {
         (!made.from_twin || self.is_respelled(&v.0))
             && twin(v).is_some_and(|twin| {
-                let replaced = |made: &Made| made.replaced.is_some();
-                holds.contains(&twin) || self.made.get(&twin).is_some_and(replaced)
+                // Whoever gives a file another executable bit has replaced its twin by that,
+                // and has not let go of the bytes. Another person can have.
+                let is_another = |twin: &Made| {
+                    !made.was_twin || twin.let_go_by.iter().any(|act| *act != made.by)
+                };
+                let gone = self.made.get(&twin);
+                holds.contains(&twin) || gone.is_some_and(|t| t.was_let_go() && is_another(t))
             })
     }
 

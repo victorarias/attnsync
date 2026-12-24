@@ -3,8 +3,8 @@
 //! simulation: the correct one passes every seed, and each defect that `BUG`
 //! plants must be caught.
 //!
-//! It is not a sketch of the engine. It keeps what it knows in memory, so it
-//! runs without crashes, it does one thing at a time, and an offer carries its
+//! It is not a sketch of the engine. It keeps what it knows in memory and writes it down
+//! only when it is told to stop, so it runs without crashes, it does one thing at a time, and an offer carries its
 //! content. The comparison is the real one (`attnsync_kernel::compare`).
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant};
 use attnsync_disk::{Disk, DiskFile, FileType, Watch, is_symlink_error};
@@ -23,8 +23,8 @@ use attnsync_kernel::{
 };
 use attnsync_link::{Heard, Link};
 use attnsync_sim::{
-    ENGINE_DIR, HOME, Item, Machine, MachineId, MemDisk, MemWatch, SimClock, SimLink, SimRead,
-    SimWrite, System,
+    ENGINE_DIR, Item, Machine, MachineId, MemDisk, MemWatch, NewRole, SimClock, SimLink, SimRead,
+    SimWrite, System, Tables,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -72,6 +72,31 @@ pub const MISSES_A_LOST_BIT: u8 = 16;
 pub const EQUAL_IS_A_CONFLICT: u8 = 17;
 /// The home asks only its monotonic clock how long it has heard nothing.
 pub const FORGETS_ITS_SLEEP: u8 = 18;
+/// The home trusts every list from a term that it knows, also one that was agreed after
+/// the term had ended.
+pub const TRUSTS_A_WHOLE_TERM: u8 = 19;
+/// A new term begins only after the first scan, and the last one ends there.
+pub const ENDS_ITS_TERM_LATE: u8 = 20;
+/// The home stays in its term when it starts again.
+pub const KEEPS_ITS_TERM: u8 = 21;
+/// A new home does not know which offers the old one took.
+pub const FORGETS_WHAT_WAS_TAKEN: u8 = 22;
+/// A machine takes over the home without a look at what it holds.
+pub const TAKES_OVER_BLINDLY: u8 = 23;
+/// The home notes in its own agreed list what an outpost and it agreed on.
+pub const WRITES_ITS_LIST_AS_HOME: u8 = 24;
+/// The home freezes a moment after it has seen that the target is in sync.
+pub const FREEZES_LATE: u8 = 25;
+/// What gives way to another version becomes a conflict copy, and never goes to the trash.
+pub const KEEPS_THE_OLD_VERSION: u8 = 26;
+/// The target of a move forgets its agreed list when it gives the home back.
+pub const GIVES_BACK_WITHOUT_ITS_LIST: u8 = 27;
+/// The old home forgets every term before the next one when it resumes.
+pub const RESUMES_WITHOUT_THE_TERMS: u8 = 28;
+/// The target never becomes the home.
+pub const REFUSES_TO_TAKE_OVER: u8 = 29;
+/// An outpost says that it is done with a state that its list does not name.
+pub const IS_DONE_WITHOUT_A_STAMP: u8 = 30;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -99,10 +124,13 @@ impl<const BUG: u8> System for Small<BUG> {
         let node = node.clone();
         async move {
             // An error ends the connection; the simulation reconnects.
-            let _ = if node.id == HOME {
+            let _serving = node.serving.read().await;
+            let _ = if node.is_home {
                 node.serve_outpost(peer, link).await
             } else {
-                node.serve_home(link).await
+                let result = node.serve_home(link).await;
+                node.lock().is_idle = false;
+                result
             };
         }
     }
@@ -110,12 +138,218 @@ impl<const BUG: u8> System for Small<BUG> {
     fn in_sync(node: &Arc<Node>, peer: MachineId) -> bool {
         node.in_sync(peer)
     }
+
+    fn is_done(node: &Arc<Node>) -> bool {
+        node.lock().is_idle && node.is_current()
+    }
+
+    type Frozen = Frozen;
+
+    fn freeze(
+        node: &Arc<Node>,
+        target: MachineId,
+        ctx: CancellationToken,
+    ) -> impl Future<Output = Option<Frozen>> + Send + 'static {
+        let node = node.clone();
+        async move { node.freeze(target, &ctx).await }
+    }
+
+    async fn frozen(m: Machine) -> io::Result<Option<Frozen>> {
+        let table = Table::read(&m.disk).await?;
+        Ok((table.role == Role::Frozen).then(|| table.frozen()))
+    }
+
+    async fn change_role(m: Machine, to: NewRole<Frozen>) -> io::Result<bool> {
+        let mut table = Table::read(&m.disk).await?;
+        if !table.change_role(to, BUG) {
+            return Ok(false);
+        }
+        table.write(&m.disk).await?;
+        Ok(true)
+    }
+
+    const DATA: Option<&'static str> = Some(DATA);
+
+    async fn tables(disk: MemDisk) -> Tables {
+        let table = Table::read(&disk).await.expect("a table");
+        let text = |(path, kind): (RelPath, Kind)| (path.as_str().to_owned(), kind);
+        let files = table.files.iter().map(|(p, i)| (p.clone(), kind_of(i)));
+        Tables {
+            is_home: table.role == Role::Home,
+            counter: table.view,
+            rows: files.map(text).collect(),
+            originals: BTreeMap::new(),
+            agreed: table.agreed.entries().into_iter().map(text).collect(),
+            offers: table.offers.len(),
+            term: table.term,
+        }
+    }
 }
 
 type Files = BTreeMap<RelPath, Item>;
 
+const DATA: &str = "/data";
+const TABLE: &str = "/data/table";
+const NEW_TABLE: &str = "/data/table.new";
+
+/// The file of a table holds a digest, and the table waits here. So the engine needs no
+/// format for it, and a copy of the file is a copy of the table.
+static TABLES: Mutex<BTreeMap<[u8; 32], Table>> = Mutex::new(BTreeMap::new());
+
+/// What the engine knows for longer than one life.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Table {
+    role: Role,
+    files: Arc<Files>,
+    /// Counts the states of `files`.
+    view: u64,
+    /// The home: its term, and the last view of each term before it.
+    term: String,
+    follows: BTreeMap<String, u64>,
+    /// The home: every offer that it or a home before it has ever taken.
+    taken: BTreeSet<u64>,
+    /// An outpost: what it and the home once had in common, and the term and the view of
+    /// the home that this is from.
+    agreed: Tree,
+    agreed_at: Option<(String, u64)>,
+    /// An outpost: what it offered without an answer so far.
+    offers: BTreeMap<u64, Change>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Role {
+    /// The table is new.
+    #[default]
+    New,
+    Home,
+    /// It was the home, and has not met the next one. It opens as an outpost.
+    Frozen,
+    Outpost,
+}
+
+/// What a home that has ended its role hands to the next one.
+#[derive(Clone, Debug)]
+pub struct Frozen {
+    term: String,
+    view: u64,
+    follows: BTreeMap<String, u64>,
+    taken: BTreeSet<u64>,
+}
+
+impl Table {
+    async fn read(disk: &MemDisk) -> io::Result<Self> {
+        let mut file = match disk.open(Path::new(TABLE)).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let digest = file.read_at(0, 32).await?;
+        let tables = TABLES.lock().expect("tables");
+        let table = tables.get(digest.as_slice());
+        Ok(table.ok_or_else(|| invalid("no such table"))?.clone())
+    }
+
+    async fn write(self, disk: &MemDisk) -> io::Result<()> {
+        let digest = *blake3::hash(format!("{self:?}").as_bytes()).as_bytes();
+        TABLES.lock().expect("tables").insert(digest, self);
+        let (new, table) = (Path::new(NEW_TABLE), Path::new(TABLE));
+        done(disk.remove_file(new).await)?;
+        let mut file = disk.create_new(new).await?;
+        file.write_at(0, &digest).await?;
+        file.sync().await?;
+        // A backup made at any moment has a whole table.
+        if !done(disk.swap(new, table).await)? {
+            disk.rename_noreplace(new, table).await?;
+        }
+        disk.sync_dir(Path::new(DATA)).await
+    }
+
+    /// The home has opened its table: its last term ends here, and a new one begins.
+    fn begin_term(&mut self, name: String) {
+        if !self.term.is_empty() {
+            self.follows.insert(self.term.clone(), self.view);
+        }
+        self.term = name;
+    }
+
+    /// Whether a list that was agreed there is from this home's past.
+    fn trusts(&self, (term, view): &(String, u64), bug: u8) -> bool {
+        let end = if *term == self.term {
+            Some(&self.view)
+        } else {
+            self.follows.get(term)
+        };
+        end.is_some_and(|end| view <= end || bug == TRUSTS_A_WHOLE_TERM)
+    }
+
+    /// Ends the role of the home at `view`. What it has now is what it agrees on with the
+    /// next one.
+    fn freeze(&mut self, view: u64) -> Frozen {
+        let files = self.files.iter().map(|(p, i)| (p.clone(), kind_of(i)));
+        self.agreed = Tree::from_entries(files).expect("a whole scan");
+        let term = std::mem::take(&mut self.term);
+        self.follows.insert(term.clone(), view);
+        self.agreed_at = Some((term, view));
+        self.offers.clear();
+        self.role = Role::Frozen;
+        self.frozen()
+    }
+
+    fn frozen(&self) -> Frozen {
+        let (term, view) = self.agreed_at.clone().expect("the state it froze at");
+        Frozen {
+            term,
+            view,
+            follows: self.follows.clone(),
+            taken: self.taken.clone(),
+        }
+    }
+
+    /// False if it refuses. Asked again, it answers the same.
+    fn change_role(&mut self, to: NewRole<Frozen>, bug: u8) -> bool {
+        match to {
+            NewRole::TakeOver(f) => {
+                if self.role == Role::Home {
+                    return self.follows.get(&f.term) == Some(&f.view);
+                }
+                let holds_it = self.agreed_at == Some((f.term, f.view));
+                if !holds_it && bug != TAKES_OVER_BLINDLY || bug == REFUSES_TO_TAKE_OVER {
+                    return false;
+                }
+                self.role = Role::Home;
+                self.follows = f.follows;
+                if bug != FORGETS_WHAT_WAS_TAKEN {
+                    self.taken = f.taken;
+                }
+            }
+            NewRole::ResumeHome => {
+                if !matches!(self.role, Role::Frozen | Role::Home) {
+                    return false;
+                }
+                self.role = Role::Home;
+                if bug == RESUMES_WITHOUT_THE_TERMS {
+                    self.follows.clear();
+                }
+            }
+            NewRole::GiveBack => {
+                if self.role == Role::Frozen {
+                    return false;
+                }
+                self.role = Role::Outpost;
+                self.term.clear();
+                if bug == GIVES_BACK_WITHOUT_ITS_LIST {
+                    self.agreed = Tree::new();
+                    self.agreed_at = None;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub struct Node {
     id: MachineId,
+    is_home: bool,
     bug: u8,
     tag: MachineTag,
     disk: MemDisk,
@@ -126,6 +360,11 @@ pub struct Node {
     st: Mutex<State>,
     /// Held by whoever changes the folder or reads it whole.
     work: tokio::sync::Mutex<()>,
+    /// Held by each connection, and by a freeze. The table is written once more when all
+    /// are over.
+    serving: tokio::sync::RwLock<()>,
+    /// The table as the disk has it.
+    written: tokio::sync::Mutex<Table>,
     /// Moves on whenever something in `st` that a connection waits for does.
     changed: watch::Sender<u64>,
     numbers: AtomicU64,
@@ -133,21 +372,16 @@ pub struct Node {
 
 #[derive(Default)]
 struct State {
-    files: Arc<Files>,
-    /// Counts the states of `files`.
-    view: u64,
+    table: Table,
     /// Reports from the watcher, and how many of them `files` includes.
     reported: u64,
     scanned: u64,
     /// The home is changing its own disk for an outpost.
     applying: bool,
-    /// The home: its live connections, and every offer it has ever taken.
+    /// The home: its live connections.
     sessions: BTreeMap<MachineId, Session>,
-    taken: BTreeSet<u64>,
-    /// An outpost: what it and the home once had in common, and what it offered
-    /// without an answer so far.
-    agreed: Tree,
-    offers: BTreeMap<u64, Change>,
+    /// An outpost: it has said that it has nothing left to do, and heard nothing since.
+    is_idle: bool,
 }
 
 struct Session {
@@ -157,7 +391,7 @@ struct Session {
     idle_at: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Change {
     Put {
         path: RelPath,
@@ -179,11 +413,13 @@ enum Change {
 enum Msg {
     // From the home.
     View(u64, Vec<(RelPath, Kind)>),
-    Recent(Vec<u64>),
+    /// The home's term, whether it trusts the outpost's list, and which offers it took.
+    Recent(String, bool, Vec<u64>),
     Answer(u64, bool),
     Content(Option<Item>),
     // From an outpost.
-    Hello(Vec<u64>),
+    /// Where its list is from, and what it offered.
+    Hello(Option<(String, u64)>, Vec<u64>),
     Offer(u64, Change),
     Get(RelPath, Kind),
     Idle(u64),
@@ -235,8 +471,27 @@ impl Node {
         for dir in ["", "stage", "trash"] {
             done(m.disk.make_dir(&m.folder.join(ENGINE_DIR).join(dir)).await)?;
         }
+        done(m.disk.make_dir(Path::new(DATA)).await)?;
+        let is_home = m.is_home();
+        let mut table = Table::read(&m.disk).await?;
+        match (table.role, is_home) {
+            (Role::New, true) => table.role = Role::Home,
+            (Role::New, false) => table.role = Role::Outpost,
+            (Role::Home, true) | (Role::Frozen | Role::Outpost, false) => {}
+            _ => return Err(invalid("the table is of another role")),
+        }
+        let started = m.clock.now().duration_since(SystemTime::UNIX_EPOCH);
+        let started = started.expect("after 1970").as_micros();
+        // Two lives of a home begin at two moments, whatever table each one finds.
+        let term = format!("{}-{started}", m.id);
+        let keeps = bug == KEEPS_ITS_TERM && !table.term.is_empty();
+        if is_home && !keeps && bug != ENDS_ITS_TERM_LATE {
+            table.begin_term(term.clone());
+        }
+        table.clone().write(&m.disk).await?;
         let node = Arc::new(Self {
             id: m.id,
+            is_home,
             bug,
             tag: MachineTag::parse(&format!("m{}", m.id)).expect("a machine tag"),
             watch: m.disk.watch(&m.folder).await?,
@@ -244,15 +499,42 @@ impl Node {
             folder: m.folder,
             clock: m.clock,
             ctx: m.ctx,
-            st: Mutex::default(),
+            st: Mutex::new(State {
+                table: table.clone(),
+                ..State::default()
+            }),
             work: tokio::sync::Mutex::default(),
+            serving: tokio::sync::RwLock::default(),
+            written: tokio::sync::Mutex::new(table),
             changed: watch::Sender::new(0),
-            numbers: AtomicU64::new(1),
+            // No life of a machine uses the numbers of another.
+            numbers: AtomicU64::new(u64::try_from(started).expect("not that late")),
         });
         node.refresh().await?;
+        if is_home && bug == ENDS_ITS_TERM_LATE {
+            node.lock().table.begin_term(term);
+            node.commit().await?;
+        }
         let follower = node.clone();
-        m.tracker.spawn(async move { follower.follow().await });
+        m.tracker.spawn(async move {
+            follower.follow().await;
+            follower.ctx.cancelled().await;
+            let _nobody = follower.serving.write().await;
+            // It fails only if the machine is down, and this engine expects no crash.
+            let _ = follower.commit().await;
+        });
         Ok(node)
+    }
+
+    /// Writes the table if it has changed. Nobody hears of a state before the disk has it.
+    async fn commit(&self) -> io::Result<()> {
+        let mut written = self.written.lock().await;
+        let table = self.lock().table.clone();
+        if *written != table {
+            table.clone().write(&self.disk).await?;
+            *written = table;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -302,13 +584,15 @@ impl Node {
             }
             files = again;
         }
-        let mut st = self.lock();
-        st.scanned = reported;
-        if *st.files != files {
-            st.files = Arc::new(files);
-            st.view += 1;
+        {
+            let mut st = self.lock();
+            st.scanned = reported;
+            if *st.table.files != files {
+                st.table.files = Arc::new(files);
+                st.table.view += 1;
+            }
         }
-        drop(st);
+        self.commit().await?;
         self.wake();
         Ok(())
     }
@@ -363,7 +647,7 @@ impl Node {
             && st
                 .sessions
                 .get(&peer)
-                .is_some_and(|s| s.idle_at == Some(st.view) && !self.is_silent(&s.heard))
+                .is_some_and(|s| s.idle_at == Some(st.table.view) && !self.is_silent(&s.heard))
     }
 
     fn is_silent(&self, heard: &Heard) -> bool {
@@ -426,11 +710,44 @@ impl Node {
             .any(|other| other != name && fold_key(other) == fold_key(name)))
     }
 
+    /// The home ends its role once `target` is in sync.
+    async fn freeze(&self, target: MachineId, ctx: &CancellationToken) -> Option<Frozen> {
+        let _serving = self.serving.read().await;
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.mark_unchanged();
+            let work = self.work.lock().await;
+            if self.in_sync(target) {
+                let view = self.lock().table.view;
+                if self.bug == FREEZES_LATE {
+                    drop(work);
+                    let later = self.clock.instant() + RETRY;
+                    self.clock.sleep_until(later).await;
+                }
+                let frozen = {
+                    let mut st = self.lock();
+                    st.sessions.clear();
+                    st.table.freeze(view)
+                };
+                self.wake();
+                self.commit().await.ok()?;
+                return Some(frozen);
+            }
+            drop(work);
+            tokio::select! {
+                biased;
+                () = self.ctx.cancelled() => return None,
+                () = ctx.cancelled() => return None,
+                _ = changed.changed() => {}
+            }
+        }
+    }
+
     async fn put(&self, path: &RelPath, base: Option<&Kind>, new: &Item) -> io::Result<bool> {
         let target = self.path(path);
         let found = self.read(&target).await?;
         let gives_way = self.bug == HOME_GIVES_WAY
-            && self.id == HOME
+            && self.is_home
             && !matches!(base, None | Some(Kind::Folder))
             && !matches!(found, None | Some(Item::Dir));
         if (found.as_ref().map(kind_of).as_ref() != base && !gives_way)
@@ -456,16 +773,22 @@ impl Node {
                 }
             }
         }
-        let base = match base {
-            None | Some(Kind::Folder) => {
-                return done(self.disk.rename_noreplace(&staged, &target).await);
-            }
-            Some(base) => base,
+        let replaced = base.filter(|base| **base != Kind::Folder);
+        let is_there = match replaced {
+            None => self.disk.rename_noreplace(&staged, &target).await,
+            Some(_) => self.disk.swap(&staged, &target).await,
         };
-        if !done(self.disk.swap(&staged, &target).await)? {
+        if !done(is_there)? {
+            if *new == Item::Dir {
+                self.disk.remove_empty_dir(&staged).await?;
+            } else {
+                self.disk.remove_file(&staged).await?;
+            }
             return Ok(false);
         }
-        self.discard(&staged, path, base).await?;
+        if let Some(base) = replaced {
+            self.discard(&staged, path, base).await?;
+        }
         Ok(true)
     }
 
@@ -490,7 +813,7 @@ impl Node {
     /// has edited it since the check, so it becomes a conflict copy.
     async fn discard(&self, aside: &Path, path: &RelPath, expected: &Kind) -> io::Result<()> {
         let found = self.read(aside).await?.map(|item| kind_of(&item));
-        if found.as_ref() == Some(expected) {
+        if found.as_ref() == Some(expected) && self.bug != KEEPS_THE_OLD_VERSION {
             return self
                 .disk
                 .rename_noreplace(aside, &self.engine_path("trash"))
@@ -545,7 +868,14 @@ impl Node {
             heard: heard.clone(),
             idle_at: None,
         };
-        self.lock().sessions.insert(peer, session);
+        {
+            let mut st = self.lock();
+            // A frozen table serves nobody: it has no term to agree on.
+            if st.table.role != Role::Home {
+                return Ok(());
+            }
+            st.sessions.insert(peer, session);
+        }
         self.wake();
         let result = self.talk_to_outpost(peer, number, heard, link).await;
         let mut st = self.lock();
@@ -583,35 +913,55 @@ impl Node {
                 _ = changed.changed() => continue,
             };
             match msg {
-                Msg::Hello(offered) => {
+                Msg::Hello(agreed_at, offered) => {
                     // What an earlier connection began is over once `work` is
                     // free. The view goes first: an outpost that hears "taken"
                     // beside an older view would undo its own change.
                     let work = self.work.lock().await;
                     drop(work);
+                    // A freeze may have come first.
+                    if self.lock().table.role != Role::Home {
+                        return Ok(());
+                    }
                     sent = self.send_view(&mut line, sent).await?;
-                    let taken = {
-                        let st = self.lock();
-                        offered
-                            .into_iter()
-                            .filter(|op| st.taken.contains(op))
-                            .collect()
+                    let recent = {
+                        let table = &self.lock().table;
+                        if table.role != Role::Home {
+                            return Ok(());
+                        }
+                        let is_taken = |op: &u64| table.taken.contains(op);
+                        let taken = offered.into_iter().filter(is_taken).collect();
+                        let trusted = agreed_at.is_some_and(|at| table.trusts(&at, self.bug));
+                        Msg::Recent(table.term.clone(), trusted, taken)
                     };
-                    line.send(Msg::Recent(taken)).await?;
+                    line.send(recent).await?;
                 }
-                Msg::Idle(view) => self.set_idle(peer, number, Some(view)),
+                Msg::Idle(view) => {
+                    self.set_idle(peer, number, Some(view));
+                    // A freeze may wait for it.
+                    self.wake();
+                }
                 Msg::Busy => self.set_idle(peer, number, None),
                 Msg::Get(path, kind) => {
-                    let files = self.lock().files.clone();
+                    let files = self.lock().table.files.clone();
                     let item = files.get(&path).filter(|i| kind_of(i) == kind).cloned();
                     line.send(Msg::Content(item)).await?;
                 }
                 Msg::Offer(op, change) => {
                     let work = self.work.lock().await;
+                    if self.lock().table.role != Role::Home {
+                        return Ok(());
+                    }
                     self.lock().applying = self.bug != CLAIMS_WHILE_IT_WRITES;
                     let taken = self.apply(&change).await?;
                     if taken {
-                        self.lock().taken.insert(op);
+                        let mut st = self.lock();
+                        st.table.taken.insert(op);
+                        if self.bug == WRITES_ITS_LIST_AS_HOME
+                            && let Change::Put { path, new, .. } = &change
+                        {
+                            let _ = st.table.agreed.set(path, kind_of(new));
+                        }
                     }
                     self.refresh().await?;
                     self.lock().applying = false;
@@ -627,7 +977,7 @@ impl Node {
     async fn send_view(&self, line: &mut Line, sent: u64) -> io::Result<u64> {
         let (view, files) = {
             let st = self.lock();
-            (st.view, st.files.clone())
+            (st.table.view, st.table.files.clone())
         };
         // An empty folder is view 0, which the outpost must hear of too.
         if view + 1 > sent {
@@ -643,13 +993,14 @@ impl Node {
         let mut line = Line::new(self, link, Heard::now(&self.clock), false);
         let mut changed = self.changed.subscribe();
         if self.bug == FORGETS_ITS_OFFERS {
-            self.lock().offers.clear();
+            self.lock().table.offers.clear();
         }
         if self.bug == REFETCHES_ALL {
             self.remove_all_agreed().await?;
         }
-        let offered = self.lock().offers.keys().copied().collect();
-        line.send(Msg::Hello(offered)).await?;
+        let offered = self.lock().table.offers.keys().copied().collect();
+        let agreed_at = self.lock().table.agreed_at.clone();
+        line.send(Msg::Hello(agreed_at, offered)).await?;
         let mut home: Option<(u64, Tree)> = None;
         let mut heard_recent = false;
         let mut said_idle = None;
@@ -662,8 +1013,9 @@ impl Node {
             if !current && said_idle.is_some() && self.bug != HIDES_AN_EDIT {
                 line.send(Msg::Busy).await?;
                 said_idle = None;
+                self.lock().is_idle = false;
             }
-            let free = fetching.is_none() && self.lock().offers.is_empty();
+            let free = fetching.is_none() && self.lock().table.offers.is_empty();
             if let Some((view, home)) = &home
                 && current
                 && heard_recent
@@ -672,9 +1024,9 @@ impl Node {
             {
                 let plan = {
                     let st = self.lock();
-                    let own = st.files.iter().map(|(p, i)| {
+                    let own = st.table.files.iter().map(|(p, i)| {
                         let own = kind_of(i);
-                        match (st.agreed.get(p), &own) {
+                        match (st.table.agreed.get(p), &own) {
                             (Some(Kind::File { hash, exec: true }), Kind::File { hash: h, .. })
                                 if self.bug == MISSES_A_LOST_BIT && hash == *h =>
                             {
@@ -686,22 +1038,30 @@ impl Node {
                     // A scan while people work can miss a folder and find a file
                     // in it. The watcher has more to report then.
                     Tree::from_entries(own)
-                        .map(|own| compare(&st.agreed, &own, home, Trust::Agreed, &self.tag))
+                        .map(|own| compare(&st.table.agreed, &own, home, Trust::Agreed, &self.tag))
                 };
+                // Whatever it does or says next is about this view.
+                let is_done = plan.as_ref().is_ok_and(|plan| plan.actions.is_empty());
+                if !is_done || self.bug != IS_DONE_WITHOUT_A_STAMP {
+                    self.agreed_at(*view);
+                }
                 match plan {
                     Ok(plan) => match plan.actions.into_iter().next() {
                         Some(action) => {
                             if said_idle.take().is_some() {
                                 line.send(Msg::Busy).await?;
                             }
+                            self.lock().is_idle = false;
                             match self.step(action, &mut line, &mut fetching).await? {
                                 true => continue,
                                 false => retry_at = Some(self.clock.instant() + RETRY),
                             }
                         }
                         None if plan.name_errors.is_empty() && said_idle != Some(*view) => {
+                            self.commit().await?;
                             line.send(Msg::Idle(*view)).await?;
                             said_idle = Some(*view);
+                            self.lock().is_idle = true;
                         }
                         None => {}
                     },
@@ -723,27 +1083,44 @@ impl Node {
                 Msg::View(view, kinds) => {
                     let tree = Tree::from_entries(kinds).map_err(|e| invalid(&e.to_string()))?;
                     home = Some((view, tree));
+                    self.lock().is_idle = false;
                     if self.bug != STALLS {
                         retry_at = None;
                     }
                 }
-                Msg::Recent(taken) => {
+                Msg::Recent(term, trusted, taken) => {
                     let mut st = self.lock();
-                    for (op, change) in std::mem::take(&mut st.offers) {
-                        if taken.contains(&op) {
-                            agree(&mut st.agreed, &change);
+                    let offers = std::mem::take(&mut st.table.offers);
+                    if trusted {
+                        for (_, change) in offers.iter().filter(|(op, _)| taken.contains(op)) {
+                            agree(&mut st.table.agreed, change);
                         }
+                    } else {
+                        st.table.agreed = Tree::new();
                     }
+                    st.table.role = Role::Outpost;
+                    // What it keeps was true at every view of the new term.
+                    let view = match (&home, &st.table.agreed_at) {
+                        (Some((view, _)), _) if !taken.is_empty() => *view,
+                        // It says no less than before, and a home from a backup must know.
+                        (_, Some((same, view))) if trusted && *same == term => *view,
+                        _ => 0,
+                    };
+                    st.table.agreed_at = Some((term, view));
                     heard_recent = true;
                 }
                 Msg::Answer(op, taken) => {
                     let mut st = self.lock();
                     let change = st
+                        .table
                         .offers
                         .remove(&op)
                         .ok_or_else(|| invalid("no such offer"))?;
                     if taken {
-                        agree(&mut st.agreed, &change);
+                        agree(&mut st.table.agreed, &change);
+                        drop(st);
+                        // The view with the change came before this answer.
+                        self.agreed_at(home.as_ref().map_or(0, |(view, _)| *view));
                     } else {
                         let wait = if self.bug == STALLS {
                             300 * RETRY
@@ -772,15 +1149,22 @@ impl Node {
         }
     }
 
+    /// What is agreed from now on is from this view of the home, or an older one.
+    fn agreed_at(&self, view: u64) {
+        if let Some((_, at)) = &mut self.lock().table.agreed_at {
+            *at = view.max(*at);
+        }
+    }
+
     /// Forgets and deletes what it has from the home, for `REFETCHES_ALL`.
     async fn remove_all_agreed(&self) -> io::Result<()> {
         let _work = self.work.lock().await;
-        let files = self.lock().files.clone();
+        let files = self.lock().table.files.clone();
         for (path, item) in files.iter().filter(|(_, i)| **i != Item::Dir) {
             let kind = kind_of(item);
-            let is_agreed = self.lock().agreed.get(path).as_ref() == Some(&kind);
+            let is_agreed = self.lock().table.agreed.get(path).as_ref() == Some(&kind);
             if is_agreed && self.delete(path, &kind).await? {
-                set(&mut self.lock().agreed, path, None);
+                set(&mut self.lock().table.agreed, path, None);
             }
         }
         self.refresh().await
@@ -795,7 +1179,7 @@ impl Node {
         let _work = self.work.lock().await;
         let done = self.put(path, expected, item).await?;
         if done && self.bug != FORGETS_WHAT_IT_GOT {
-            set(&mut self.lock().agreed, path, Some(kind_of(item)));
+            set(&mut self.lock().table.agreed, path, Some(kind_of(item)));
         }
         self.refresh().await?;
         Ok(done)
@@ -832,14 +1216,14 @@ impl Node {
                 return self.move_aside(&path, hash).await;
             }
             Action::RecordAgreed { path, kind } => {
-                set(&mut self.lock().agreed, &path, kind);
+                set(&mut self.lock().table.agreed, &path, kind);
                 return Ok(true);
             }
             Action::RemoveLocal { path, expected } => {
                 let _work = self.work.lock().await;
                 let done = self.delete(&path, &expected).await?;
                 if done {
-                    set(&mut self.lock().agreed, &path, None);
+                    set(&mut self.lock().table.agreed, &path, None);
                 }
                 self.refresh().await?;
                 return Ok(done);
@@ -853,7 +1237,7 @@ impl Node {
                     done(self.disk.rename_noreplace(&from, &to).await)?
                 };
                 if done {
-                    self.lock().agreed.remove_subtree(&from);
+                    self.lock().table.agreed.remove_subtree(&from);
                 }
                 self.refresh().await?;
                 return Ok(done);
@@ -868,6 +1252,7 @@ impl Node {
                 let done = self.rename_case(&from, &to, &expected).await?;
                 if done && let Some(agreed_from) = agreed_from {
                     self.lock()
+                        .table
                         .agreed
                         .move_subtree(&agreed_from, &to)
                         .expect("the comparison read this list");
@@ -892,7 +1277,7 @@ impl Node {
             }
             Action::Offer { path, new, base } => match (new, base) {
                 (Some(kind), base) => {
-                    let new = self.lock().files.get(&path).cloned();
+                    let new = self.lock().table.files.get(&path).cloned();
                     match new {
                         Some(new) if kind_of(&new) == kind => Change::Put { path, base, new },
                         _ => return Ok(false),
@@ -905,7 +1290,8 @@ impl Node {
         };
         // A number that no machine uses twice, on any machine.
         let op = self.number() * 100 + self.id as u64;
-        self.lock().offers.insert(op, offer.clone());
+        self.lock().table.offers.insert(op, offer.clone());
+        self.commit().await?;
         line.send(Msg::Offer(op, offer)).await?;
         Ok(true)
     }

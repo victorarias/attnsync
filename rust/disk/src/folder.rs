@@ -487,10 +487,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     /// included. Later changes do not keep it waiting. A file that changes every
     /// time it is read does.
     ///
-    /// Two kinds of change it cannot know of, because the system reports neither:
-    /// a write through an open `mmap`, and for each other hard link of a file, a
-    /// write through this one. The next scan of that name finds them, at the
-    /// latest the hourly one.
+    /// Three kinds of change it cannot know of, because the system does not report
+    /// them: a write through an open `mmap`, for each other hard link of a file a
+    /// write through this one, and on macOS a write to a file until the program
+    /// closes it. The next scan of that name finds them, at the latest the hourly
+    /// one, which then says that "in sync" was not true ([`Unnoticed`]).
     pub async fn wait_scan_current(&self) -> Result<ScanCurrent, FolderError> {
         self.wait_scan(None).await
     }

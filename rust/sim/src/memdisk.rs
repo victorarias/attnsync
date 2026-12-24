@@ -1288,8 +1288,6 @@ impl State {
         Ok(())
     }
 
-    /// A failed fsync: every byte of the file not yet durable is dropped
-    /// from write-back for good.
     /// A system may drop pages that it takes for written, and read them from the disk again.
     /// After a failed fsync that brings back the old bytes. Only the database is ever read
     /// again after one: the engine throws a stage file away.
@@ -1305,6 +1303,8 @@ impl State {
         }
     }
 
+    /// A failed fsync: every byte of the file not yet durable is dropped
+    /// from write-back for good.
     fn writeback_failed(&mut self, fs: usize, ino: u64) {
         self.fired.failed_syncs += 1;
         let inode = self.fss[fs].inode_mut(ino);

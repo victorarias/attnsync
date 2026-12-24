@@ -171,16 +171,16 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
         go.send(round).unwrap();
         begin.recv().unwrap();
         clock.0.send_modify(|ahead| *ahead += HOUR);
-        // Every save has ended and been reported before the audit has waited long enough.
+        let asked = RealClock.instant();
+        measured.barrier().await.unwrap();
+        barriers.push(RealClock.instant() - asked);
+        // No save takes as long as an audit waits, so all have ended before it does.
         rest.recv().unwrap();
         let ended = |now: &Option<Unnoticed>| now.is_some() && *now != last;
         last = audit_ends(&clock, &mut status, ended).await;
         let Unnoticed { paths, .. } = last.as_ref().unwrap();
         let paths: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
         assert_eq!(paths, ["quiet/plan.md"], "round {round}");
-        let asked = RealClock.instant();
-        measured.barrier().await.unwrap();
-        barriers.push(RealClock.instant() - asked);
         drop(open);
     }
     drop(go);
@@ -195,6 +195,6 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
     // Past the capture of the test runner: CI on macOS is where this number comes from.
     barriers.sort_unstable();
     let (middle, most) = (barriers[ROUNDS / 2], barriers[ROUNDS - 1]);
-    let line = format!("a barrier right after a full scan: {middle:?}, at most {most:?}\n");
+    let line = format!("a barrier among the saves: {middle:?}, at most {most:?}\n");
     std::io::stderr().write_all(line.as_bytes()).unwrap();
 }

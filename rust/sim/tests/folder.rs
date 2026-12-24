@@ -722,50 +722,59 @@ fn a_table_is_not_current_while_an_apply_is_ahead_of_it() {
     });
 }
 
-/// A watcher can miss a change without knowing it. The hourly scan finds it, and says so.
+/// A watcher can miss a change without knowing it. The hourly scan finds it, and says so, also
+/// if someone waits for the folder before the audit has ended.
 #[test]
 fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
-    block_on(9, async {
-        let cfg = StorageConfig {
-            // Its events are years away.
-            watch_lag_us: 1 << 50,
-            // The time below is the engine's, not the disk's.
-            max_latency_us: 0,
-            ..StorageConfig::default()
-        };
-        let m = Machine::new(&cfg, 9);
-        let folder = m.open().await;
-        let mut status = folder.status();
-        status
-            .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
-            .await
-            .unwrap();
-        (0..150).for_each(|n| m.write(&format!("{n}.md"), b"missed"));
-        // An hour, the time for late reports, and the time that the watcher gets to say
-        // something.
-        m.sleep(Duration::from_secs(3_616)).await;
-        let found = audit_error(&folder.status().borrow()).expect("an audit error");
-        assert_eq!((found.count, found.paths.len()), (150, 100));
-        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
-        // The watcher fails, so the next hourly scan is no audit. It ends the error all the same.
-        m.st.refuse_watches(Some("no watches left"));
-        m.st.degrade_watches("no watches left");
-        m.sleep(Duration::from_secs(3_606)).await;
-        let status = folder.status().borrow().clone();
-        assert!(
-            matches!(
-                status,
-                FolderStatus::Running {
-                    unnoticed: None,
-                    watch_degraded: Some(_),
-                    ..
-                }
-            ),
-            "{status:?}"
-        );
-        folder.close().await.unwrap();
-        m.all_tasks_end().await;
-    });
+    for someone_waits in [false, true] {
+        block_on(9, async {
+            let cfg = StorageConfig {
+                // Its events are years away.
+                watch_lag_us: 1 << 50,
+                // The time below is the engine's, not the disk's.
+                max_latency_us: 0,
+                ..StorageConfig::default()
+            };
+            let m = Machine::new(&cfg, 9);
+            let folder = m.open().await;
+            let mut status = folder.status();
+            status
+                .wait_for(|s| matches!(s, FolderStatus::Running { scan_gen: 1, .. }))
+                .await
+                .unwrap();
+            (0..150).for_each(|n| m.write(&format!("{n}.md"), b"missed"));
+            // An hour, the time for late reports, and the time that the watcher gets to say
+            // something.
+            let end = m.clock.instant() + Duration::from_secs(3_616);
+            if someone_waits {
+                m.sleep(Duration::from_secs(3_602)).await;
+                folder.wait_scan_current().await.unwrap();
+            }
+            m.clock.sleep_until(end).await;
+            let found = audit_error(&folder.status().borrow()).expect("an audit error");
+            assert_eq!((found.count, found.paths.len()), (150, 100));
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+            // The watcher fails, so the next hourly scan is no audit. It ends the error all
+            // the same.
+            m.st.refuse_watches(Some("no watches left"));
+            m.st.degrade_watches("no watches left");
+            m.sleep(Duration::from_secs(3_606)).await;
+            let status = folder.status().borrow().clone();
+            assert!(
+                matches!(
+                    status,
+                    FolderStatus::Running {
+                        unnoticed: None,
+                        watch_degraded: Some(_),
+                        ..
+                    }
+                ),
+                "{status:?}"
+            );
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
 }
 
 fn audit_error(status: &FolderStatus) -> Option<Unnoticed> {

@@ -1289,11 +1289,19 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         // Missing entries that the watcher already knows of can put them off.
         self.drain().await?;
         self.ready().await?;
+        let ends_at = self.audit.as_ref().map(|audit| audit.ends_at);
+        if ends_at.is_some_and(|at| at <= self.clock.instant()) {
+            // Every report of what the audit found has come in by now, if the watcher
+            // reports it at all.
+            self.hear_all().await?;
+            self.end_audit();
+        }
         self.scan_at = None;
         let now = self.clock.instant();
         let mut is_audit = false;
         if now >= self.rescan_at {
             self.rescan_at = now + RESCAN_INTERVAL;
+            self.prune_trash().await;
             // Otherwise the watcher is new, or has said that it may have lost something.
             is_audit = !self.changed.all && self.root.is_some() && self.degraded().is_none();
             if is_audit {
@@ -1307,7 +1315,6 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 self.set_unnoticed(None);
             }
             self.changed.all = true;
-            self.prune_trash().await;
             if self.degraded().is_some() {
                 self.watched_root = None;
             }
@@ -1327,36 +1334,22 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             };
             self.look(gone, &due, false).await?;
         }
-        let ends_at = self.audit.as_ref().map(|audit| audit.ends_at);
-        if ends_at.is_some_and(|at| at <= self.clock.instant()) {
-            self.end_audit().await?;
-        }
         Ok(())
     }
 
-    /// Every report of what the scan found has come in by now, if the watcher reports it
-    /// at all.
-    async fn end_audit(&mut self) -> Step {
-        let heard = self.flush().await;
-        self.drain().await?;
-        if let Some(audit) = self.audit.take() {
-            // A watcher that hears of nothing is what an audit is for.
-            let is_error = heard != Heard::Maybe && !audit.suspects.is_empty();
-            self.set_unnoticed(is_error.then(|| {
-                let mut paths = audit.suspects;
-                let count = paths.len();
-                paths.truncate(NAMED);
-                Unnoticed {
-                    found_at: audit.found_at,
-                    count,
-                    paths,
-                }
-            }));
-        }
-        if heard != Heard::All {
-            self.mark_all();
-        }
-        Ok(())
+    /// What nobody has reported by now is an error.
+    fn end_audit(&mut self) {
+        let Some(audit) = self.audit.take() else {
+            return;
+        };
+        let mut paths = audit.suspects;
+        let count = paths.len();
+        paths.truncate(NAMED);
+        self.set_unnoticed((count > 0).then_some(Unnoticed {
+            found_at: audit.found_at,
+            count,
+            paths,
+        }));
     }
 
     fn set_unnoticed(&self, found: Option<Unnoticed>) {
@@ -1541,11 +1534,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         about: Option<NfcPath>,
         reply: oneshot::Sender<ScanCurrent>,
     ) -> Step {
-        let heard = self.flush().await;
-        self.drain().await?;
-        if heard != Heard::All {
-            self.mark_all();
-        }
+        self.hear_all().await?;
         let mut needs = self.changed.clone();
         needs.paths.extend(self.missing.since.keys().cloned());
         let mut waiter = Waiter {
@@ -1571,21 +1560,29 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         Ok(())
     }
 
-    /// Waits until the watcher holds every change that was made before.
-    async fn flush(&mut self) -> Heard {
+    /// Takes in every change that was made before. If the watcher cannot say that it has
+    /// reported them all, the next scan looks at everything.
+    async fn hear_all(&mut self) -> Step {
         let deadline = self.clock.instant() + BARRIER_DEADLINE;
-        let Ok(watch) = self.ear.watch() else {
-            return Heard::Maybe;
+        let heard = match self.ear.watch() {
+            Err(_) => Heard::Maybe,
+            Ok(watch) => tokio::select! {
+                done = watch.barrier() => done.map_or(Heard::Maybe, |()| Heard::All),
+                () = self.clock.sleep_until(deadline) => Heard::Nothing,
+                () = self.place.stop.cancelled() => Heard::Maybe,
+            },
         };
-        tokio::select! {
-            done = watch.barrier() => done.map_or(Heard::Maybe, |()| Heard::All),
-            () = self.clock.sleep_until(deadline) => {
-                // It no longer hears of `.attn`, so maybe of nothing.
-                self.watched_root = None;
-                Heard::Nothing
-            }
-            () = self.place.stop.cancelled() => Heard::Maybe,
+        self.drain().await?;
+        if heard == Heard::Nothing {
+            // It no longer hears of `.attn`, so maybe of nothing. That is what an audit is
+            // for, so one that is under way ends with what it has.
+            self.watched_root = None;
+            self.end_audit();
         }
+        if heard != Heard::All {
+            self.mark_all();
+        }
+        Ok(())
     }
 
     /// Takes in what the watcher already holds.

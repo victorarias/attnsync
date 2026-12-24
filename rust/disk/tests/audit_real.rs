@@ -123,12 +123,15 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
     let measured = RealDisk::new().watch(&root).await.unwrap();
 
     let (go, rounds) = mpsc::channel::<usize>();
+    let (began, begin) = mpsc::channel();
     let (rested, rest) = mpsc::channel();
     let people = std::thread::spawn({
         let root = root.clone();
         move || {
             for round in rounds {
-                (0..SAVES).for_each(|n| save(&root, round * SAVES + n));
+                save(&root, round * SAVES);
+                began.send(()).unwrap();
+                (1..SAVES).for_each(|n| save(&root, round * SAVES + n));
                 rested.send(()).unwrap();
             }
         }
@@ -139,6 +142,7 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
         folder.wait_scan_current().await.unwrap();
         let open = change_unheard(&outside, round);
         go.send(round).unwrap();
+        begin.recv().unwrap();
         clock.0.send_modify(|ahead| *ahead += HOUR);
         let is_new = |s: &FolderStatus| match s {
             FolderStatus::Running { unnoticed, .. } => unnoticed.is_some() && *unnoticed != last,
@@ -178,7 +182,12 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
             }
         )
     };
-    status.wait_for(is_over).await.unwrap();
+    tokio::select! {
+        now = status.wait_for(is_over) => drop(now.unwrap()),
+        () = RealClock.sleep_until(RealClock.instant() + TRIPWIRE) => {
+            panic!("the error does not end")
+        }
+    }
     folder.close().await.unwrap();
 
     // Past the capture of the test runner: CI on macOS is where this number comes from.

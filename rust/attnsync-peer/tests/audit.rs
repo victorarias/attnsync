@@ -117,13 +117,13 @@ fn a_failed_audit_is_told_once() {
         };
         assert_eq!(same, Some(false));
     }
-    writeln!(stdin, "{}", json!({"id": 2, "cmd": "snapshot"})).unwrap();
-    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
 
     let lines = BufReader::new(program.stdout.take().unwrap()).lines();
-    let lines: Vec<Value> = lines
-        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
-        .collect();
+    let mut lines = lines.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let first = lines.find(|l| l["kind"] == "audit_failed");
+    writeln!(stdin, "{}", json!({"id": 2, "cmd": "snapshot"})).unwrap();
+    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
+    let lines: Vec<Value> = first.into_iter().chain(lines).collect();
     assert!(program.wait().unwrap().success());
     let told: Vec<_> = (lines.iter())
         .filter(|l| l["kind"] == "audit_failed")

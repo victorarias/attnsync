@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::claims::{Changes, INSTANT, Rule, Silence};
+use crate::claims::{Changes, INSTANT, Rule, Silence, TOLD};
 use crate::clock::{SimClock, now, sleep};
 use crate::handling::{Handling, NOTED, OPENED};
 use crate::ledger::{Findings, Ledger, Value, values};
@@ -553,6 +553,8 @@ struct Sim<'p, S: System> {
     seen_old: Vec<Option<Instant>>,
     /// When something last changed that no engine was told of.
     unnoticed_at: Option<Instant>,
+    /// When an audit first named it.
+    noticed_at: Option<Instant>,
     ledger: Ledger,
     history: History,
     handling: Handling,
@@ -612,6 +614,7 @@ impl<'p, S: System> Sim<'p, S> {
             seen: vec![None; slots.len()],
             seen_old: vec![None; slots.len()],
             unnoticed_at: None,
+            noticed_at: None,
             history: History::new(slots.len()),
             handling: Handling::new(slots.len()),
             acted_at: now(),
@@ -696,6 +699,7 @@ impl<'p, S: System> Sim<'p, S> {
                 }
                 Step::Unnoticed(m, act) => {
                     self.unnoticed_at = Some(now());
+                    self.noticed_at = None;
                     self.person(*m, |storage| {
                         storage.without_a_report(|storage| act.run(storage, Path::new(FOLDER)))
                     });
@@ -841,7 +845,7 @@ impl<'p, S: System> Sim<'p, S> {
         let end = now() + QUIET;
         while now() < end {
             self.recover().await;
-            sleep(Duration::from_secs(1)).await;
+            self.pass(Duration::from_secs(1), CONVERGE_POLL).await;
         }
         for m in 0..self.slots.len() {
             let tree = self.tree(m);
@@ -1448,17 +1452,24 @@ impl<'p, S: System> Sim<'p, S> {
                     self.forgot = self.forgot.filter(|at| now() <= *at + INSTANT);
                     if self.forgot.is_none() {
                         self.lost_at.clear();
+                        self.ledger.loss_is_over(self.changes.tree(HOME));
                     }
                 }
             }
         }
         self.check_answers();
+        let found = (0..self.slots.len()).flat_map(|m| self.audits(m)).next();
         if let Some(at) = self.unnoticed_at {
-            // No engine can know of it before its next hourly scan.
-            if now() < at + HOUR + self.plan.converge_within {
+            if found.is_some() {
+                self.noticed_at.get_or_insert_with(now);
+            }
+            // No engine can know of it before its next hourly scan. That machine then knows
+            // it at once.
+            let is_known = self.noticed_at.is_some_and(|at| now() > at + INSTANT);
+            if !is_known && now() < at + HOUR + self.plan.converge_within {
                 return;
             }
-        } else if let Some(found) = (0..self.slots.len()).flat_map(|m| self.audits(m)).next() {
+        } else if let Some(found) = found {
             self.fail(Kind::FalseAudit, found);
         }
         let Some(home) = self.alive(HOME) else { return };
@@ -1489,6 +1500,10 @@ impl<'p, S: System> Sim<'p, S> {
                 .is_some_and(|outpost| S::is_done(&outpost.node));
             let is_new = |at: Option<Instant>| at.is_some_and(|at| now() <= at + INSTANT);
             if !is_done || is_new(self.died[HOME]) || self.unserved[o].is_some() {
+                continue;
+            }
+            // What an audit has just found is on its way to the outpost, as any edit.
+            if self.noticed_at.is_some_and(|at| now() <= at + TOLD) {
                 continue;
             }
             let silence = self.silences[o];

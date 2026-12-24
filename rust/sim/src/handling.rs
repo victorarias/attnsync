@@ -27,6 +27,10 @@ const EMPTY: Duration = Duration::from_millis(500);
 /// edit after that look becomes the conflict copy, and nothing is lost.
 const LOOKED: Duration = Duration::from_millis(40);
 
+/// How long the news of a delete at the home may need to reach an outpost, if it is
+/// connected. Receipt: 938 runs passed with this limit (2026-12-24).
+const HEARD: Duration = Duration::from_secs(2);
+
 /// How long an engine may need to note in its table what it has put on the disk.
 /// Receipt: 77 ms is enough in 3,192 runs (2026-12-23). How often this excuses
 /// something is in `Stats::unnoted`.
@@ -176,7 +180,7 @@ impl Handling {
                 let key = fold_key(path);
                 let was_deleted = self.connected[m].is_some_and(|since| {
                     let emptied = self.emptied_at_home.get(&key);
-                    emptied.is_some_and(|at| *at >= since - NOTED)
+                    emptied.is_some_and(|at| *at >= since - NOTED && now() <= *at + HEARD)
                 });
                 let home_had_it = !was_deleted
                     && self.held[m].get(&key).is_some_and(|here| {

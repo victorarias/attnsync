@@ -281,7 +281,7 @@ impl ByHand {
     }
 
     /// An outpost's hello, and that it has all that the home has. Waits for the audit.
-    async fn is_audited(&mut self, port: u16) -> u64 {
+    async fn is_audited(&mut self, port: u16) -> (u64, Hash) {
         self.say(&[
             hello(port),
             Frame::Folder(Port::mine(port), Msg::Recent { ops: Vec::new() }),
@@ -293,7 +293,7 @@ impl ByHand {
                     let idle = Msg::Status(Status::Idle { at: counter });
                     self.say(&[Frame::Folder(Port::mine(port), idle)]).await;
                 }
-                Frame::Folder(_, Msg::Audit { counter, .. }) => return counter,
+                Frame::Folder(_, Msg::Audit { counter, digest }) => return (counter, digest),
                 _ => {}
             }
         }
@@ -972,23 +972,57 @@ fn a_home_shows_that_an_outpost_has_something_else() {
     block_on(0, async {
         let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
         let answer = |port, counter, same| {
-            let same = Some(same);
             Frame::Folder(Port::mine(port), Msg::AuditResult { counter, same })
         };
         let asks = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Audit { .. }));
-        let counter = home.is_audited(0).await;
+        let (counter, _) = home.is_audited(0).await;
         assert_eq!(home.shows(), (false, true));
-        home.say(&[answer(0, counter, false)]).await;
+        // The outpost had moved on, and is back where it was. So it can say now.
+        home.say(&[answer(0, counter, None)]).await;
+        assert!(home.hears(asks).await, "it does not ask again");
+        home.say(&[answer(0, counter, Some(false))]).await;
         assert!(!home.hears(is_change).await, "it repairs something");
         assert_eq!(home.shows(), (true, false));
         home.connect(1 << 20).await;
-        let counter = home.is_audited(1).await;
+        let (counter, _) = home.is_audited(1).await;
         assert_eq!(home.shows(), (true, false));
-        home.say(&[answer(1, counter, true)]).await;
+        home.say(&[answer(1, counter, Some(true))]).await;
         assert!(!home.hears(asks).await, "it asks again at once");
         assert_eq!(home.shows(), (false, true));
         home.is_quiet_for(Duration::from_secs(60 * 60)).await;
         assert!(home.hears(asks).await, "it does not ask again");
+        home.stop().await;
+    });
+}
+
+/// What the home asks an outpost to compare: one hash over all that has to be the same. An
+/// outpost of another version computes it too, so it is part of what two machines say.
+#[test]
+fn an_audit_covers_everything_that_syncs() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let at = |rel: &str| Path::new(ROOT).join(rel);
+        let person = home.storage.clone();
+        person
+            .user_write(&at("d/note.md"), b"a note", true)
+            .unwrap();
+        person.user_write(&at("run.sh"), b"a script", true).unwrap();
+        person.user_set_mode(&at("run.sh"), 0o755).unwrap();
+        person
+            .user_symlink(Path::new("d/note.md"), &at("today"))
+            .unwrap();
+        let wait = home.clock.instant() + Duration::from_secs(1);
+        home.clock.sleep_until(wait).await;
+
+        let mut expected = blake3::Hasher::new();
+        expected.update(b"d\0\x02");
+        expected.update(b"d/note.md\0\x01\x00");
+        expected.update(blake3::hash(b"a note").as_bytes());
+        expected.update(b"run.sh\0\x01\x01");
+        expected.update(blake3::hash(b"a script").as_bytes());
+        expected.update(b"today\0\x03d/note.md\0");
+        let (_, digest) = home.is_audited(0).await;
+        assert_eq!(digest, Hash(*expected.finalize().as_bytes()));
         home.stop().await;
     });
 }

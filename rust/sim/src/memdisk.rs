@@ -1554,7 +1554,7 @@ impl Storage {
     /// No watch hears of what `act` does. Real systems lose news too: of a write through a
     /// memory map until the file is closed, or of one that another machine made on a shared
     /// disk.
-    pub(crate) fn without_a_report<T>(&self, act: impl FnOnce(&Self) -> T) -> T {
+    pub fn without_a_report<T>(&self, act: impl FnOnce(&Self) -> T) -> T {
         self.lock().is_mute = true;
         let done = act(self);
         self.lock().is_mute = false;

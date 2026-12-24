@@ -117,6 +117,11 @@ impl Machine {
         self.st.user_remove(&Path::new(FOLDER).join(rel)).unwrap();
     }
 
+    fn rename(&self, from: &str, to: &str) {
+        let at = |rel| Path::new(FOLDER).join(rel);
+        self.st.user_rename(&at(from), &at(to)).unwrap();
+    }
+
     fn tree(&self) -> Tree {
         self.st.tree(Path::new(FOLDER), &[".attn"])
     }
@@ -769,45 +774,112 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
     });
 }
 
-/// People write until the hourly scan and beyond. The watcher reports it, but late, or it
-/// says that it lost some of it. So the engine knew that it did not know all.
+/// Something changed and no watcher reports it, in a folder that people use all the time.
+/// Whatever one of them does at whatever moment around the hourly scan, and however late the
+/// watcher tells of it, the audit names that one change and nothing else.
 #[test]
-fn what_the_watcher_still_has_to_say_is_no_audit_error() {
-    for (watch_lag_us, watch_capacity) in [(500_000, 1_024), (0, 4)] {
-        block_on(1, async {
-            let cfg = StorageConfig {
-                watch_lag_us,
-                watch_capacity,
-                // So the scan begins when the hour is up, to the millisecond.
-                max_latency_us: 0,
-                ..StorageConfig::default()
-            };
-            let m = Machine::new(&cfg, 1);
-            let hour = m.clock.instant() + Duration::from_secs(3_600);
-            let folder = m.open().await;
-            folder.wait_scan_current().await.unwrap();
-            for ms in 0..100 {
-                let at = hour + Duration::from_millis(ms) - Duration::from_millis(50);
-                m.clock.sleep_until(at).await;
-                (0..10).for_each(|n| m.write(&format!("{ms}-{n}"), b"new"));
-            }
-            folder.wait_scan_current().await.unwrap();
-            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
-            let status = folder.status().borrow().clone();
-            assert!(
-                matches!(
-                    status,
-                    FolderStatus::Running {
-                        unnoticed: None,
-                        ..
+fn an_audit_names_what_nobody_reported_whatever_people_do() {
+    type Act = fn(&Machine);
+    let acts: [(&str, Act); 9] = [
+        ("edit", |m| m.write("d/x.md", b"an edit")),
+        ("new", |m| m.write("d/new.md", b"a new one")),
+        ("save by rename", |m| {
+            let to = Path::new("/folder/a.md");
+            m.st.user_write(to, b"another", true).unwrap();
+        }),
+        ("delete", |m| m.remove("a.md")),
+        ("move", |m| m.rename("a.md", "d/a.md")),
+        ("move a folder", |m| m.rename("d", "e")),
+        ("another spelling", |m| m.rename("a.md", "A.md")),
+        ("a script", |m| {
+            let file = Path::new("/folder/a.md");
+            m.st.user_set_mode(file, 0o755).unwrap();
+        }),
+        ("soon gone", |m| {
+            m.write("new", b"for a moment");
+            m.remove("new");
+        }),
+    ];
+    for watch_lag_us in [2_000, 500_000] {
+        for (what, act) in acts {
+            for ms in (0..=300).step_by(10) {
+                block_on(ms, async {
+                    let cfg = StorageConfig {
+                        watch_lag_us,
+                        ..StorageConfig::default()
+                    };
+                    let m = Machine::new(&cfg, ms);
+                    for path in ["a.md", "d/x.md", "quiet/plan.md"] {
+                        m.write(path, b"old");
                     }
-                ),
-                "late by {watch_lag_us} µs, holds {watch_capacity}: {status:?}"
-            );
-            folder.close().await.unwrap();
-            m.all_tasks_end().await;
-        });
+                    let hour = m.clock.instant() + Duration::from_secs(3_600);
+                    let folder = m.open().await;
+                    folder.wait_scan_current().await.unwrap();
+                    let plan = Path::new("/folder/quiet/plan.md");
+                    let unheard = |st: &Storage| st.user_write(plan, b"nobody hears", false);
+                    m.st.without_a_report(unheard).unwrap();
+                    m.clock.sleep_until(hour - Duration::from_secs(1_800)).await;
+                    m.write("d/x.md", b"at half past");
+                    let before = Duration::from_millis(200);
+                    m.clock
+                        .sleep_until(hour + Duration::from_millis(ms) - before)
+                        .await;
+                    act(&m);
+                    m.sleep(Duration::from_secs(10)).await;
+                    let status = folder.status().borrow().clone();
+                    let FolderStatus::Running { unnoticed, .. } = status else {
+                        panic!("the folder has stopped");
+                    };
+                    let found = unnoticed.map(|found| found.paths);
+                    assert_eq!(
+                        found.as_deref(),
+                        Some(&[path("quiet/plan.md")][..]),
+                        "{what}, {ms} ms after 200 ms before, late by {watch_lag_us} µs"
+                    );
+                    folder.close().await.unwrap();
+                    m.all_tasks_end().await;
+                });
+            }
+        }
     }
+}
+
+/// People write so much around the hourly scan that the watcher says it lost some of it. So
+/// the engine knew that it did not know all, and that is no audit error.
+#[test]
+fn what_a_watcher_says_it_lost_is_no_audit_error() {
+    block_on(1, async {
+        let cfg = StorageConfig {
+            watch_capacity: 4,
+            // So the scan begins when the hour is up, to the millisecond.
+            max_latency_us: 0,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&cfg, 1);
+        let hour = m.clock.instant() + Duration::from_secs(3_600);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        for ms in 0..100 {
+            let at = hour + Duration::from_millis(ms) - Duration::from_millis(50);
+            m.clock.sleep_until(at).await;
+            (0..10).for_each(|n| m.write(&format!("{ms}-{n}"), b"new"));
+        }
+        folder.wait_scan_current().await.unwrap();
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        let status = folder.status().borrow().clone();
+        assert!(
+            matches!(
+                status,
+                FolderStatus::Running {
+                    unnoticed: None,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
 }
 
 /// The watcher has failed, as when the system has no more watches to give, and

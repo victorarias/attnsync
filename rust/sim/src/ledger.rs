@@ -50,6 +50,8 @@ pub struct Ledger {
     /// A machine lost its table. What it holds can become a conflict copy although others
     /// have it too.
     was_forgotten: bool,
+    /// What became such a copy, once all agreed again.
+    doubled: BTreeSet<Value>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +133,15 @@ pub fn under_their_names(tree: &Tree) -> BTreeSet<Value> {
         .filter(|(path, item)| !matches!(item, Item::Dir) && fold_key(path) == original(path))
         .map(|(path, item)| value(path, item))
         .collect()
+}
+
+/// The conflict copies of what the file itself holds too.
+fn doubled(tree: &Tree) -> impl Iterator<Item = (&String, Value)> {
+    let named = under_their_names(tree);
+    tree.iter()
+        .filter(|(path, item)| !matches!(item, Item::Dir) && fold_key(path) != original(path))
+        .map(|(path, item)| (path, value(path, item)))
+        .filter(move |(_, v)| named.contains(v))
 }
 
 /// `path` and every folder above it.
@@ -237,6 +248,13 @@ impl Ledger {
         if let Some(made) = self.made.get_mut(v) {
             made.excused |= made.replaced.is_some_and(|(step, by)| forgotten(step, by));
             made.from_twin &= !forgotten(made.by.0, made.by.1);
+        }
+    }
+
+    /// All hold `tree`, and nothing is on its way that the lost table would have known.
+    pub fn loss_is_over(&mut self, tree: &Tree) {
+        if std::mem::take(&mut self.was_forgotten) {
+            self.doubled.extend(doubled(tree).map(|(_, v)| v));
         }
     }
 
@@ -371,11 +389,8 @@ impl Ledger {
                 ));
             }
         }
-        let copies = tree
-            .iter()
-            .filter(|(path, item)| !matches!(item, Item::Dir) && fold_key(path) != original(path));
-        for (path, item) in copies {
-            if !self.was_forgotten && named.contains(&value(path, item)) {
+        for (path, v) in doubled(tree) {
+            if !self.was_forgotten && !self.doubled.contains(&v) {
                 found.renamed.push(format!(
                     "machine {m} holds {path}, and the file itself holds the same"
                 ));

@@ -23,7 +23,7 @@ pub const INSTANT: Duration = Duration::from_millis(2);
 
 /// How long an outpost may need to hear of a change at the home, which tells of it after
 /// a scan.
-const TOLD: Duration = Duration::from_secs(2);
+pub const TOLD: Duration = Duration::from_secs(2);
 
 /// The same for what is gone. If that is many files, the home waits 20 s before it
 /// believes it, and begins again whenever more goes, or when it starts.

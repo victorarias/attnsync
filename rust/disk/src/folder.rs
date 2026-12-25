@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::MachineTag;
 use attnsync_store::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Frozen,
     NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -382,7 +382,9 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let store = stoppable(&stop, &table_stop, store).await?;
         let ready = async {
             let role = store.meta().await?.role;
-            if role != cfg.role {
+            // A home that has frozen is an outpost of the next one.
+            let fits = role == cfg.role || (role == Role::Frozen && cfg.role == Role::Outpost);
+            if !fits {
                 return Err(FolderError::OtherRole(role));
             }
             let id = folder_id(&disk, &root, &store, &cfg.random).await?;
@@ -783,6 +785,36 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         }
     }
 
+    /// Ends the home's role, if the table is still at the counter `at`, and with it the
+    /// folder's task. `agreed` is what this home and the next one both have then. None if the table has changed since. After an error the role may have
+    /// ended or not: the table says.
+    pub async fn freeze(
+        &self,
+        at: u64,
+        agreed: Vec<AgreedRow>,
+        proof: Vec<u8>,
+    ) -> Result<Option<Frozen>, FolderError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Box::new(move |a| {
+            Box::pin(async move {
+                a.ready().await?;
+                let done = a.store.freeze(at, agreed, proof).await;
+                let done = done.map_err(SwapError::Store);
+                let has_ended = matches!(done, Ok(Some(_)));
+                a.answer(tx, done)?;
+                if has_ended {
+                    return Err(Stop::Failed("the home moves to another machine".into()));
+                }
+                Ok(())
+            })
+        }))
+        .await?;
+        match rx.await {
+            Ok(done) => Ok(done?),
+            Err(_) => Err(self.stopped().await),
+        }
+    }
+
     async fn with_store<T, F>(&self, call: F) -> Result<T, FolderError>
     where
         T: Send + 'static,
@@ -912,6 +944,29 @@ async fn trash_dir<D: Disk>(disk: &D, dir: &Path) -> PathBuf {
     // Only its owner may change it, and only its owner's entries can go there.
     let _ = make_private_dir(disk, &dir).await;
     dir
+}
+
+/// The table of a folder that nobody has open, for a change of its role. Whoever opens it
+/// closes it. None if there is none: to make one is for [`LocalFolder::open`], which knows
+/// whose it will be.
+pub async fn open_table<D: Disk>(
+    disk: &D,
+    database: &Path,
+    tracker: &TaskTracker,
+    cancel: CancellationToken,
+) -> Result<Option<Store>, FolderError> {
+    let database = match resolve_file(disk, database).await {
+        Err(SwapError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        found => found?,
+    };
+    match disk.lstat(&database).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        found => found?,
+    };
+    // Only a new table would get this role.
+    let role = Role::Outpost;
+    let store = Store::open_tracked(&database, disk.db_backend(), role, cancel, tracker);
+    Ok(Some(store.await?))
 }
 
 async fn resolve_file<D: Disk>(disk: &D, file: &Path) -> Result<PathBuf, SwapError> {

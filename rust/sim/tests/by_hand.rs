@@ -8,7 +8,8 @@ use std::time::Duration;
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::Disk;
 use attnsync_engine::{
-    AuditFound, Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused, Want,
+    AuditFound, ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, MoveError, RoleSpec,
+    SyncState, WaitRefused, Want,
 };
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{
@@ -16,6 +17,7 @@ use attnsync_link::{
     TermId, Welcome,
 };
 use attnsync_sim::{Fault, FaultKind, Item, MemDisk, SimClock, Storage, StorageConfig, block_on};
+use attnsync_store::{Role, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -91,21 +93,7 @@ impl ByHand {
             CancellationToken::new(),
             storage.clock(),
         );
-        // An engine leaves out the lowest bit where SQLite has no room for it.
-        let drawn = AtomicU64::new(2);
-        let cfg = EngineConfig {
-            data_dir: "/data".into(),
-            trash_dir: "/trash".into(),
-            machine: MachineTag::parse(ENGINE).expect("a machine tag"),
-            random: Random::new(move || u128::from(drawn.fetch_add(2, Ordering::Relaxed))),
-        };
-        let folder = FolderSpec {
-            id: FOLDER.into(),
-            root: ROOT.into(),
-            marker: ".attn/marker".into(),
-            ignores: Vec::new(),
-            role: role.clone(),
-        };
+        let (cfg, folder) = config(role.clone());
         let engine = Engine::open(&cfg, vec![folder], &disk, clock.clone(), &tracker, &ctx);
         Self {
             engine,
@@ -375,6 +363,41 @@ impl ByHand {
         again.connect(1 << 20).await;
         again
     }
+}
+
+fn config(role: RoleSpec) -> (EngineConfig, FolderSpec) {
+    // An engine leaves out the lowest bit where SQLite has no room for it.
+    let drawn = AtomicU64::new(2);
+    let cfg = EngineConfig {
+        data_dir: "/data".into(),
+        trash_dir: "/trash".into(),
+        machine: MachineTag::parse(ENGINE).expect("a machine tag"),
+        random: Random::new(move || u128::from(drawn.fetch_add(2, Ordering::Relaxed))),
+    };
+    let folder = FolderSpec {
+        id: FOLDER.into(),
+        root: ROOT.into(),
+        marker: ".attn/marker".into(),
+        ignores: Vec::new(),
+        role,
+    };
+    (cfg, folder)
+}
+
+/// A step on the folder while no engine runs.
+async fn at_rest<T>(
+    storage: &Storage,
+    step: impl AsyncFnOnce(ClosedFolder<'_, MemDisk>) -> T,
+) -> T {
+    let (cfg, spec) = config(RoleSpec::Home);
+    let folder = ClosedFolder {
+        cfg: &cfg,
+        spec: &spec,
+        disk: &storage.disk(),
+        tracker: &TaskTracker::new(),
+        ctx: &CancellationToken::new(),
+    };
+    step(folder).await
 }
 
 fn ignores() -> Ignores {
@@ -1193,6 +1216,8 @@ fn a_home_shows_that_an_outpost_has_something_else() {
         home.say(&[answer(0, counter, Some(false))]).await;
         assert!(!home.hears(is_change).await, "it repairs something");
         assert_eq!(home.shows(), (true, false));
+        let frozen = home.engine.freeze(FOLDER, OTHER, &home.ctx).await;
+        assert!(matches!(frozen, Some(Err(FreezeRefused::Trouble(_)))));
         home.connect(1 << 20).await;
         let (counter, _) = home.is_audited(1).await;
         assert_eq!(home.shows(), (true, false));
@@ -1295,4 +1320,307 @@ fn a_table_of_another_role_is_an_error() {
             again.stop().await;
         });
     }
+}
+
+impl ByHand {
+    /// The other end tells the home how it is doing.
+    async fn reports(&mut self, status: Status) {
+        self.say(&[Frame::Folder(Port::mine(0), Msg::Status(status))])
+            .await;
+    }
+}
+
+/// The home keeps its role until the next one says that it has everything. Then it ends the
+/// role and serves nobody. If a wait can end nothing, it says so at once.
+#[test]
+fn a_home_freezes_once_the_next_one_has_everything() {
+    let busy = |problems: Vec<Problem>| Status::Busy {
+        left: 1,
+        problem_count: problems.len() as u64,
+        problems,
+    };
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let note = Path::new("/notes/a.md");
+        let written = home.storage.user_write(note, b"a note", true);
+        written.expect("an edit");
+        home.say(&[hello(0)]).await;
+        let mut counter = 0;
+        while counter == 0 {
+            if let Some(Frame::Folder(_, Msg::At { counter: at })) = home.hear().await {
+                counter = at;
+            }
+        }
+        let freeze = |home: &ByHand| {
+            let (engine, ctx) = (home.engine.clone(), CancellationToken::new());
+            let asked = ctx.clone();
+            let asked = async move { engine.freeze(FOLDER, OTHER, &asked).await };
+            let asked = home.tracker.spawn(asked);
+            let answer = async move { asked.await.expect("it runs").expect("the folder") };
+            (ctx, answer)
+        };
+
+        home.reports(busy(Vec::new())).await;
+        let (ctx, answer) = freeze(&home);
+        home.is_quiet_for(Duration::from_secs(10)).await;
+        ctx.cancel();
+        assert_eq!(answer.await, Err(FreezeRefused::Cancelled));
+
+        let full = Problem {
+            path: None,
+            what: "the disk is full".into(),
+        };
+        home.reports(busy(vec![full.clone()])).await;
+        let is_told = |home: &ByHand| {
+            let status = home.engine.status(FOLDER, OTHER).expect("the folder");
+            status.errors.contains(&full)
+        };
+        let mut events = home.engine.events();
+        while !is_told(&home) {
+            events.changed().await.expect("the home runs");
+        }
+        let (_ctx, answer) = freeze(&home);
+        assert_eq!(
+            answer.await,
+            Err(FreezeRefused::Trouble(vec![full.clone()]))
+        );
+
+        home.reports(busy(Vec::new())).await;
+        while is_told(&home) {
+            events.changed().await.expect("the home runs");
+        }
+        let (_ctx, answer) = freeze(&home);
+        home.reports(Status::Idle { at: counter }).await;
+        let frozen = answer.await.expect("it has everything");
+        assert!(home.hears(|frame| matches!(frame, Frame::Closed(..))).await);
+        // Whoever lost the answer and asks again does not hear that the home goes on.
+        let (ctx, answer) = freeze(&home);
+        ctx.cancel();
+        assert!(matches!(answer.await, Err(FreezeRefused::Unknown(_))));
+        let storage = home.storage.clone();
+        home.stop().await;
+        let again = at_rest(&storage, async |folder| folder.frozen().await).await;
+        assert_eq!(again.expect("the table"), Some(frozen));
+
+        let outpost = ByHand::new(RoleSpec::OutpostOf(OTHER.into()), 1 << 20).await;
+        let (_ctx, answer) = freeze(&outpost);
+        assert!(matches!(answer.await, Err(FreezeRefused::Trouble(_))));
+        outpost.stop().await;
+    });
+}
+
+/// Each write of a freeze in turn is the last one before the machine goes down, or fails.
+/// Whoever asked cannot know whether the role has ended, and the table says it.
+#[test]
+fn after_a_failed_freeze_the_table_says_whether_it_froze() {
+    let crash = FaultKind::CrashAfter {
+        lose_unsynced: false,
+    };
+    for (kind, expected) in [(crash, [true, true]), (FaultKind::Fail, [true, false])] {
+        // Whether some freeze did not happen, and whether some did.
+        let mut seen = [false; 2];
+        for after in 0.. {
+            let Some(has_frozen) = block_on(0, freeze_with_fault(after, kind)) else {
+                break;
+            };
+            seen[usize::from(has_frozen)] = true;
+        }
+        assert_eq!(seen, expected, "{kind:?}");
+    }
+}
+
+/// Whether the home has frozen although the answer was an error. None if there was no error.
+async fn freeze_with_fault(after: u64, kind: FaultKind) -> Option<bool> {
+    let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+    home.say(&[hello(0)]).await;
+    home.reports(Status::Idle { at: 0 }).await;
+    let under = Some("/data".into());
+    home.storage.arm(Fault { after, kind, under });
+    let a_while = home.clock.instant() + Duration::from_secs(10);
+    let asked = tokio::select! {
+        asked = home.engine.freeze(FOLDER, OTHER, &home.ctx) => asked,
+        // A machine that is down answers nothing.
+        () = home.clock.sleep_until(a_while) => None,
+    };
+    home.storage.disarm();
+    let storage = home.storage.clone();
+    home.stop().await;
+    let is_down = storage.death().is_some();
+    if is_down {
+        storage.restart();
+    }
+    let frozen = at_rest(&storage, async |folder| folder.frozen().await).await;
+    let frozen = frozen.expect("the table");
+    match asked {
+        Some(Ok(asked)) if !is_down => {
+            assert_eq!(frozen, Some(asked));
+            return None;
+        }
+        Some(Err(FreezeRefused::Unknown(_))) => {}
+        asked => assert!(is_down, "{asked:?}"),
+    }
+    if frozen.is_some() {
+        let resumed = at_rest(&storage, async |folder| folder.resume_home().await).await;
+        resumed.expect("no other machine has taken over");
+    }
+    let home = ByHand::start(storage.clone(), storage.disk(), RoleSpec::Home).await;
+    home.has_errors(<[_]>::is_empty).await;
+    home.stop().await;
+    Some(frozen.is_some())
+}
+
+/// As soon as the old home has met the next one, what it holds is no longer what the others
+/// agreed on with it. It cannot go on as the home, and nobody can be told that it froze.
+#[test]
+fn an_old_home_that_has_met_the_next_one_does_not_go_on() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.say(&[hello(0)]).await;
+        home.reports(Status::Idle { at: 0 }).await;
+        let frozen = home.engine.freeze(FOLDER, OTHER, &home.ctx).await;
+        frozen.expect("the folder").expect("it has everything");
+        let storage = home.storage.clone();
+        home.stop().await;
+
+        let role = RoleSpec::OutpostOf(OTHER.into());
+        let mut outpost = ByHand::start(storage.clone(), storage.disk(), role).await;
+        outpost.connect(1 << 20).await;
+        outpost.greets().await;
+        let idle =
+            |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Status(Status::Idle { .. })));
+        assert!(outpost.hears(idle).await);
+        outpost.stop().await;
+
+        let gone_on = at_rest(&storage, async |folder| folder.resume_home().await).await;
+        assert!(matches!(gone_on, Err(MoveError::Refused(_))), "{gone_on:?}");
+        let frozen = at_rest(&storage, async |folder| folder.frozen().await).await;
+        assert_eq!(frozen.expect("the table"), None);
+    });
+}
+
+/// A home dies in the middle of a change that an outpost had offered, and the move that made
+/// it the home is taken back. What it had begun is no reason to refuse that, and as an
+/// outpost it opens its folder and ends it.
+#[test]
+fn a_home_that_died_in_a_change_can_give_the_home_back() {
+    let mut open = 0;
+    for after in 0..40 {
+        block_on(after, async {
+            let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+            let note = Path::new("/notes/a.md");
+            let written = home.storage.user_write(note, b"a note", true);
+            written.expect("an edit");
+            home.say(&[hello(0)]).await;
+            let note = loop {
+                let frame = home.hear().await.expect("the home runs");
+                if let Frame::Folder(_, Msg::Changes { put, .. }) = frame
+                    && let Some(note) = put.into_iter().next()
+                {
+                    break note;
+                }
+            };
+            let change = Change::Delete {
+                path: note.path,
+                base: note.kind,
+            };
+            home.storage.arm(Fault {
+                after,
+                kind: FaultKind::CrashAfter {
+                    lose_unsynced: false,
+                },
+                under: None,
+            });
+            let op = OpId(2);
+            home.say(&[Frame::Folder(Port::mine(0), Msg::Offer { op, change })])
+                .await;
+            let is_answer = |frame: &Frame| matches!(frame, Frame::Folder(_, Msg::Answer { .. }));
+            home.hears(is_answer).await;
+            let storage = home.storage.clone();
+            if storage.death().is_none() {
+                // It took fewer writes.
+                home.stop().await;
+                return;
+            }
+            let disk = storage.restart();
+            home.stop().await;
+
+            let (table, backend) = (Path::new("/data/notes.sqlite"), disk.db_backend());
+            let store = Store::open(table, backend, Role::Home, CancellationToken::new());
+            let store = store.await.expect("the table");
+            open += store.list_intents().await.expect("the table").len();
+            store.close().await.expect("the table");
+
+            let given = at_rest(&storage, async |folder| folder.give_back().await).await;
+            given.unwrap_or_else(|e| panic!("after {after} writes: {e}"));
+            let role = RoleSpec::OutpostOf(OTHER.into());
+            let outpost = ByHand::start(storage.clone(), disk, role).await;
+            outpost.stop().await;
+        });
+    }
+    // Otherwise this showed nothing.
+    assert!(open > 0);
+}
+
+/// The next home leaves a name out, so it never had that file. It is not among what the two
+/// agreed on. If the next home syncs the name later, the old home offers the file, and does not
+/// take its own for one that the home has deleted.
+#[test]
+fn what_the_next_home_left_out_is_not_deleted_later() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let draft = Path::new("/notes/draft");
+        let written = home.storage.user_write(draft, b"only here", true);
+        written.expect("an edit");
+        let next = Hello {
+            folder: FOLDER.into(),
+            agreed: None,
+            ignores: Ignores {
+                patterns: vec!["draft".into()],
+                ..ignores()
+            },
+        };
+        home.say(&[Frame::Hello(Port::mine(0), next)]).await;
+        let at = loop {
+            match home.hear().await.expect("the home runs") {
+                Frame::Folder(_, Msg::At { counter }) if counter > 0 => break counter,
+                _ => {}
+            }
+        };
+        home.reports(Status::Idle { at }).await;
+        let frozen = home.engine.freeze(FOLDER, OTHER, &home.ctx).await;
+        frozen.expect("the folder").expect("it has everything");
+        let storage = home.storage.clone();
+        home.stop().await;
+
+        let role = RoleSpec::OutpostOf(OTHER.into());
+        let mut outpost = ByHand::start(storage.clone(), storage.disk(), role).await;
+        outpost.connect(1 << 20).await;
+        outpost.greets_with(at, Vec::new()).await;
+        let (_, _, change) = outpost.offers("draft").await;
+        assert!(
+            matches!(change, Change::Put { base: None, .. }),
+            "{change:?}"
+        );
+        outpost.stop().await;
+    });
+}
+
+/// A machine that has lost its table, or all of its tables, has no role to give up.
+#[test]
+fn a_machine_without_a_table_has_no_role() {
+    block_on(0, async {
+        let storage = Storage::new(&StorageConfig::default(), 0);
+        for has_place_for_one in [false, true] {
+            if has_place_for_one {
+                let data = storage.disk();
+                data.make_dir(Path::new("/data")).await.expect("a folder");
+            }
+            let frozen = at_rest(&storage, async |folder| folder.frozen().await).await;
+            assert_eq!(frozen.expect("no table"), None);
+            let back = at_rest(&storage, async |folder| folder.give_back().await).await;
+            back.expect("no role");
+            let on = at_rest(&storage, async |folder| folder.resume_home().await).await;
+            on.expect("no role");
+        }
+    });
 }

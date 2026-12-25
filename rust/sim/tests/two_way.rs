@@ -276,11 +276,6 @@ fn catches_a_home_that_writes_its_agreed_list() {
 }
 
 #[test]
-fn catches_an_outpost_that_is_done_without_a_stamp() {
-    caught_in::<IS_DONE_WITHOUT_A_STAMP>(&plan_with_home_moves(), Kind::NotConverged);
-}
-
-#[test]
 fn catches_a_freeze_that_does_not_look_again() {
     caught_in::<FREEZES_LATE>(&plan_with_home_moves(), Kind::Lost);
 }

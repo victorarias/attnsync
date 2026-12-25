@@ -149,15 +149,15 @@ pub trait System: 'static {
     type Frozen: Clone + Send + 'static;
 
     /// Waits until `target` is in sync, and ends the home's role at that state. None once
-    /// `ctx` is cancelled: then nothing has changed. None too if the engine stops: then
-    /// [`System::frozen`] has the answer, if there is one.
+    /// `ctx` is cancelled, or if it does not wait for what is missing: then nothing has
+    /// changed. After an error [`System::frozen`] has the answer, if there is one.
     fn freeze(
         node: &Self::Node,
         target: MachineId,
         ctx: CancellationToken,
-    ) -> impl Future<Output = Option<Self::Frozen>> + Send + 'static {
+    ) -> impl Future<Output = io::Result<Option<Self::Frozen>>> + Send + 'static {
         let _ = (node, target, ctx);
-        async { None }
+        async { Ok(None) }
     }
 
     /// What `freeze` answered, read again from the table. None if this machine did not end
@@ -427,6 +427,8 @@ pub struct Stats {
     pub rollbacks: u64,
     pub alone: u64,
     pub connections: u64,
+    /// Over all of them, by both sides.
+    pub bytes_sent: u64,
     pub cuts: u64,
     pub silences: u64,
     pub sleeps: u64,
@@ -456,6 +458,7 @@ impl std::ops::AddAssign for Stats {
         self.rollbacks += o.rollbacks;
         self.alone += o.alone;
         self.connections += o.connections;
+        self.bytes_sent += o.bytes_sent;
         self.cuts += o.cuts;
         self.silences += o.silences;
         self.sleeps += o.sleeps;
@@ -554,6 +557,8 @@ pub fn block_on<F: Future>(seed: u64, fut: F) -> F::Output {
 
 struct Running<S: System> {
     node: S::Node,
+    /// Which machine it was told is the home.
+    home: MachineId,
     tracker: TaskTracker,
     ctx: CancellationToken,
 }
@@ -569,8 +574,6 @@ struct Slot<S: System> {
 struct Backup {
     table: Tree,
     folder: Tree,
-    /// The machine still had to fetch something.
-    is_midway: bool,
 }
 
 /// A connection that the outpost has given up, and the home may not have yet.
@@ -598,6 +601,8 @@ struct Sim<'p, S: System> {
     moving: Option<Move<S::Frozen>>,
     /// By outpost id; the home has none.
     conns: Vec<Option<Connection>>,
+    /// Every connection of the run.
+    all_conns: Vec<Arc<link::Conn>>,
     /// By outpost id: the last time its link was silent, and the step until
     /// which it stays away.
     silences: Vec<Option<Silence>>,
@@ -689,6 +694,7 @@ impl<'p, S: System> Sim<'p, S> {
             home: HOME,
             moving: None,
             conns: slots.iter().map(|_| None).collect(),
+            all_conns: Vec::new(),
             silences: vec![None; slots.len()],
             away_until: vec![0; slots.len()],
             changed,
@@ -898,6 +904,7 @@ impl<'p, S: System> Sim<'p, S> {
                 self.check_trash(m);
             }
         }
+        self.stats.bytes_sent = self.all_conns.iter().map(|conn| conn.sent()).sum();
         self.stats.conflict_copies = self
             .tree(HOME)
             .keys()
@@ -969,51 +976,62 @@ impl<'p, S: System> Sim<'p, S> {
         }
     }
 
+    /// Starts the machine if it does not run and may.
+    async fn start(&mut self, id: MachineId) {
+        while !self.stays_closed(id) {
+            let dead = self.slots[id].storage.death().is_some();
+            if self.slots[id].running.is_some() && !dead {
+                break;
+            }
+            if let Some(r) = self.slots[id].running.take() {
+                self.stop(id, r.tracker, r.ctx, "it crashed").await;
+            }
+            self.check_handling(id);
+            self.look_at_backup(id);
+            if self.has_frozen(id).await {
+                break;
+            }
+            let machine = self.machine(id);
+            let (tracker, ctx) = (machine.tracker.clone(), machine.ctx.clone());
+            self.note(format!("start {id}"));
+            let at = self.slots[id].clock.now();
+            self.ledger.stopped(at..=at + OPENED);
+            let started = self.look_until(S::start(machine)).await;
+            let died = self.slots[id].storage.death().is_some();
+            match started {
+                Ok(node) => {
+                    let home = self.home;
+                    self.slots[id].running = Some(Running {
+                        node,
+                        home,
+                        tracker,
+                        ctx,
+                    });
+                    if id == self.home {
+                        self.home_up = now();
+                    }
+                    if !died {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.stop(id, tracker, ctx, "its start failed").await;
+                    if !died {
+                        // Not a crash: an injected failure. Try again next step.
+                        self.note(format!("start {id} failed: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Starts every machine that is not running, and connects every outpost
     /// whose connection ended.
     async fn recover(&mut self) {
         self.hear_of_freeze().await;
         for id in 0..self.slots.len() {
-            while !self.stays_closed(id) {
-                let dead = self.slots[id].storage.death().is_some();
-                if self.slots[id].running.is_some() && !dead {
-                    break;
-                }
-                if let Some(r) = self.slots[id].running.take() {
-                    self.stop(id, r.tracker, r.ctx, "it crashed").await;
-                }
-                self.check_handling(id);
-                self.look_at_backup(id);
-                if self.has_frozen(id).await {
-                    break;
-                }
-                let machine = self.machine(id);
-                let (tracker, ctx) = (machine.tracker.clone(), machine.ctx.clone());
-                self.note(format!("start {id}"));
-                let at = self.slots[id].clock.now();
-                self.ledger.stopped(at..=at + OPENED);
-                let started = self.look_until(S::start(machine)).await;
-                let died = self.slots[id].storage.death().is_some();
-                match started {
-                    Ok(node) => {
-                        self.slots[id].running = Some(Running { node, tracker, ctx });
-                        if id == self.home {
-                            self.home_up = now();
-                        }
-                        if !died {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        self.stop(id, tracker, ctx, "its start failed").await;
-                        if !died {
-                            // Not a crash: an injected failure. Try again next step.
-                            self.note(format!("start {id} failed: {e}"));
-                            break;
-                        }
-                    }
-                }
-            }
+            self.start(id).await;
         }
         self.ask_to_freeze();
         for o in self.outposts() {
@@ -1038,6 +1056,11 @@ impl<'p, S: System> Sim<'p, S> {
             if self.is_cut_off(o) || self.step < self.away_until[o].min(self.plan.steps) {
                 continue;
             }
+            if self.alive(o).is_some_and(|r| r.home != self.home) {
+                // Now that it can be reached, attn tells it that the home has moved.
+                self.stop_machine(o).await;
+                self.start(o).await;
+            }
             let link_seed = self.rng.next_u64();
             let (Some(home), Some(outpost)) = (self.alive(self.home), self.alive(o)) else {
                 continue;
@@ -1061,6 +1084,7 @@ impl<'p, S: System> Sim<'p, S> {
             }
             self.note(format!("connect {o}"));
             self.stats.connections += 1;
+            self.all_conns.push(conn.clone());
             self.conns[o] = Some(Connection { conn, ended });
             self.handling.connects(o);
             self.meets(o);
@@ -1172,7 +1196,6 @@ impl<'p, S: System> Sim<'p, S> {
             self.saved[m] = Backup {
                 table: storage.tree(data, &[]),
                 folder: storage.tree(Path::new(FOLDER), &[ENGINE_DIR]),
-                is_midway: m != self.home && !self.alive(m).is_some_and(|r| S::is_done(&r.node)),
             };
             return;
         }
@@ -1386,9 +1409,6 @@ impl<'p, S: System> Sim<'p, S> {
                     2 if self.plan.home_moves && self.rng.chance(50) => Table::AllRestored,
                     _ => Table::Lost,
                 };
-                if what == Table::AllRestored && self.saved[m].is_midway && self.is_frozen_for(m) {
-                    return;
-                }
                 self.note(format!("table of {m}: {what:?}"));
                 if self.plan.home_moves && what == Table::Saved {
                     // The backup of every night.
@@ -1658,7 +1678,9 @@ impl<'p, S: System> Sim<'p, S> {
         if is_down {
             self.handling.crashed(m, self.changes.tree(m));
         }
-        let (tree, home) = (self.changes.tree(m), self.changes.tree(self.home));
+        // One that is cut off is a home of its own: nobody brings it anything.
+        let home = if self.is_cut_off(m) { m } else { self.home };
+        let (tree, home) = (self.changes.tree(m), self.changes.tree(home));
         let away = self.handling.away_too_long(m, tree, home, &self.ledger);
         let empty = self.handling.empty_too_long(m, tree, home);
         let empty = empty.filter(|_| S::KEEPS_TIMES_AND_NAMES);

@@ -13,6 +13,8 @@ attnsync-link.workspace = true
 attnsync-store.workspace = true
 blake3.workspace = true
 futures-util.workspace = true
+postcard.workspace = true
+serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 

@@ -13,6 +13,7 @@ mod convert;
 mod folder;
 mod home;
 mod ignores;
+mod moves;
 mod open;
 mod outpost;
 mod transfer;
@@ -34,6 +35,7 @@ use tokio_util::task::TaskTracker;
 
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
+pub use moves::{ClosedFolder, Frozen, MoveError};
 
 /// When a connection counts as dead. A judgment, not a measurement: three pings in a row
 /// have to get lost, and a person who looks after a minute sees the truth.
@@ -50,6 +52,12 @@ pub struct EngineConfig {
     /// This machine, as the names of conflict copies have it.
     pub machine: MachineTag,
     pub random: Random,
+}
+
+impl EngineConfig {
+    fn database(&self, folder: &str) -> PathBuf {
+        self.data_dir.join(format!("{folder}.sqlite"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +138,18 @@ pub enum WaitRefused {
     Cancelled,
 }
 
+/// Why nobody can take the home's role over yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreezeRefused {
+    /// The home goes on. No wait would help until somebody has done something about these.
+    Trouble(Vec<Problem>),
+    /// The home goes on.
+    Cancelled,
+    /// The folder is closed, or its disk failed. The role may have ended, also by an earlier
+    /// call. Stop the engine and ask [`ClosedFolder::frozen`].
+    Unknown(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictCopy {
     pub path: RelPath,
@@ -170,7 +190,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             let config = FolderConfig {
                 root: spec.root.clone(),
                 marker: spec.marker.clone(),
-                database: cfg.data_dir.join(format!("{}.sqlite", spec.id)),
+                database: cfg.database(&spec.id),
                 trash: TrashConfig::new(cfg.trash_dir.clone()),
                 ignores: IgnoreList::new(spec.ignores.clone()),
                 machine: cfg.machine.clone(),
@@ -225,6 +245,23 @@ impl<D: Disk, C: Clock> Engine<D, C> {
     /// folder.
     pub async fn conflicts(&self, folder: &str) -> Option<Result<Vec<ConflictCopy>, String>> {
         Some(self.0.folders.get(folder)?.conflicts().await)
+    }
+
+    /// Ends this machine's role as the folder's home, so that `next` can take it
+    /// ([`ClosedFolder::take_over`]). It waits until `next` has all that is here:
+    /// [`Self::status`] says what for. The folder then stops and serves nobody. None if there
+    /// is no such folder.
+    ///
+    /// Until nobody will take the move back any more, do not open the folder here again: as
+    /// soon as it meets the next home, it can no longer go on as the home itself.
+    pub async fn freeze(
+        &self,
+        folder: &str,
+        next: &str,
+        ctx: &CancellationToken,
+    ) -> Option<Result<Frozen, FreezeRefused>> {
+        let folder = self.0.folders.get(folder)?.clone();
+        Some(folder.freeze(next, ctx).await)
     }
 
     /// Carries all folders shared with `peer` over `link`, until it ends or `ctx` does. A

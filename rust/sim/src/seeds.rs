@@ -121,21 +121,22 @@ pub fn check<S: System>(corpus: &str, plan: &Plan, fixed: u64) -> Stats {
     check_all::<S>(corpus, plan, seeds(fixed))
 }
 
-/// [`check`] with these seeds. Prints how many there were: a test whose runs take long
+/// [`check`] with these seeds. Prints how many there were and what they did: a test whose runs take long
 /// may take only some of the seeds that somebody asked for.
 pub fn check_all<S: System>(
     corpus: &str,
     plan: &Plan,
     seeds: impl IntoIterator<Item = u64>,
 ) -> Stats {
-    let (mut all, mut runs) = (Stats::default(), 0);
+    let (mut all, mut runs, mut moved) = (Stats::default(), 0, 0);
     for seed in seeds {
         let out = run_seed::<S>(seed, corpus, plan);
         assert!(!out.failed(), "{}", report(&out, corpus));
         all += out.stats;
         runs += 1;
+        moved += u32::from(out.stats.takeovers + out.stats.rollbacks > 0);
     }
-    println!("{runs} runs: {all:?}");
+    println!("{runs} runs, {moved} in which the home moved or moved back: {all:?}");
     all
 }
 

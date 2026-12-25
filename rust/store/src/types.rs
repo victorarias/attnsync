@@ -262,6 +262,9 @@ pub struct IntentCompletion {
 pub enum Role {
     Home,
     Outpost,
+    /// It was the home, and has frozen for the next one ([`crate::Store::freeze`]). It opens
+    /// as an outpost. Until it has met the next home, it can go on as the home itself.
+    Frozen,
 }
 
 impl Role {
@@ -269,6 +272,7 @@ impl Role {
         match self {
             Role::Home => "home",
             Role::Outpost => "outpost",
+            Role::Frozen => "frozen",
         }
     }
 
@@ -276,6 +280,7 @@ impl Role {
         match s {
             "home" => Ok(Role::Home),
             "outpost" => Ok(Role::Outpost),
+            "frozen" => Ok(Role::Frozen),
             other => Err(StoreError::Sqlite(format!("invalid role {other:?}"))),
         }
     }
@@ -286,8 +291,22 @@ impl fmt::Display for Role {
         f.write_str(match self {
             Role::Home => "a home",
             Role::Outpost => "an outpost",
+            Role::Frozen => "a home that has frozen for the next one",
         })
     }
+}
+
+/// What the next home has to know of the last one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frozen {
+    /// Its terms that have ended, each with the counter it ended at. The last one is that of
+    /// the freeze.
+    pub follows: Vec<(String, u64)>,
+    /// So that an outpost that lost an answer can ask the next home.
+    pub accepted: Vec<AcceptedOp>,
+    /// By which the next home can tell that it has what the last one had. The store does not
+    /// read it.
+    pub proof: Vec<u8>,
 }
 
 /// Folder metadata (the `meta` table).

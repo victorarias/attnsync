@@ -7,20 +7,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use attnsync_clock::Random;
 use attnsync_disk::{Disk, IgnoreRule};
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, TIMING};
+use attnsync_engine::{
+    ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, Frozen, MoveError, RoleSpec,
+    SyncState, TIMING,
+};
 use attnsync_kernel::{CONFLICT_MARKER, Hash, Kind, MachineTag};
 use attnsync_link::{Ended, Problem};
 use attnsync_sim::{
     Act, ENGINE_DIR, Fault, FaultKind, HOME, Item,
     Kind::{Diverged, FalseInSync, NotConverged},
-    Machine, MachineId, MemDisk, Outcome, Plan, SimClock, SimLink, Step, StorageConfig, System,
-    TRASH, Table, Tables, check_all, check_corpus, is_thorough, play, seeds,
+    Machine, MachineId, MemDisk, NewRole, Outcome, Plan, SimClock, SimLink, Step, StorageConfig,
+    System, TRASH, Table, Tables, Turn, check_all, check_corpus, is_thorough, play, seeds,
 };
 use attnsync_store::{EntryKind, PathRow, Role, Store};
 use tokio_util::sync::CancellationToken;
 
 const CORPUS: &str = "engine";
 const HOUR_CORPUS: &str = "engine-hour";
+const CORPUS_MOVES: &str = "engine-moves";
 
 /// The fixed seeds. CI adds fresh ones. A run takes 0.2 s, ten times as long as one of
 /// the small engine. So each test takes only one in so many of them, of the fresh ones
@@ -39,6 +43,7 @@ struct Real;
 struct Node {
     engine: Engine<MemDisk, SimClock>,
     ctx: CancellationToken,
+    home: MachineId,
 }
 
 fn name(id: MachineId) -> String {
@@ -55,40 +60,24 @@ fn there(made: io::Result<()>) -> io::Result<()> {
 
 impl System for Real {
     type Node = Node;
-    type Frozen = ();
+    type Frozen = Frozen;
 
     async fn start(m: Machine) -> io::Result<Node> {
-        let (data, trash) = (Path::new(DATA), Path::new(TRASH));
-        there(m.disk.make_dir(data).await)?;
-        there(m.disk.make_dir(trash).await)?;
+        there(m.disk.make_dir(Path::new(DATA)).await)?;
+        there(m.disk.make_dir(Path::new(TRASH)).await)?;
         there(m.disk.make_dir(&m.folder.join(ENGINE_DIR)).await)?;
-        let marker = Path::new(ENGINE_DIR).join("marker");
-        there(m.disk.create_new(&m.folder.join(&marker)).await.map(drop))?;
+        let (cfg, folder) = config(&m);
+        let marker = m.folder.join(&folder.marker);
+        there(m.disk.create_new(&marker).await.map(drop))?;
         for dir in [Path::new("/"), &m.folder, &m.folder.join(ENGINE_DIR)] {
             m.disk.sync_dir(dir).await?;
         }
-        let role = if m.is_home() {
-            RoleSpec::Home
-        } else {
-            RoleSpec::OutpostOf(name(m.home))
-        };
-        let cfg = EngineConfig {
-            data_dir: data.into(),
-            trash_dir: trash.into(),
-            machine: MachineTag::parse(&name(m.id)).expect("a machine tag"),
-            random: random(&m),
-        };
-        let folder = FolderSpec {
-            id: FOLDER_ID.into(),
-            root: m.folder.clone(),
-            marker,
-            ignores: (m.ignores.iter())
-                .map(|name| IgnoreRule::new(name, false))
-                .collect(),
-            role,
-        };
         let engine = Engine::open(&cfg, vec![folder], &m.disk, m.clock, &m.tracker, &m.ctx);
-        Ok(Node { engine, ctx: m.ctx })
+        Ok(Node {
+            engine,
+            ctx: m.ctx,
+            home: m.home,
+        })
     }
 
     fn serve(
@@ -110,7 +99,7 @@ impl System for Real {
     }
 
     fn is_done(node: &Node) -> bool {
-        Self::in_sync(node, HOME)
+        Self::in_sync(node, node.home)
     }
 
     fn says(node: &Node) -> Option<(u64, String)> {
@@ -137,6 +126,45 @@ impl System for Real {
         let about = |peer: MachineId| node.engine.status(FOLDER_ID, &name(peer));
         let found = (0..=2).filter_map(about).flat_map(|s| s.audits);
         found.map(|a| format!("{:?}", a.what)).collect()
+    }
+
+    fn freeze(
+        node: &Node,
+        target: MachineId,
+        ctx: CancellationToken,
+    ) -> impl Future<Output = io::Result<Option<Frozen>>> + Send + 'static {
+        let engine = node.engine.clone();
+        async move {
+            let frozen = engine.freeze(FOLDER_ID, &name(target), &ctx).await;
+            match frozen.expect("the folder") {
+                Ok(frozen) => Ok(Some(frozen)),
+                // attn asks again when a person has done something about the trouble.
+                Err(FreezeRefused::Trouble(_) | FreezeRefused::Cancelled) => Ok(None),
+                Err(FreezeRefused::Unknown(why)) => Err(io::Error::other(why)),
+            }
+        }
+    }
+
+    async fn frozen(m: Machine) -> io::Result<Option<Frozen>> {
+        at_rest(&m, async |folder| folder.frozen().await).await
+    }
+
+    async fn change_role(m: Machine, to: NewRole<Frozen>) -> io::Result<bool> {
+        let step = async |folder: ClosedFolder<'_, MemDisk>| match to {
+            NewRole::TakeOver(frozen) => {
+                // As it comes from the other machine.
+                let frozen = Frozen::from_bytes(&frozen.to_bytes()).expect("what was sent");
+                folder.take_over(frozen).await
+            }
+            NewRole::ResumeHome => folder.resume_home().await,
+            NewRole::GiveBack => folder.give_back().await,
+        };
+        let done = at_rest(&m, async |folder| match step(folder).await {
+            Ok(()) => Ok(true),
+            Err(MoveError::NotTheSame | MoveError::Refused(_)) => Ok(false),
+            Err(e) => Err(e),
+        });
+        done.await
     }
 
     const DATA: Option<&'static str> = Some(DATA);
@@ -179,6 +207,46 @@ impl System for Real {
         store.close().await.expect("the table closes");
         tables
     }
+}
+
+fn config(m: &Machine) -> (EngineConfig, FolderSpec) {
+    let role = if m.is_home() {
+        RoleSpec::Home
+    } else {
+        RoleSpec::OutpostOf(name(m.home))
+    };
+    let cfg = EngineConfig {
+        data_dir: DATA.into(),
+        trash_dir: TRASH.into(),
+        machine: MachineTag::parse(&name(m.id)).expect("a machine tag"),
+        random: random(m),
+    };
+    let folder = FolderSpec {
+        id: FOLDER_ID.into(),
+        root: m.folder.clone(),
+        marker: Path::new(ENGINE_DIR).join("marker"),
+        ignores: (m.ignores.iter())
+            .map(|name| IgnoreRule::new(name, false))
+            .collect(),
+        role,
+    };
+    (cfg, folder)
+}
+
+/// A step on a machine whose engine does not run.
+async fn at_rest<T>(
+    m: &Machine,
+    step: impl AsyncFnOnce(ClosedFolder<'_, MemDisk>) -> Result<T, MoveError>,
+) -> io::Result<T> {
+    let (cfg, spec) = config(m);
+    let folder = ClosedFolder {
+        cfg: &cfg,
+        spec: &spec,
+        disk: &m.disk,
+        tracker: &m.tracker,
+        ctx: &m.ctx,
+    };
+    step(folder).await.map_err(io::Error::other)
 }
 
 /// Differs between machines and between the lives of one, and repeats with the seed.
@@ -245,6 +313,336 @@ fn machines_end_up_the_same_and_nothing_is_lost() {
     assert!(did.unnoted * 50 < did.writes, "{did:?}");
 }
 
+/// The home moves, and moves back, among all the rest.
+fn plan_with_home_moves() -> Plan {
+    Plan {
+        home_moves: true,
+        ..plan()
+    }
+}
+
+#[test]
+fn the_home_moves_and_nothing_is_lost() {
+    let some = seeds(FIXED_SEEDS).into_iter().step_by(4);
+    let did = check_all::<Real>(CORPUS_MOVES, &plan_with_home_moves(), some);
+    if did.writes < 1_000 {
+        return;
+    }
+    for (what, times) in [
+        ("moves of the home", did.takeovers),
+        ("refused ones", did.refused_takeovers),
+        ("rollbacks", did.rollbacks),
+        ("homes that resumed alone", did.alone),
+        ("homes from a backup", did.homes_restored),
+    ] {
+        assert!(times > 0, "no {what} in {did:?}");
+    }
+}
+
+const MOVED: [Step; 3] = [
+    Step::Move(Turn::Begin(1)),
+    Step::Move(Turn::TakeOver),
+    Step::Wait(3_000),
+];
+
+/// The home moves twice. Every list that was agreed on before still counts, also the one of
+/// an outpost that was not there and is behind. So no file is sent again.
+#[test]
+fn a_move_sends_no_file_again() {
+    let size = 300_000;
+    let there = [
+        write(HOME, "large", &"x".repeat(size)),
+        Step::Wait(3_000),
+        Step::Silence(2),
+        // It has the old one still. Without its list, that would be a conflict.
+        write(1, "a", "while outpost 2 is behind"),
+        Step::Wait(3_000),
+    ];
+    let back = [Step::Silence(2), Step::Wait(5_000)];
+    let moves = [
+        &MOVED[..],
+        &[
+            Step::Move(Turn::Done),
+            Step::Wait(3_000),
+            Step::Move(Turn::Begin(2)),
+            Step::Move(Turn::TakeOver),
+            Step::Wait(3_000),
+            Step::Move(Turn::Done),
+        ],
+    ]
+    .concat();
+    let sent = |script: &[Step], takeovers: u64| {
+        let out = play::<Real>(1, &plan_with_home_moves(), script);
+        assert!(!out.failed(), "{out}");
+        assert_eq!(out.stats.takeovers, takeovers);
+        assert_eq!(out.stats.conflict_copies, 0);
+        out.stats.bytes_sent
+    };
+    let stays = sent(&[&there[..], &back].concat(), 0);
+    let moves = sent(&[&there[..], &moves, &back].concat(), 2);
+    println!("{stays} bytes without a move, {moves} with two");
+    assert!(stays > 2 * size as u64);
+    assert!(moves < stays + size as u64 / 2);
+}
+
+/// A machine is the home again, and freezes again. What it had agreed on when it was an
+/// outpost and has deleted since is not agreed any more: the same bytes are new when somebody
+/// writes them again.
+#[test]
+fn a_freeze_forgets_what_was_agreed_before() {
+    let to = |target| {
+        [
+            Step::Move(Turn::Begin(target)),
+            Step::Move(Turn::TakeOver),
+            Step::Wait(3_000),
+        ]
+    };
+    let done = [Step::Move(Turn::Done), Step::Wait(3_000)];
+    let script = [
+        &to(1)[..],
+        &done,
+        &to(HOME),
+        &done,
+        &[delete(HOME, &[("a", false)]), Step::Wait(3_000)],
+        &to(1),
+        &[write(1, "a", "on every machine: a"), Step::Wait(3_000)],
+        &done,
+    ]
+    .concat();
+    let out = play::<Real>(1, &plan_with_home_moves(), &script);
+    assert!(!out.failed(), "{out}");
+    assert_eq!(out.stats.takeovers, 3);
+    assert!(out.home.contains_key("a"));
+}
+
+/// The target goes back to a backup after the home froze. It lacks an edit then, so it must
+/// not become the home. The old one goes on.
+#[test]
+fn a_target_that_lacks_something_does_not_take_over() {
+    let edit = "after the target's backup";
+    for what in [Table::AllRestored, Table::Restored, Table::Lost] {
+        let script = [
+            Step::Table(1, Table::Saved),
+            write(2, "a", edit),
+            Step::Wait(3_000),
+            Step::Move(Turn::Begin(1)),
+            Step::Wait(3_000),
+            Step::Table(1, what),
+            Step::Move(Turn::TakeOver),
+            Step::Wait(3_000),
+        ];
+        let out = play::<Real>(1, &plan_with_home_moves(), &script);
+        assert!(!out.failed(), "{what:?}: {out}");
+        let stats = out.stats;
+        assert_eq!(
+            (stats.takeovers, stats.refused_takeovers),
+            (0, 1),
+            "{what:?}"
+        );
+        let holds = &out.home["a"];
+        let is_edit = matches!(holds, Item::File { content, .. } if content == edit.as_bytes());
+        assert!(is_edit, "{what:?}: {holds:?}");
+    }
+}
+
+/// One machine leaves out a name that the others sync, or a Mac takes its list to mean more
+/// names than Linux does. The two sides of a move still see that they have the same.
+#[test]
+fn a_name_that_one_machine_leaves_out_stops_no_move() {
+    let linux = StorageConfig::default();
+    for m in 0..=2 {
+        for disks in [
+            vec![linux.clone(); 3],
+            vec![linux.clone(), a_mac(), linux.clone()],
+            vec![a_mac(), linux.clone(), linux.clone()],
+        ] {
+            let plan = Plan {
+                disks,
+                ..plan_with_home_moves()
+            };
+            let left_out = [
+                write(HOME, "d/draft", "left out by one"),
+                write(HOME, "d/Draught", "left out by a Mac"),
+                Step::Wait(3_000),
+                Step::Ignore(m, "draft".into()),
+                Step::Ignore(m, "draught".into()),
+                Step::Wait(3_000),
+            ];
+            let out = play::<Real>(1, &plan, &[&left_out[..], &MOVED].concat());
+            assert_eq!(out.stats.takeovers, 1, "{m}: {out}");
+            assert!(!out.failed(), "{m}: {out}");
+        }
+    }
+}
+
+/// Outpost 2 loses the answer to an offer that the old home accepted, and asks the new home.
+/// If that did not know, outpost 2 would take its own text for one that nobody has, and make
+/// a conflict copy of it when somebody goes on from there.
+#[test]
+fn a_new_home_knows_what_the_old_one_accepted() {
+    // The old one still knows it, too, if it goes on.
+    let goes_on = [
+        Step::Move(Turn::Begin(1)),
+        Step::Move(Turn::TakeOver),
+        Step::Move(Turn::RollBack),
+    ];
+    for (way, rollbacks) in [(&MOVED, 0), (&goes_on, 1)] {
+        let mut accepted = 0;
+        // The offer is on its way for about 150 ms, and its answer for as long after that.
+        for ms in (0..300).step_by(20) {
+            let script = [
+                write(2, "a", "offered"),
+                Step::Wait(ms),
+                Step::Silence(2),
+                Step::Wait(3_000),
+            ];
+            let after = [
+                write(1, "a", "on top of it"),
+                Step::Wait(3_000),
+                Step::Silence(2),
+                Step::Wait(3_000),
+            ];
+            let script = [&script[..], way, &after].concat();
+            let out = play::<Real>(1, &plan_with_home_moves(), &script);
+            assert!(!out.failed(), "silent after {ms} ms: {out}");
+            assert_eq!(out.stats.rollbacks, rollbacks, "silent after {ms} ms");
+            // If the old home had not got the offer yet, the two edits are a true conflict.
+            accepted += u32::from(out.stats.conflict_copies == 0);
+        }
+        assert!(accepted > 0);
+    }
+}
+
+/// Outpost 2 agrees with the home on an edit, and then the home gets a backup from before
+/// it. The home moves. The new one must not take what outpost 2 says for something that it
+/// knows: the edit would give way to the older version.
+#[test]
+fn a_new_home_does_not_trust_what_came_after_the_backup_of_the_old_one() {
+    let edit = "agreed after the backup";
+    let script = [
+        Step::Table(HOME, Table::Saved),
+        Step::Silence(1),
+        write(2, "a", edit),
+        Step::Wait(3_000),
+        Step::Silence(2),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Silence(1),
+        Step::Wait(3_000),
+    ];
+    let back = [Step::Silence(2), Step::Wait(5_000)];
+    let out = play::<Real>(
+        1,
+        &plan_with_home_moves(),
+        &[&script[..], &MOVED, &back].concat(),
+    );
+    assert!(!out.failed(), "{out}");
+    assert_eq!(out.stats.takeovers, 1);
+    let holds =
+        |item: &&Item| matches!(item, Item::File { content, .. } if content == edit.as_bytes());
+    assert_eq!(out.home.values().filter(holds).count(), 1, "{:?}", out.home);
+}
+
+/// What outpost 2, which has synced with the target, gets when the move is taken back. The
+/// old home does not know what the two had agreed on, so it all goes by content.
+#[test]
+fn a_rollback_goes_by_content_for_whoever_met_the_target() {
+    let size = 300_000;
+    let large = "x".repeat(size);
+    let old = |path| write(HOME, path, &format!("the first {path}"));
+    let before = [
+        write(HOME, "large", &large),
+        old("changed at the old home"),
+        old("changed at the outpost"),
+        old("deleted at the old home"),
+        old("deleted at the outpost"),
+        Step::Wait(3_000),
+    ];
+    let meanwhile = [
+        Step::Silence(2),
+        write(HOME, "changed at the old home", "new at the old home"),
+        delete(HOME, &[("deleted at the old home", false)]),
+        write(2, "changed at the outpost", "new at the outpost"),
+        delete(2, &[("deleted at the outpost", false)]),
+    ];
+    let rolled_back = [Step::Move(Turn::RollBack), Step::Wait(5_000)];
+    let run = |script: &[Step]| {
+        let out = play::<Real>(1, &plan_with_home_moves(), script);
+        assert!(!out.failed(), "{out}");
+        out
+    };
+    let out = run(&[&before[..], &MOVED, &meanwhile, &rolled_back].concat());
+    assert_eq!((out.stats.takeovers, out.stats.rollbacks), (1, 1));
+    let of = |path: &str| {
+        // A copy is named after its original.
+        let all = (out.home.iter()).filter(|(p, _)| p.starts_with(path));
+        let all = all.map(|(_, item)| match item {
+            Item::File { content, .. } => String::from_utf8_lossy(content).into_owned(),
+            other => panic!("{other:?}"),
+        });
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(of("large"), [large]);
+    assert_eq!(
+        of("changed at the old home"),
+        ["new at the old home", "the first changed at the old home"]
+    );
+    assert_eq!(
+        of("changed at the outpost"),
+        ["the first changed at the outpost", "new at the outpost"]
+    );
+    assert_eq!(
+        of("deleted at the old home"),
+        ["the first deleted at the old home"]
+    );
+    assert_eq!(
+        of("deleted at the outpost"),
+        ["the first deleted at the outpost"]
+    );
+    assert_eq!(out.stats.conflict_copies, 2);
+
+    let stays = run(&[&before[..], &MOVED].concat()).stats.bytes_sent;
+    println!(
+        "{stays} bytes before the rollback, {} after",
+        out.stats.bytes_sent
+    );
+    assert!(out.stats.bytes_sent < stays + size as u64 / 2);
+}
+
+/// Either machine dies at any write of a step in which a role changes. attn asks again, and
+/// the move or the rollback goes on.
+#[test]
+fn a_move_goes_on_after_a_crash_in_any_step() {
+    let begun = [Step::Move(Turn::Begin(1)), Step::Wait(3_000)];
+    let taken = [Step::Move(Turn::TakeOver), Step::Wait(3_000)];
+    let moved = [&begun[..], &taken].concat();
+    let given = [&moved[..], &[Step::Move(Turn::BeginRollBack)]].concat();
+    let rolled_back = [Step::Move(Turn::RollBack), Step::Wait(3_000)];
+    let steps = [
+        ("freezes", HOME, vec![], &moved[..]),
+        ("takes over", 1, begun.to_vec(), &taken),
+        ("gives back", 1, moved.clone(), &rolled_back),
+        ("resumes", HOME, given, &rolled_back),
+    ];
+    for (what, m, before, step) in steps {
+        for after in (0..20).step_by(if is_thorough() { 1 } else { 4 }) {
+            for lose_unsynced in [false, true] {
+                let fault = Fault {
+                    after,
+                    kind: FaultKind::CrashAfter { lose_unsynced },
+                    under: Some(DATA.into()),
+                };
+                let script = [&before[..], &[Step::Fault(m, fault)], step].concat();
+                let out = play::<Real>(1, &plan_with_home_moves(), &script);
+                let case = format!("{what}, machine {m} dies after {after} writes");
+                assert!(!out.failed(), "{case}: {out}");
+                assert_eq!(out.stats.takeovers, 1, "{case}");
+                assert_eq!(out.stats.refused_takeovers, 0, "{case}");
+                assert_eq!(out.stats.crashes, 1, "{case}");
+            }
+        }
+    }
+}
+
 /// A Mac's disk takes names that differ by case or Unicode form for one.
 fn a_mac() -> StorageConfig {
     StorageConfig {
@@ -284,6 +682,7 @@ fn an_hourly_audit_among_edits_finds_nothing_wrong() {
 #[test]
 fn corpus_replays() {
     check_corpus::<Real>(CORPUS, &plan());
+    check_corpus::<Real>(CORPUS_MOVES, &plan_with_home_moves());
     check_corpus::<Real>(HOUR_CORPUS, &an_hour_later());
 }
 

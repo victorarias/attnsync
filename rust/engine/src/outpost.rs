@@ -218,7 +218,7 @@ impl<D: Disk, C: Clock> Call<'_, D, C> {
         let said = watch::Sender::new(None);
         let _shown = self
             .folder
-            .show_peer(&self.conn.peer, heard, said.subscribe());
+            .show_peer(&self.conn.peer, heard, said.subscribe(), None);
         match self.greet().await {
             Ok((term, hidden)) => {
                 *backoff = Backoff::new();

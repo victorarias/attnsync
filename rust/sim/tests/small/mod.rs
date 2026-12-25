@@ -95,8 +95,6 @@ pub const GIVES_BACK_WITHOUT_ITS_LIST: u8 = 27;
 pub const RESUMES_WITHOUT_THE_TERMS: u8 = 28;
 /// The target never becomes the home.
 pub const REFUSES_TO_TAKE_OVER: u8 = 29;
-/// An outpost says that it is done with a state that its list does not name.
-pub const IS_DONE_WITHOUT_A_STAMP: u8 = 30;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -149,7 +147,7 @@ impl<const BUG: u8> System for Small<BUG> {
         node: &Arc<Node>,
         target: MachineId,
         ctx: CancellationToken,
-    ) -> impl Future<Output = Option<Frozen>> + Send + 'static {
+    ) -> impl Future<Output = io::Result<Option<Frozen>>> + Send + 'static {
         let node = node.clone();
         async move { node.freeze(target, &ctx).await }
     }
@@ -234,6 +232,8 @@ pub struct Frozen {
     view: u64,
     follows: BTreeMap<String, u64>,
     taken: BTreeSet<u64>,
+    /// All that it had at `view`.
+    list: Tree,
 }
 
 impl Table {
@@ -302,6 +302,7 @@ impl Table {
             view,
             follows: self.follows.clone(),
             taken: self.taken.clone(),
+            list: self.agreed.clone(),
         }
     }
 
@@ -312,8 +313,8 @@ impl Table {
                 if self.role == Role::Home {
                     return self.follows.get(&f.term) == Some(&f.view);
                 }
-                let holds_it = self.agreed_at == Some((f.term, f.view));
-                if !holds_it && bug != TAKES_OVER_BLINDLY || bug == REFUSES_TO_TAKE_OVER {
+                if self.agreed != f.list && bug != TAKES_OVER_BLINDLY || bug == REFUSES_TO_TAKE_OVER
+                {
                     return false;
                 }
                 self.role = Role::Home;
@@ -711,7 +712,11 @@ impl Node {
     }
 
     /// The home ends its role once `target` is in sync.
-    async fn freeze(&self, target: MachineId, ctx: &CancellationToken) -> Option<Frozen> {
+    async fn freeze(
+        &self,
+        target: MachineId,
+        ctx: &CancellationToken,
+    ) -> io::Result<Option<Frozen>> {
         let _serving = self.serving.read().await;
         let mut changed = self.changed.subscribe();
         loop {
@@ -730,14 +735,14 @@ impl Node {
                     st.table.freeze(view)
                 };
                 self.wake();
-                self.commit().await.ok()?;
-                return Some(frozen);
+                self.commit().await?;
+                return Ok(Some(frozen));
             }
             drop(work);
             tokio::select! {
                 biased;
-                () = self.ctx.cancelled() => return None,
-                () = ctx.cancelled() => return None,
+                () = self.ctx.cancelled() => return Ok(None),
+                () = ctx.cancelled() => return Ok(None),
                 _ = changed.changed() => {}
             }
         }
@@ -1041,10 +1046,7 @@ impl Node {
                         .map(|own| compare(&st.table.agreed, &own, home, Trust::Agreed, &self.tag))
                 };
                 // Whatever it does or says next is about this view.
-                let is_done = plan.as_ref().is_ok_and(|plan| plan.actions.is_empty());
-                if !is_done || self.bug != IS_DONE_WITHOUT_A_STAMP {
-                    self.agreed_at(*view);
-                }
+                self.agreed_at(*view);
                 match plan {
                     Ok(plan) => match plan.actions.into_iter().next() {
                         Some(action) => {

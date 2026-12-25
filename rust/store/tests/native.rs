@@ -1951,3 +1951,130 @@ async fn a_home_trusts_what_is_from_its_own_past() {
     );
     outpost.close().await.unwrap();
 }
+
+/// Each machine has one role. It changes only from the one that fits, and a caller that lost
+/// the answer can ask again. What an outpost had agreed on stays while it is the home.
+#[tokio::test]
+async fn a_role_changes_only_from_the_one_before_it() {
+    let (_tmp, root) = temp_root();
+    let open = |name: &str, role| {
+        let db = root.join(name);
+        async move { Store::open(&db, DbBackend::Native, role, CancellationToken::new()).await }
+    };
+    let is_refused =
+        |done: Result<(), StoreError>| matches!(done, Err(StoreError::InvalidArgument(_)));
+    let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let file = |name: &str| sample_file(name, 1, false, 1, t);
+    let agreed = |name: &str| AgreedRow {
+        path: NfcPath::parse(name).unwrap(),
+        kind: file(name).kind,
+    };
+
+    // Somebody edited after the next home had said that it has everything.
+    let home = open("home.db", Role::Home).await.unwrap();
+    for term in ["zero", "one"] {
+        home.begin_term(term.into()).await.unwrap();
+    }
+    for name in ["a", "b"] {
+        let changed = home.apply_scan_batch(vec![file(name)], vec![], true).await;
+        changed.unwrap();
+    }
+    let both = || vec![agreed("a"), agreed("b")];
+    assert_eq!(home.freeze(1, both(), vec![7]).await.unwrap(), None);
+    assert_eq!(home.meta().await.unwrap().role, Role::Home);
+    assert_eq!(home.frozen().await.unwrap(), None);
+
+    let frozen = home.freeze(2, both(), vec![7]).await.unwrap().unwrap();
+    assert_eq!(
+        frozen.follows,
+        [("zero".to_owned(), 0), ("one".to_owned(), 2)]
+    );
+    assert_eq!(frozen.proof, [7]);
+    assert_eq!(home.frozen().await.unwrap(), Some(frozen.clone()));
+    assert_eq!(
+        home.list_agreed().await.unwrap(),
+        [agreed("a"), agreed("b")]
+    );
+    assert!(home.freeze(2, both(), vec![7]).await.is_err());
+    assert!(is_refused(home.give_back().await));
+    assert!(is_refused(home.take_over(frozen.clone()).await));
+
+    let next = open("next.db", Role::Outpost).await.unwrap();
+    assert!(is_refused(next.resume_home().await));
+    let stamp = |counter| AgreedStamp {
+        term: "one".into(),
+        counter,
+    };
+    let discard = AgreedTermMode::DiscardRows;
+    let met = next.switch_agreed_term("one".into(), 2, discard).await;
+    met.unwrap();
+    let batch = AgreedBatch {
+        upserts: vec![agreed("a"), agreed("b")],
+        deletes: vec![],
+        stamp: stamp(2),
+    };
+    next.record_agreed_batch(batch).await.unwrap();
+
+    // Once it is the home, nothing may write that list. An open intent would.
+    let half_done = NewIntent {
+        written: None,
+        op: IntentOp::Create,
+        path: NfcPath::parse("c").unwrap(),
+        agreed_from: None,
+        to_path: None,
+        stage_path: ".attn/stage/c".into(),
+        stage_inode: 1,
+        parent_was_ro: false,
+        target_was_ro: false,
+        expected: None,
+        new_entry: Some(file("c").kind),
+        agreed_stamp: Some(stamp(2)),
+        accepted: None,
+        bump_counter: false,
+        original: None,
+    };
+    let half_done = next.insert_intent(half_done).await.unwrap();
+    assert!(is_refused(next.take_over(frozen.clone()).await));
+    let settled = IntentCompletion::default();
+    next.complete_intent(half_done, settled).await.unwrap();
+
+    for _ in 0..2 {
+        next.take_over(frozen.clone()).await.unwrap();
+        assert_eq!(next.meta().await.unwrap().role, Role::Home);
+    }
+    next.begin_term("two".into()).await.unwrap();
+    assert!(next.trusts("zero", 0).await.unwrap());
+    assert!(next.trusts("one", 2).await.unwrap());
+    assert!(!next.trusts("one", 3).await.unwrap());
+    let mut of_another_home = frozen.clone();
+    of_another_home.follows = vec![("other".to_owned(), 2)];
+    assert!(is_refused(next.take_over(of_another_home).await));
+    for _ in 0..2 {
+        next.give_back().await.unwrap();
+        assert_eq!(next.meta().await.unwrap().role, Role::Outpost);
+    }
+
+    // What it did as the home was undone, so it is nobody's past if it takes over once more.
+    // Its folder was opened twice in that time.
+    next.take_over(frozen.clone()).await.unwrap();
+    for term in ["two", "three"] {
+        next.begin_term(term.into()).await.unwrap();
+    }
+    assert!(next.trusts("two", 0).await.unwrap());
+    next.give_back().await.unwrap();
+    next.take_over(frozen.clone()).await.unwrap();
+    assert!(next.trusts("one", 2).await.unwrap());
+    assert!(!next.trusts("two", 0).await.unwrap());
+    next.give_back().await.unwrap();
+    assert_eq!(
+        next.list_agreed().await.unwrap(),
+        [agreed("a"), agreed("b")]
+    );
+    next.close().await.unwrap();
+
+    for _ in 0..2 {
+        home.resume_home().await.unwrap();
+        assert_eq!(home.meta().await.unwrap().role, Role::Home);
+    }
+    home.close().await.unwrap();
+}

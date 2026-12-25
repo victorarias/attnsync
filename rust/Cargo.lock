@@ -43,6 +43,8 @@ dependencies = [
  "attnsync-store",
  "blake3",
  "futures-util",
+ "postcard",
+ "serde",
  "tokio",
  "tokio-util",
 ]

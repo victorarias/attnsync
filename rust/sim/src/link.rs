@@ -110,6 +110,12 @@ impl Conn {
         }
     }
 
+    /// How many bytes both sides have sent.
+    pub fn sent(&self) -> u64 {
+        let st = self.st.lock().expect("conn lock");
+        st.pipes.iter().map(|p| p.written).sum()
+    }
+
     pub fn is_cut(&self) -> bool {
         self.st.lock().expect("conn lock").cut
     }

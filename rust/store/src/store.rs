@@ -20,10 +20,10 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_schema};
 use crate::types::{
-    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Hash,
-    Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow,
-    Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time, system_time_to_parts,
-    u64_to_ordered_i64,
+    AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Frozen,
+    Hash, Intent, IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange,
+    PathRow, Role, StoreError, Written, ordered_i64_to_u64, parts_to_system_time,
+    system_time_to_parts, u64_to_ordered_i64,
 };
 use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsAccess, VfsDisk, VfsFile, VfsSlot};
 
@@ -46,8 +46,8 @@ const WAL_CHECKPOINT_PAGES: u32 = 512;
 /// How many ended terms a home remembers. An outpost that agreed in an older one compares
 /// by content. A term begins when the folder opens. A healthy one does that when the program
 /// starts: this is a year of 27 starts a day. The worst that the engine's pauses let through
-/// is a folder that holds for a minute, fails four times in a row, and so on: five in 75 s,
-/// for 41 hours. Receipt: they take 450 KB, and a look for one that is not there 0.5 ms
+/// is a folder that holds for a minute, fails four times in a row, and so on: five in 91 s,
+/// for 50 hours. Receipt: they take 450 KB, and a look for one that is not there 0.5 ms
 /// (ai-sandbox, 2026-12-24).
 const FOLLOWS_KEPT: i64 = 10_000;
 
@@ -1190,6 +1190,8 @@ impl Store {
     /// When `mode == AgreedTermMode::DiscardRows`, all `agreed` rows are deleted
     /// in the same transaction, so resetting `agreed_counter` (e.g. after a Home
     /// snapshot rollback on the same term) is always conservative and allowed.
+    ///
+    /// A home that has frozen meets the next one here, and is an outpost from then on.
     pub async fn switch_agreed_term(
         &self,
         new_term: String,
@@ -1228,7 +1230,9 @@ impl Store {
                     }
                 }
                 tx.execute(
-                    "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2 WHERE id = 1",
+                    "UPDATE meta SET agreed_term = ?1, agreed_counter = ?2,
+                         role = CASE role WHEN 'frozen' THEN 'outpost' ELSE role END
+                     WHERE id = 1",
                     params![new_term, initial_i64],
                 )
                 .map_err(map_sqlite_err)?;
@@ -1397,17 +1401,7 @@ impl Store {
                     let why = format!("a term {new:?} after {term:?}, of the role {role:?}");
                     return Err(StoreError::InvalidArgument(why));
                 }
-                tx.execute(
-                    "INSERT INTO follows (term, end_counter)
-                     SELECT term, counter FROM meta WHERE id = 1 AND term != ''",
-                    [],
-                )
-                .map_err(map_sqlite_err)?;
-                tx.execute(
-                    "DELETE FROM follows WHERE seq <= (SELECT MAX(seq) FROM follows) - ?1",
-                    [FOLLOWS_KEPT],
-                )
-                .map_err(map_sqlite_err)?;
+                end_term(tx)?;
                 tx.execute("UPDATE meta SET term = ?1 WHERE id = 1", [new])
                     .map_err(map_sqlite_err)?;
                 Ok(())
@@ -1433,6 +1427,126 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    /// Ends the home's role, if its table is still at the counter `at`. None if it has changed
+    /// since. `agreed` is what this home and the next one both have then.
+    ///
+    /// `proof` is for whoever takes over, and comes back in [`Frozen::proof`]. What this home
+    /// accepted stays, for [`Store::resume_home`].
+    pub async fn freeze(
+        &self,
+        at: u64,
+        agreed: Vec<AgreedRow>,
+        proof: Vec<u8>,
+    ) -> Result<Option<Frozen>, StoreError> {
+        self.check_ready()?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                check_no_pending_intents(tx, "freeze")?;
+                let meta = read_meta(tx)?;
+                if meta.role != Role::Home || meta.term.is_empty() {
+                    return Err(wrong_role("freeze", &meta));
+                }
+                if meta.counter != at {
+                    return Ok(None);
+                }
+                for table in ["agreed", "offers"] {
+                    tx.execute(&format!("DELETE FROM {table}"), [])
+                        .map_err(map_sqlite_err)?;
+                }
+                write_agreed(tx, stop, &agreed, &[])?;
+                end_term(tx)?;
+                tx.execute(
+                    "UPDATE meta SET role = 'frozen', term = '', agreed_term = term,
+                         agreed_counter = counter, frozen_proof = ?1 WHERE id = 1",
+                    [&proof],
+                )
+                .map_err(map_sqlite_err)?;
+                read_frozen(tx)
+            })
+        })
+        .await
+    }
+
+    /// What [`Store::freeze`] answered, for someone who lost it. None if the table is not
+    /// frozen, or no longer.
+    pub async fn frozen(&self) -> Result<Option<Frozen>, StoreError> {
+        self.exec(false, |conn, _stop, _rb| read_frozen(conn)).await
+    }
+
+    /// This outpost becomes the home that follows `frozen`. Its own agreed list stays as it
+    /// is, for [`Store::give_back`]. The caller has made sure that the list is the one that
+    /// the last home froze. A home that has followed `frozen` already stays as it is.
+    pub async fn take_over(&self, frozen: Frozen) -> Result<(), StoreError> {
+        self.check_ready()?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let meta = read_meta(tx)?;
+                if meta.role == Role::Home && has_followed(tx, &frozen)? {
+                    return Ok(());
+                }
+                if meta.role != Role::Outpost {
+                    return Err(wrong_role("take over", &meta));
+                }
+                // The intent of an outpost would write the agreed list of a home.
+                check_no_pending_intents(tx, "take over")?;
+                for table in ["follows", "accepted"] {
+                    tx.execute(&format!("DELETE FROM {table}"), [])
+                        .map_err(map_sqlite_err)?;
+                }
+                for (term, end) in &frozen.follows {
+                    stop.check()?;
+                    let end = u64_to_ordered_i64(*end, "follows.end_counter")?;
+                    tx.execute(
+                        "INSERT INTO follows (term, end_counter) VALUES (?1, ?2)",
+                        params![term, end],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
+                for op in &frozen.accepted {
+                    stop.check()?;
+                    insert_accepted(tx, op)?;
+                }
+                set_role(tx, Role::Home)
+            })
+        })
+        .await
+    }
+
+    /// The last home goes on, because the next one has not. Refused once it has met the next
+    /// one: then this is an outpost, and the way back is another move.
+    pub async fn resume_home(&self) -> Result<(), StoreError> {
+        self.change_role("resume", Role::Frozen, Role::Home).await
+    }
+
+    /// The home is an outpost again, with the agreed list that it had before. An open intent
+    /// stays: a home's names no agreed state, so its recovery writes none.
+    pub async fn give_back(&self) -> Result<(), StoreError> {
+        self.change_role("give the home back", Role::Home, Role::Outpost)
+            .await
+    }
+
+    async fn change_role(
+        &self,
+        what: &'static str,
+        from: Role,
+        to: Role,
+    ) -> Result<(), StoreError> {
+        self.check_ready()?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let meta = read_meta(tx)?;
+                if meta.role == to {
+                    return Ok(());
+                }
+                if meta.role != from {
+                    return Err(wrong_role(what, &meta));
+                }
+                set_role(tx, to)
+            })
         })
         .await
     }
@@ -2535,6 +2649,20 @@ fn row_to_intent(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     })())
 }
 
+/// All of them, those of one outpost in the order in which they were accepted.
+fn query_all_accepted(conn: &Connection) -> Result<Vec<AcceptedOp>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT outpost, op_id, path, kind, hash, target, exec
+             FROM accepted ORDER BY outpost, seq",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], row_to_accepted)
+        .map_err(map_sqlite_err)?;
+    collect_rows(rows)
+}
+
 fn row_to_accepted(r: &Row<'_>) -> rusqlite::Result<Result<AcceptedOp, StoreError>> {
     let outpost: String = r.get(0)?;
     let op_id_i: i64 = r.get(1)?;
@@ -3094,6 +3222,25 @@ fn exec_upsert_agreed(
 }
 
 fn upsert_accepted(conn: &Connection, op: &AcceptedOp, keep_last: usize) -> Result<(), StoreError> {
+    insert_accepted(conn, op)?;
+    let keep_i64 = i64::try_from(keep_last)
+        .map_err(|_| StoreError::InvalidArgument("keep_last exceeds i64::MAX".into()))?;
+    conn.execute(
+        "DELETE FROM accepted
+         WHERE outpost = ?1
+           AND op_id NOT IN (
+               SELECT op_id FROM accepted
+               WHERE outpost = ?1
+               ORDER BY seq DESC
+               LIMIT ?2
+           )",
+        params![op.outpost, keep_i64],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+fn insert_accepted(conn: &Connection, op: &AcceptedOp) -> Result<(), StoreError> {
     let op_id = u64_to_ordered_i64(op.op_id, "op_id")?;
     let (kind, hash, target, exec) = match &op.kind {
         Some(k) => {
@@ -3131,22 +3278,80 @@ fn upsert_accepted(conn: &Connection, op: &AcceptedOp, keep_last: usize) -> Resu
         ],
     )
     .map_err(map_sqlite_err)?;
+    Ok(())
+}
 
-    let keep_i64 = i64::try_from(keep_last)
-        .map_err(|_| StoreError::InvalidArgument("keep_last exceeds i64::MAX".into()))?;
-    conn.execute(
-        "DELETE FROM accepted
-         WHERE outpost = ?1
-           AND op_id NOT IN (
-               SELECT op_id FROM accepted
-               WHERE outpost = ?1
-               ORDER BY seq DESC
-               LIMIT ?2
-           )",
-        params![op.outpost, keep_i64],
+/// Notes that the home's term, if it has one, ends at the present counter.
+fn end_term(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO follows (term, end_counter)
+         SELECT term, counter FROM meta WHERE id = 1 AND term != ''",
+        [],
+    )
+    .map_err(map_sqlite_err)?;
+    tx.execute(
+        "DELETE FROM follows WHERE seq <= (SELECT MAX(seq) FROM follows) - ?1",
+        [FOLLOWS_KEPT],
     )
     .map_err(map_sqlite_err)?;
     Ok(())
+}
+
+/// Whether this home's past has the state in it that `frozen` was made at.
+fn has_followed(tx: &Transaction<'_>, frozen: &Frozen) -> Result<bool, StoreError> {
+    let Some((term, end)) = frozen.follows.last() else {
+        return Ok(false);
+    };
+    let end = u64_to_ordered_i64(*end, "follows.end_counter")?;
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM follows WHERE term = ?1 AND end_counter = ?2)",
+        params![term, end],
+        |r| r.get(0),
+    )
+    .map_err(map_sqlite_err)
+}
+
+/// The role changes while no term runs: the next one begins when the folder opens.
+fn set_role(tx: &Transaction<'_>, role: Role) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE meta SET role = ?1, term = '' WHERE id = 1",
+        [role.as_str()],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+fn wrong_role(what: &str, meta: &FolderMeta) -> StoreError {
+    let why = format!("cannot {what}: the table is the one of {}", meta.role);
+    StoreError::InvalidArgument(why)
+}
+
+fn read_frozen(conn: &Connection) -> Result<Option<Frozen>, StoreError> {
+    let meta = read_meta(conn)?;
+    if meta.role != Role::Frozen {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare("SELECT term, end_counter FROM follows ORDER BY seq")
+        .map_err(map_sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(map_sqlite_err)?;
+    let mut follows = Vec::new();
+    for row in rows {
+        let (term, end): (String, i64) = row.map_err(map_sqlite_err)?;
+        follows.push((term, ordered_i64_to_u64(end, "follows.end_counter")?));
+    }
+    let proof = conn
+        .query_row("SELECT frozen_proof FROM meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(map_sqlite_err)?;
+    Ok(Some(Frozen {
+        follows,
+        accepted: query_all_accepted(conn)?,
+        proof,
+    }))
 }
 
 fn read_meta(conn: &Connection) -> Result<FolderMeta, StoreError> {

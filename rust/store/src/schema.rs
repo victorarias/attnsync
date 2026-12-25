@@ -36,12 +36,13 @@ CREATE TABLE agreed (
 
 CREATE TABLE meta (
     id             INTEGER PRIMARY KEY CHECK (id = 1),
-    role           TEXT NOT NULL CHECK (role IN ('home', 'outpost')),
+    role           TEXT NOT NULL CHECK (role IN ('home', 'outpost', 'frozen')),
     term           TEXT NOT NULL DEFAULT '',
     counter        INTEGER NOT NULL DEFAULT 0 CHECK (counter >= 0),
     agreed_term    TEXT NOT NULL DEFAULT '',
     agreed_counter INTEGER NOT NULL DEFAULT 0 CHECK (agreed_counter >= 0),
-    folder_id      TEXT NOT NULL DEFAULT ''
+    folder_id      TEXT NOT NULL DEFAULT '',
+    frozen_proof   BLOB NOT NULL DEFAULT x''
 ) STRICT;
 
 CREATE TABLE follows (

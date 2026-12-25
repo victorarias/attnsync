@@ -110,7 +110,7 @@ impl Inbox {
 struct Session<'a, D: Disk, C: Clock> {
     ignores: &'a IgnoreList,
     /// What the outpost leaves out.
-    hidden: PeerIgnores,
+    hidden: Arc<PeerIgnores>,
     open: &'a Open<D, C>,
     conn: &'a Conn,
     port: Port,
@@ -133,10 +133,12 @@ pub async fn serve<D: Disk, C: Clock>(
         Ok(open) => open,
         Err(why) => return End::Folder(why),
     };
-    let _shown = folder.show_peer(&conn.peer, heard, inbox.status.subscribe());
+    let hidden = Arc::new(PeerIgnores::new(&hello.ignores));
+    let status = inbox.status.subscribe();
+    let _shown = folder.show_peer(&conn.peer, heard, status, Some(hidden.clone()));
     let session = Session {
         ignores: folder.ignores(),
-        hidden: PeerIgnores::new(&hello.ignores),
+        hidden,
         open: &open,
         conn,
         port,
@@ -177,6 +179,20 @@ pub async fn serve<D: Disk, C: Clock>(
         end = gets.serve(conn, port, &open) => end,
         end = status => end,
     }
+}
+
+/// What the folder holds here, without what this side or the peer leaves out.
+pub fn both_sync<'a, D: Disk, C: Clock>(
+    view: &'a View,
+    open: &Open<D, C>,
+    ignores: &IgnoreList,
+    hidden: &PeerIgnores,
+) -> impl Iterator<Item = (&'a RelPath, &'a Kind)> {
+    let names = open.folder.fs_behavior();
+    let rows = view.rows.iter().filter(move |(path, _)| {
+        !ignores.is_ignored_path(path.as_str(), names) && !hidden.hides(path)
+    });
+    rows.map(|(path, row)| (path, &row.kind))
 }
 
 impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
@@ -237,12 +253,7 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
                 }
                 continue;
             }
-            let names = self.open.folder.fs_behavior();
-            let both_sync = |path: &RelPath| {
-                !self.ignores.is_ignored_path(path.as_str(), names) && !self.hidden.hides(path)
-            };
-            let rows = view.rows.iter().filter(|(path, _)| both_sync(path));
-            let digest = digest(rows.map(|(path, row)| (path, &row.kind)));
+            let digest = digest(both_sync(&view, self.open, self.ignores, &self.hidden));
             self.inbox.audit.put(|audit| audit.asked = Some(counter));
             let ask = Msg::Audit { counter, digest };
             if let Err(end) = self.conn.send(self.port, ask).await {

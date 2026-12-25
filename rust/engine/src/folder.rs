@@ -12,16 +12,21 @@ use attnsync_disk::{
 };
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Heard, Ignores, Problem, Status};
+use attnsync_store::{AgreedRow, StoreError};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::audit::digest;
 use crate::conn::Seat;
-use crate::convert::rel_path;
+use crate::convert::{entry_kind, nfc_path, rel_path};
+use crate::home::both_sync;
+use crate::ignores::PeerIgnores;
+use crate::moves::{Frozen, Proof};
 use crate::open::{Backoff, Open, Row, View};
 use crate::{
-    AuditError, AuditFound, ConflictCopy, FolderSpec, FolderState, RoleSpec, SyncState,
-    WaitRefused, Want,
+    AuditError, AuditFound, ConflictCopy, FolderSpec, FolderState, FreezeRefused, RoleSpec,
+    SyncState, WaitRefused, Want,
 };
 
 pub struct Folder<D: Disk, C: Clock> {
@@ -56,6 +61,8 @@ struct Peer {
     heard: Heard,
     /// What the outpost says about itself. On an outpost, that is what this side says.
     status: watch::Receiver<Option<Status>>,
+    /// What an outpost leaves out.
+    hidden: Option<Arc<PeerIgnores>>,
 }
 
 /// Shows a peer as connected for as long as it lives.
@@ -140,9 +147,14 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         peer: &str,
         heard: Heard,
         status: watch::Receiver<Option<Status>>,
+        hidden: Option<Arc<PeerIgnores>>,
     ) -> Shown<'_, D, C> {
-        self.lock_peers()
-            .insert(peer.to_owned(), Peer { heard, status });
+        let shown = Peer {
+            heard,
+            status,
+            hidden,
+        };
+        self.lock_peers().insert(peer.to_owned(), shown);
         self.changed();
         Shown {
             folder: self,
@@ -272,6 +284,93 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         )
         .await?;
         Open::new(self.disk.clone(), self.clock.clone(), folder).await
+    }
+
+    /// Ends the home's role as soon as `next` has all that is here.
+    pub async fn freeze(
+        &self,
+        next: &str,
+        ctx: &CancellationToken,
+    ) -> Result<Frozen, FreezeRefused> {
+        let trouble = |why: &str| FreezeRefused::Trouble(vec![problem(None, why)]);
+        if self.spec.role != RoleSpec::Home {
+            return Err(trouble("this machine is not the folder's home"));
+        }
+        let mut events = self.events.subscribe();
+        loop {
+            events.borrow_and_update();
+            // Only an open folder shows that its table is still the one of a home.
+            let open = match &*self.open.borrow() {
+                Opened::NotYet => None,
+                Opened::No(why) => return Err(FreezeRefused::Unknown(why.clone())),
+                Opened::Yes(open) => Some(open.clone()),
+            };
+            if ctx.is_cancelled() {
+                return Err(match open {
+                    Some(_) => FreezeRefused::Cancelled,
+                    None => FreezeRefused::Unknown("the folder has not opened yet".into()),
+                });
+            }
+            if let Some(open) = open {
+                let state = self.state(next);
+                if !state.errors.is_empty() {
+                    return Err(FreezeRefused::Trouble(state.errors));
+                }
+                if state.audits.iter().any(|a| a.what == AuditFound::Differs) {
+                    let why = "an audit found that the two machines do not have the same";
+                    return Err(trouble(why));
+                }
+                if state.state == SyncState::InSync {
+                    let frozen = self.try_freeze(&open, next).await;
+                    if let Some(frozen) =
+                        frozen.map_err(|e| FreezeRefused::Unknown(e.to_string()))?
+                    {
+                        return Ok(Frozen::new(frozen));
+                    }
+                }
+            }
+            // Whatever kept it from ending says so when it changes.
+            tokio::select! {
+                () = ctx.cancelled() => {}
+                _ = events.changed() => {}
+            }
+        }
+    }
+
+    /// None if `next` does not have the newest state, or no longer.
+    async fn try_freeze(
+        &self,
+        open: &Open<D, C>,
+        next: &str,
+    ) -> Result<Option<attnsync_store::Frozen>, FolderError> {
+        let has = self.lock_peers().get(next).and_then(|peer| {
+            let Some(Status::Idle { at }) = *peer.status.borrow() else {
+                return None;
+            };
+            Some((at, peer.hidden.clone()?))
+        });
+        let Some((at, hidden)) = has else {
+            return Ok(None);
+        };
+        open.reach(at).await?;
+        let view = open.view();
+        if view.meta.counter != at {
+            return Ok(None);
+        }
+        let agreed: Vec<_> = both_sync(&view, open, self.ignores(), &hidden).collect();
+        let proof = Proof {
+            digest: digest(agreed.iter().copied()),
+            ignores: self.ignores_for_peer(open),
+        };
+        let agreed = agreed.into_iter().map(|(path, kind)| {
+            Ok(AgreedRow {
+                path: nfc_path(path)?,
+                kind: entry_kind(kind),
+            })
+        });
+        let agreed = agreed.collect::<Result<_, String>>();
+        let agreed = agreed.map_err(StoreError::InvalidArgument)?;
+        open.folder.freeze(at, agreed, proof.to_bytes()).await
     }
 
     /// Waits until `path` is as wanted, or says why it will not be.

@@ -7,6 +7,7 @@
 //! the target still runs as a home, without a connection, until it gives the home back.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
@@ -44,6 +45,8 @@ pub enum Turn {
     /// Nobody will roll it back any more.
     Done,
     RollBack,
+    /// The first half of it: the target gives the home back, and the old home waits.
+    BeginRollBack,
     /// The old home resumes, and the target does not know it.
     ResumeAlone,
     /// The target knows it now.
@@ -60,12 +63,14 @@ enum At<F> {
     Freezing {
         ctx: CancellationToken,
         /// What the engine answered. None while it has not, or nobody has asked it.
-        answer: Arc<Mutex<Option<Option<F>>>>,
+        answer: Arc<Mutex<Option<io::Result<Option<F>>>>>,
         asked: bool,
     },
     Frozen(F),
     /// Also who has met the target as the home.
     TakenOver(BTreeSet<MachineId>),
+    /// Nobody is the home. Also who had met the target.
+    GivenBack(BTreeSet<MachineId>),
     Alone,
 }
 
@@ -73,9 +78,9 @@ impl<S: System> Sim<'_, S> {
     /// Whether attn keeps the folder of machine `m` closed.
     pub(super) fn stays_closed(&self, m: MachineId) -> bool {
         self.moving.as_ref().is_some_and(|mv| {
-            let is_frozen = matches!(mv.at, At::Frozen(_));
-            m == mv.from && (is_frozen || matches!(mv.at, At::TakenOver(_)))
-                || m == mv.to && is_frozen
+            let has_no_home = matches!(mv.at, At::Frozen(_) | At::GivenBack(_));
+            m == mv.from && (has_no_home || matches!(mv.at, At::TakenOver(_)))
+                || m == mv.to && has_no_home
         })
     }
 
@@ -89,14 +94,6 @@ impl<S: System> Sim<'_, S> {
     pub(super) fn moving_to(&self) -> Option<MachineId> {
         let mv = self.moving.as_ref()?;
         matches!(mv.at, At::Freezing { .. } | At::Frozen(_)).then_some(mv.to)
-    }
-
-    /// Whether the home has frozen for `m`, which has not become the home yet. A backup of `m`
-    /// that was made while it still fetched what the home froze at must not come back now:
-    /// its table names that state and its folder lacks files of it. That is a known limit.
-    pub(super) fn is_frozen_for(&self, m: MachineId) -> bool {
-        let moving = self.moving.as_ref();
-        moving.is_some_and(|mv| mv.to == m && matches!(mv.at, At::Frozen(_)))
     }
 
     /// The home serves outpost `o` from now on.
@@ -147,8 +144,10 @@ impl<S: System> Sim<'_, S> {
         let (from, heard) = (*from, answer.lock().expect("an answer").take());
         match heard {
             None => {}
-            Some(None) => *asked = false,
-            Some(Some(frozen)) => {
+            Some(Ok(None)) => *asked = false,
+            // Before it starts again, its table is asked.
+            Some(Err(_)) => self.stop_machine(from).await,
+            Some(Ok(Some(frozen))) => {
                 self.stop_machine(from).await;
                 self.freezes(frozen);
             }
@@ -296,6 +295,13 @@ impl<S: System> Sim<'_, S> {
         match turn {
             Turn::GiveUp => self.wait_for_freeze(true).await,
             Turn::TakeOver => self.wait_for_freeze(false).await,
+            // What it does until it has stopped, it does as a home.
+            Turn::GiveBack => {
+                let cut_off = (0..self.slots.len()).find(|m| self.is_cut_off(*m));
+                if let Some(m) = cut_off {
+                    self.stop_machine(m).await;
+                }
+            }
             _ => {}
         }
         let Some(mv) = self.moving.take() else {
@@ -342,7 +348,13 @@ impl<S: System> Sim<'_, S> {
                 None
             }
             (Turn::Done, At::TakenOver(_)) => None,
-            (Turn::RollBack, At::TakenOver(met)) => {
+            (Turn::BeginRollBack, At::TakenOver(met)) => {
+                self.give_back(to).await;
+                let at = At::GivenBack(met);
+                Some(Move { from, to, at })
+            }
+            // To give it back again changes nothing.
+            (Turn::RollBack, At::TakenOver(met) | At::GivenBack(met)) => {
                 self.give_back(to).await;
                 self.forget_the_target(to, met);
                 self.resume(from).await;
@@ -402,6 +414,7 @@ impl<S: System> Sim<'_, S> {
             At::Freezing { .. } => Turn::GiveUp,
             At::Frozen(_) => Turn::TakeOver,
             At::TakenOver(_) => Turn::Done,
+            At::GivenBack(_) => Turn::RollBack,
             At::Alone => Turn::GiveBack,
         })
     }
@@ -414,8 +427,15 @@ impl<S: System> Sim<'_, S> {
             Some(At::Frozen(_)) if self.rng.chance(80) => Turn::TakeOver,
             Some(At::Frozen(_)) => Turn::RollBack,
             Some(At::TakenOver(_)) => {
-                [Turn::Done, Turn::RollBack, Turn::ResumeAlone][self.rng.index(3)]
+                let turns = [
+                    Turn::Done,
+                    Turn::RollBack,
+                    Turn::BeginRollBack,
+                    Turn::ResumeAlone,
+                ];
+                turns[self.rng.index(turns.len())]
             }
+            Some(At::GivenBack(_)) => Turn::RollBack,
             Some(At::Alone) => Turn::GiveBack,
         };
         self.note(format!("{turn:?}"));

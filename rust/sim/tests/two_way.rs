@@ -373,6 +373,7 @@ fn catches_trust_in_a_term_past_its_end() {
     let back = [Step::Silence(2), Step::Wait(1_000)];
     let script = [&script[..], &MOVED, &back].concat();
     let out = caught_by::<TRUSTS_A_WHOLE_TERM>(&script, Kind::Lost);
+    assert_eq!(out.stats.past_the_end, 1);
     assert_eq!(times_there(&out, edit), 1);
 }
 

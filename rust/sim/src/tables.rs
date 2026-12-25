@@ -25,6 +25,8 @@ pub struct Tables {
     pub originals: BTreeMap<String, String>,
     /// What an outpost and the home agreed on.
     pub agreed: BTreeMap<String, Kind>,
+    /// The home's term and counter that this is from.
+    pub agreed_at: (String, u64),
     /// How many offers an outpost has noted.
     pub offers: usize,
 }
@@ -92,6 +94,7 @@ impl History {
             rows,
             originals,
             agreed,
+            agreed_at: _,
             offers,
         } = tables;
         for (path, kind) in agreed {

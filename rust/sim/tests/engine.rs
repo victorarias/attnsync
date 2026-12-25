@@ -1,6 +1,7 @@
 //! The engine on three simulated machines: people write on all of them, connections
 //! break and go silent, machines crash and sleep, and disks fail.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +62,13 @@ fn there(made: io::Result<()>) -> io::Result<()> {
 impl System for Real {
     type Node = Node;
     type Frozen = Frozen;
+
+    fn follows(frozen: &Frozen) -> BTreeMap<String, u64> {
+        // The first thing in what goes to the next home.
+        let bytes = frozen.to_bytes();
+        let follows = postcard::take_from_bytes::<Vec<(String, u64)>>(&bytes);
+        follows.expect("a chain").0.into_iter().collect()
+    }
 
     async fn start(m: Machine) -> io::Result<Node> {
         there(m.disk.make_dir(Path::new(DATA)).await)?;
@@ -202,6 +210,7 @@ impl System for Real {
                 .into_iter()
                 .map(|r| (r.path.to_string(), kind(r.kind))))
             .collect(),
+            agreed_at: (meta.agreed_term, meta.agreed_counter),
             offers,
         };
         store.close().await.expect("the table closes");
@@ -334,6 +343,8 @@ fn the_home_moves_and_nothing_is_lost() {
         ("refused ones", did.refused_takeovers),
         ("rollbacks", did.rollbacks),
         ("homes that resumed alone", did.alone),
+        ("chains of moves", did.chains),
+        ("rollbacks after an outpost met the target", did.met_target),
         ("homes from a backup", did.homes_restored),
     ] {
         assert!(times > 0, "no {what} in {did:?}");
@@ -384,6 +395,32 @@ fn a_move_sends_no_file_again() {
     println!("{stays} bytes without a move, {moves} with two");
     assert!(stays > 2 * size as u64);
     assert!(moves < stays + size as u64 / 2);
+}
+
+/// Outpost 2 agrees with the home on an edit, and then the home gets a backup from before it and
+/// moves. The list of outpost 2 is from the home's last term, but past the end that the next home
+/// knows. So it is not trusted, and the edit stays. Random runs get there once in some 800.
+#[test]
+fn a_list_past_the_end_of_a_term_is_not_trusted() {
+    let edit = "agreed after the backup";
+    let script = [
+        Step::Table(HOME, Table::Saved),
+        Step::Silence(1),
+        write(2, "a", edit),
+        Step::Wait(3_000),
+        Step::Silence(2),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Silence(1),
+        Step::Wait(3_000),
+    ];
+    let back = [Step::Silence(2), Step::Wait(5_000)];
+    let script = [&script[..], &MOVED, &back].concat();
+    let out = play::<Real>(1, &plan_with_home_moves(), &script);
+    assert!(!out.failed(), "{out}");
+    assert_eq!(out.stats.past_the_end, 1);
+    let is_edit =
+        |item: &Item| matches!(item, Item::File { content, .. } if content == edit.as_bytes());
+    assert!(out.home.values().any(is_edit), "{:?}", out.home);
 }
 
 /// A machine is the home again, and freezes again. What it had agreed on when it was an

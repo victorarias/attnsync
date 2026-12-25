@@ -148,6 +148,12 @@ pub trait System: 'static {
     /// What a home that has ended its role hands to the next one.
     type Frozen: Clone + Send + 'static;
 
+    /// The terms that the next home follows, and the counter at the end of each.
+    fn follows(frozen: &Self::Frozen) -> BTreeMap<String, u64> {
+        let _ = frozen;
+        BTreeMap::new()
+    }
+
     /// Waits until `target` is in sync, and ends the home's role at that state. None once
     /// `ctx` is cancelled, or if it does not wait for what is missing: then nothing has
     /// changed. After an error [`System::frozen`] has the answer, if there is one.
@@ -426,6 +432,13 @@ pub struct Stats {
     /// for the target.
     pub rollbacks: u64,
     pub alone: u64,
+    /// Homes that moved on after they had moved before, with no rollback between.
+    pub chains: u64,
+    /// Rollbacks after an outpost had met the target as the home.
+    pub met_target: u64,
+    /// Outposts that met a new home with a list that is past the end of a term in its chain. At
+    /// least: a table with a commit that is not synced yet is not read.
+    pub past_the_end: u64,
     pub connections: u64,
     /// Over all of them, by both sides.
     pub bytes_sent: u64,
@@ -457,6 +470,9 @@ impl std::ops::AddAssign for Stats {
         self.refused_takeovers += o.refused_takeovers;
         self.rollbacks += o.rollbacks;
         self.alone += o.alone;
+        self.chains += o.chains;
+        self.met_target += o.met_target;
+        self.past_the_end += o.past_the_end;
         self.connections += o.connections;
         self.bytes_sent += o.bytes_sent;
         self.cuts += o.cuts;
@@ -637,6 +653,11 @@ struct Sim<'p, S: System> {
     had_before_move: BTreeSet<Value>,
     /// In which step that was.
     froze_at: usize,
+    /// How often the home has moved since the last rollback. What it has followed since, and
+    /// who has not met it yet.
+    moves_in_a_row: usize,
+    follows: BTreeMap<String, u64>,
+    not_met: BTreeSet<MachineId>,
     /// What can still arrive at each outpost that a target has served before a rollback.
     sent_by_target: BTreeMap<MachineId, Sent>,
     /// One of them was the home.
@@ -719,6 +740,9 @@ impl<'p, S: System> Sim<'p, S> {
             gave_back: BTreeMap::new(),
             had_before_move: BTreeSet::new(),
             froze_at: 0,
+            moves_in_a_row: 0,
+            follows: BTreeMap::new(),
+            not_met: BTreeSet::new(),
             sent_by_target: BTreeMap::new(),
             home_forgot: false,
             died: vec![None; slots.len()],

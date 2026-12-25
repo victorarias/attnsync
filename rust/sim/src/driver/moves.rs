@@ -116,6 +116,13 @@ impl<S: System> Sim<'_, S> {
         {
             met.insert(o);
         }
+        if self.not_met.remove(&o)
+            && let Some(tables) = self.read_tables(o)
+        {
+            let (term, counter) = tables.agreed_at;
+            let is_past = self.follows.get(&term).is_some_and(|end| counter > *end);
+            self.stats.past_the_end += u64::from(is_past);
+        }
     }
 
     pub(super) fn ask_to_freeze(&mut self) {
@@ -299,6 +306,9 @@ impl<S: System> Sim<'_, S> {
         // Nothing reached the closed folder of the old home. What a person replaced there was
         // there before the move.
         came.retain(|v| self.ledger.replaced_by(v).is_none_or(|(_, by)| by != from));
+        self.moves_in_a_row = 0;
+        self.not_met.clear();
+        self.stats.met_target += u64::from(!met.is_empty());
         self.gave_back.insert(to, came);
         self.forgot = Some(now());
         self.excuse_what_is_forgotten(None);
@@ -349,8 +359,13 @@ impl<S: System> Sim<'_, S> {
             (Turn::TakeOver, At::Frozen(frozen)) => {
                 // Its folder is closed already, if it was not started again since.
                 self.stop_machine(to).await;
+                let follows = S::follows(&frozen);
                 if self.change_role(to, NewRole::TakeOver(frozen)).await {
                     self.stats.takeovers += 1;
+                    self.follows = follows;
+                    self.not_met = (0..self.slots.len()).filter(|m| *m != to).collect();
+                    self.moves_in_a_row += 1;
+                    self.stats.chains += u64::from(self.moves_in_a_row > 1);
                     // People may have edited either folder since the freeze.
                     let has = values(self.changes.tree(to));
                     self.had_before_move.retain(|v| has.contains(v));

@@ -147,6 +147,10 @@ impl<const BUG: u8> System for Small<BUG> {
 
     type Frozen = Frozen;
 
+    fn follows(frozen: &Frozen) -> BTreeMap<String, u64> {
+        frozen.follows.clone()
+    }
+
     fn freeze(
         node: &Arc<Node>,
         target: MachineId,
@@ -182,6 +186,7 @@ impl<const BUG: u8> System for Small<BUG> {
             rows: files.map(text).collect(),
             originals: BTreeMap::new(),
             agreed: table.agreed.entries().into_iter().map(text).collect(),
+            agreed_at: table.agreed_at.unwrap_or_default(),
             offers: table.offers.len(),
             term: table.term,
         }

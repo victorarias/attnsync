@@ -1,0 +1,7 @@
+{
+  "kind": "correction",
+  "state": "info",
+  "title": "Correction to the note: 10,000 terms are kept, not 8,192",
+  "at": "2026-12-25T02:27:31.837Z",
+  "detail": "The landing note says that the home keeps the last 8,192 terms. It keeps the last 10,000 (`FOLLOWS_KEPT` in `rust/store/src/store.rs`). Only the note is wrong, not the code.\n\nA folder that keeps failing opens at most five times in 91 seconds, about 4,750 times a day, so it fills that list in about 50 hours. The comment in the code says 75 seconds and 41 hours, and is corrected with the next landing.\n"
+}

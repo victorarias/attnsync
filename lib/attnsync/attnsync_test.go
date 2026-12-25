@@ -19,7 +19,6 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/victorarias/attnsync/lib/attnsync"
 	"github.com/victorarias/attnsync/lib/config"
@@ -225,6 +224,8 @@ func TestConfigureAfterShutdown(t *testing.T) {
 	}
 }
 
+// TestCancelBeforeProtocolPromotion checks that both sides end after a cancel.
+// TestCloseBeforeStart in lib/protocol checks that the close itself does not wait.
 func TestCancelBeforeProtocolPromotion(t *testing.T) {
 	aID, bID := protocol.NewDeviceID([]byte("a")), protocol.NewDeviceID([]byte("b"))
 	aCfg, _ := configuration(t, aID, bID)
@@ -239,13 +240,9 @@ func TestCancelBeforeProtocolPromotion(t *testing.T) {
 	go func() { ended <- a.ServeConn(ctx, left, bID) }()
 	go func() { ended <- b.ServeConn(ctx, right, aID) }()
 	<-sub.C()
-	at := time.Now()
 	cancel()
 	<-ended
 	<-ended
-	if elapsed := time.Since(at); elapsed >= 100*time.Millisecond {
-		t.Fatalf("cancel before protocol promotion took %v, want <100ms", elapsed)
-	}
 }
 
 func TestSnapshotDistinguishesAnEmptyScanFromAnUnknownFolderAndKeepsErrorsCurrent(t *testing.T) {

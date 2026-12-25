@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	lz4 "github.com/pierrec/lz4/v4"
@@ -229,6 +230,22 @@ func TestClusterConfigFirst(t *testing.T) {
 	if err := m.closedError(); err != errManual {
 		t.Fatal("Connection should be closed")
 	}
+}
+
+// TestCloseBeforeStart checks that a connection that was never started closes
+// at once: nobody would send its close message, so Close may not wait for it.
+// The clock is fake, so any wait at all fails the test.
+func TestCloseBeforeStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rw := testutil.NewBlockingRW()
+		c := NewConnection(c0ID, rw, rw, testutil.NoopCloser{}, newTestModel(), new(mockedConnectionInfo), CompressionAlways, testKeyGen)
+		at := time.Now()
+		c.Close(errManual)
+		<-c.Closed()
+		if waited := time.Since(at); waited != 0 {
+			t.Fatalf("Close waited %v for a connection that was not started", waited)
+		}
+	})
 }
 
 // TestCloseTimeout checks that calling Close times out and proceeds, if sending

@@ -380,6 +380,7 @@ fn config(role: RoleSpec) -> (EngineConfig, FolderSpec) {
         marker: ".attn/marker".into(),
         ignores: Vec::new(),
         role,
+        go: None,
     };
     (cfg, folder)
 }

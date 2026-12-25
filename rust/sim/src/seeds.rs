@@ -121,8 +121,8 @@ pub fn check<S: System>(corpus: &str, plan: &Plan, fixed: u64) -> Stats {
     check_all::<S>(corpus, plan, seeds(fixed))
 }
 
-/// [`check`] with these seeds. Prints how many there were and what they did: a test whose runs take long
-/// may take only some of the seeds that somebody asked for.
+/// [`check`] with these seeds. Prints how many there were and what they did: a test whose runs
+/// take long may take only some of the seeds that somebody asked for.
 pub fn check_all<S: System>(
     corpus: &str,
     plan: &Plan,

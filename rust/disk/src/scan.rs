@@ -128,6 +128,8 @@ pub struct ScanReport {
     /// existing DB row, if any, was preserved; callers should rescan before
     /// reporting "in sync").
     pub unstable_paths: Vec<NfcPath>,
+    /// Those of them for which the table has no row.
+    pub without_row: Vec<NfcPath>,
     /// Rows whose entry is gone and that are not in [`ScanOptions::deletes`].
     pub missing: Vec<NfcPath>,
     /// Rows the table did not have before.
@@ -268,6 +270,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
             unstable_paths: Vec::new(),
+            without_row: Vec::new(),
             missing: Vec::new(),
             added: Vec::new(),
             changed: Vec::new(),
@@ -454,6 +457,7 @@ struct ScanAcc {
     name_errors: Vec<NameError>,
     unreadable_paths: Vec<NfcPath>,
     unstable_paths: Vec<NfcPath>,
+    without_row: Vec<NfcPath>,
 }
 
 impl ScanAcc {
@@ -470,6 +474,7 @@ impl ScanAcc {
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
             unstable_paths: Vec::new(),
+            without_row: Vec::new(),
         }
     }
 
@@ -869,6 +874,9 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                     // file being actively written, and report it so callers
                     // know to rescan before claiming "in sync".
                     acc.unstable_paths.push(rel_nfc.clone());
+                    if !acc.existing.contains_key(rel_nfc) {
+                        acc.without_row.push(rel_nfc.clone());
+                    }
                 }
             }
         }
@@ -1190,6 +1198,7 @@ async fn commit_scan<D: Disk>(
             name_errors: acc.name_errors,
             unreadable_paths: acc.unreadable_paths,
             unstable_paths: acc.unstable_paths,
+            without_row: acc.without_row,
             missing,
             added,
             changed,
@@ -1227,6 +1236,7 @@ async fn commit_scan<D: Disk>(
         name_errors: acc.name_errors,
         unreadable_paths: acc.unreadable_paths,
         unstable_paths: acc.unstable_paths,
+        without_row: acc.without_row,
         missing,
         added,
         changed,

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+attnsync-changeover.workspace = true
 attnsync-clock.workspace = true
 attnsync-disk.workspace = true
 attnsync-kernel.workspace = true

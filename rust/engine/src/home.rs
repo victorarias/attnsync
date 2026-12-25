@@ -18,10 +18,11 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::watch;
 
+use crate::GoEra;
 use crate::audit::{AUDIT_EVERY, digest};
 use crate::conn::{Conn, End, Mailbox, Said};
 use crate::convert::{entry_kind, nfc_path};
-use crate::folder::Folder;
+use crate::folder::{Folder, has_every_row};
 use crate::ignores::PeerIgnores;
 use crate::open::{Open, View};
 use crate::transfer::{Gets, NotFetched, fetch};
@@ -145,7 +146,12 @@ pub async fn serve<D: Disk, C: Clock>(
         inbox,
         sent: watch::Sender::new(None),
     };
+    // A table that began after the Go era never had a row for what it could not read, and the
+    // outpost would take that for deleted. With any other term, a file that cannot be read
+    // keeps the row that it had.
+    let misses_some = !has_every_row(&open.folder.status().borrow());
     let trusted = match hello.agreed {
+        Some((term, _)) if GoEra::is_term(&term.0) && misses_some => false,
         Some((term, at)) => match open.folder.trusts(term.0, at).await {
             Ok(trusted) => trusted,
             Err(why) => return End::Folder(why.to_string()),

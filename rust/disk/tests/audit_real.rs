@@ -138,6 +138,7 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("here").unwrap(),
             role: Role::Home,
+            after: None,
             random: Random::system(),
         },
         &tracker,

@@ -1,125 +1,16 @@
 //! Several folders on one connection between two simulated machines.
 
-use std::path::{Path, PathBuf};
+mod machines;
+
+use std::path::Path;
 use std::time::Duration;
 
 use attnsync_clock::Clock;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, TIMING};
-use attnsync_kernel::MachineTag;
-use attnsync_link::Ended;
-use attnsync_sim::{Item, MemDisk, Rng, SimClock, Storage, StorageConfig, block_on, connect};
+use attnsync_engine::SyncState;
+use attnsync_sim::{Item, block_on};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
-struct Machine {
-    name: &'static str,
-    storage: Storage,
-    clock: SimClock,
-    engine: Engine<MemDisk, SimClock>,
-    tracker: TaskTracker,
-    ctx: CancellationToken,
-}
-
-impl Machine {
-    /// Has a folder for each of `folders`: its name, and its home.
-    fn start(name: &'static str, seed: u64, folders: &[(&str, &str)]) -> Self {
-        let storage = Storage::new(&StorageConfig::default(), seed);
-        for dir in ["/data", "/trash"] {
-            storage.user_mkdir(Path::new(dir)).unwrap();
-        }
-        let spec = |&(id, home): &(&str, &str)| {
-            let root = Path::new("/").join(id);
-            storage.user_mkdir(&root.join(".attn")).unwrap();
-            let marker = Path::new(".attn/marker");
-            storage.user_write(&root.join(marker), b"", false).unwrap();
-            FolderSpec {
-                id: id.into(),
-                root,
-                marker: marker.into(),
-                ignores: Vec::new(),
-                role: if home == name {
-                    RoleSpec::Home
-                } else {
-                    RoleSpec::OutpostOf(home.into())
-                },
-            }
-        };
-        let specs = folders.iter().map(spec).collect();
-        let cfg = EngineConfig {
-            data_dir: "/data".into(),
-            trash_dir: "/trash".into(),
-            machine: MachineTag::parse(name).unwrap(),
-            random: Rng::new(seed).into_random(),
-        };
-        let (tracker, ctx) = (TaskTracker::new(), CancellationToken::new());
-        let clock = storage.clock();
-        let disk = storage.disk();
-        let engine = Engine::open(&cfg, specs, &disk, clock.clone(), &tracker, &ctx);
-        Self {
-            name,
-            storage,
-            clock,
-            engine,
-            tracker,
-            ctx,
-        }
-    }
-
-    fn write(&self, path: &str, content: &[u8]) {
-        let path = Path::new("/").join(path);
-        self.storage.user_write(&path, content, false).unwrap();
-    }
-
-    fn holds(&self, path: &str, content: &[u8]) -> bool {
-        let path = PathBuf::from("/").join(path);
-        let (dir, name) = (path.parent().unwrap(), path.file_name().unwrap());
-        let tree = self.storage.tree(dir, &[]);
-        let there = tree.get(name.to_str().unwrap());
-        matches!(there, Some(Item::File { content: c, .. }) if c == content)
-    }
-
-    fn is_in_sync(&self, folder: &str, peer: &Self) -> bool {
-        let state = self.engine.status(folder, peer.name);
-        state.is_some_and(|s| s.state == SyncState::InSync)
-    }
-
-    /// In simulated time, so a slow computer changes nothing.
-    async fn until(&self, what: &str, is_so: impl Fn() -> bool) {
-        let deadline = self.clock.instant() + 2 * TIMING.deadline;
-        while !is_so() {
-            assert!(self.clock.instant() < deadline, "not in time: {what}");
-            self.pause(10).await;
-        }
-    }
-
-    async fn pause(&self, ms: u64) {
-        let until = self.clock.instant() + Duration::from_millis(ms);
-        self.clock.sleep_until(until).await;
-    }
-}
-
-/// Nothing in these tests ends a connection.
-fn join(a: &Machine, b: &Machine) {
-    let (to_b, to_a, _) = connect(1 << 16, 1, &a.storage.life(), &b.storage.life());
-    for (machine, peer, link) in [(a, b.name, to_b), (b, a.name, to_a)] {
-        let (engine, ctx) = (machine.engine.clone(), machine.ctx.clone());
-        machine.tracker.spawn(async move {
-            let ended = engine.serve(peer, link, &ctx).await;
-            let is_stopped = ctx.is_cancelled();
-            assert!(is_stopped && !matches!(ended, Ended::Invalid(_)), "{ended}");
-        });
-    }
-}
-
-async fn stop(machines: [Machine; 2]) {
-    for machine in &machines {
-        machine.ctx.cancel();
-    }
-    for machine in &machines {
-        machine.tracker.close();
-        machine.tracker.wait().await;
-    }
-}
+use machines::{Machine, join, stop};
 
 #[test]
 fn each_of_two_machines_can_be_the_home_of_a_folder() {
@@ -174,6 +65,37 @@ fn a_folder_that_stops_leaves_the_others_alone() {
             stop([h, o]).await;
         });
     }
+}
+
+/// The home has lost its table, and its next first scan cannot read a file. The new table has
+/// no row for it, which says nothing to an outpost that had agreed on the file.
+#[test]
+fn a_home_without_its_table_deletes_nothing_that_it_cannot_read() {
+    block_on(1, async {
+        let folders = [("n", "h")];
+        let o = Machine::start("o", 2, &folders);
+        let h = Machine::start("h", 1, &folders);
+        h.write("n/note", b"on both");
+        join(&h, &o);
+        h.until("both are in sync", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h) && o.holds("n/note", b"on both")
+        })
+        .await;
+        let (at_home, at_outpost) = (h.storage.clone(), o.storage.clone());
+        stop([h, o]).await;
+        for file in at_home.tree(Path::new("/data"), &[]).keys() {
+            at_home.user_remove(&Path::new("/data").join(file)).unwrap();
+        }
+        at_home.user_set_mode(Path::new("/n/note"), 0).unwrap();
+        let h = Machine::start_on(at_home, "h", 3, &folders, None);
+        let o = Machine::start_on(at_outpost, "o", 4, &folders, None);
+        join(&h, &o);
+        o.pause(10_000).await;
+        assert!(o.holds("n/note", b"on both"));
+        let errors = h.engine.status("n", "o").unwrap().errors;
+        assert!(errors.iter().any(|e| e.what == "it cannot be read"));
+        stop([h, o]).await;
+    });
 }
 
 /// A program at the home writes to one file all the time. Two people edit another one.

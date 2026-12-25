@@ -1392,7 +1392,9 @@ impl Store {
     ///
     /// Intents may be open. Those of a home name no term, and what their recovery changes
     /// belongs to the new one.
-    pub async fn begin_term(&self, new: String) -> Result<(), StoreError> {
+    ///
+    /// `after` is the term of the engine before this one, for a home that never had a term.
+    pub async fn begin_term(&self, new: String, after: Option<String>) -> Result<(), StoreError> {
         self.check_ready()?;
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
@@ -1402,6 +1404,12 @@ impl Store {
                     return Err(StoreError::InvalidArgument(why));
                 }
                 end_term(tx)?;
+                tx.execute(
+                    "INSERT INTO follows (term, end_counter)
+                     SELECT ?1, 0 WHERE ?1 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM follows)",
+                    [after],
+                )
+                .map_err(map_sqlite_err)?;
                 tx.execute("UPDATE meta SET term = ?1 WHERE id = 1", [new])
                     .map_err(map_sqlite_err)?;
                 Ok(())
@@ -1427,6 +1435,29 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(map_sqlite_err)
+        })
+        .await
+    }
+
+    /// Notes what this outpost and the home had agreed on before this engine. Refused once
+    /// there is an agreed list.
+    pub async fn begin_agreed(&self, term: String, rows: Vec<AgreedRow>) -> Result<(), StoreError> {
+        self.check_ready()?;
+        self.exec(true, move |conn, stop, rb| {
+            with_write_tx(conn, stop, rb, |tx| {
+                let meta = read_meta(tx)?;
+                if meta.role != Role::Outpost || !meta.agreed_term.is_empty() || term.is_empty() {
+                    let why = format!("an agreed list {term:?} after {:?}", meta.agreed_term);
+                    return Err(StoreError::InvalidArgument(why));
+                }
+                write_agreed(tx, stop, &rows, &[])?;
+                tx.execute(
+                    "UPDATE meta SET agreed_term = ?1, agreed_counter = 0 WHERE id = 1",
+                    [term],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
         })
         .await
     }
@@ -2435,7 +2466,7 @@ fn map_rename_err(err: rusqlite::Error) -> StoreError {
     map_sqlite_err(err)
 }
 
-fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
+pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     if let rusqlite::Error::SqliteFailure(ffi_err, ref msg) = err {
         match ffi_err.code {
             ErrorCode::OperationInterrupted => return StoreError::Cancelled,

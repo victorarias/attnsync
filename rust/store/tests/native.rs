@@ -10,10 +10,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use attnsync_store::{
     AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, DbBackend, EntryKind, Hash,
     IntentCompletion, IntentOp, NewIntent, NfcPath, NotedOffer, OfferedChange, PathRow, Role,
-    Store, StoreError, Written,
+    Store, StoreError, Written, read_copy,
 };
+use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Canonicalizes `TempDir` once (matching `Disk::resolve_root`) so macOS's
 /// `/var -> /private/var` symlink never trips `SQLITE_OPEN_NOFOLLOW`.
@@ -96,7 +98,7 @@ async fn populate_fixture(db_path: &Path) {
         .expect("open fixture store");
     store.set_folder_id("folder-one").await.unwrap();
 
-    store.begin_term("term-zero".into()).await.unwrap();
+    store.begin_term("term-zero".into(), None).await.unwrap();
 
     let pre_1970 = UNIX_EPOCH - Duration::new(0, 500_000_000);
     let post_2025 = UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_789);
@@ -155,7 +157,7 @@ async fn populate_fixture(db_path: &Path) {
         .await
         .unwrap();
     assert_eq!(c, 1);
-    store.begin_term("term-alpha".into()).await.unwrap();
+    store.begin_term("term-alpha".into(), None).await.unwrap();
 
     store
         .switch_agreed_term("term-alpha".into(), 0, AgreedTermMode::DiscardRows)
@@ -1885,6 +1887,106 @@ async fn a_long_wal_is_whole_after_the_next_open() {
     store.close().await.unwrap();
 }
 
+/// The first term of a home can come after one of another engine. That one ends where it
+/// begins, and nobody can put it into a chain later.
+#[tokio::test]
+async fn a_home_can_begin_after_another_engine() {
+    let (_tmp, root) = temp_root();
+    let db = root.join("home.db");
+    let open = || Store::open(&db, DbBackend::Native, Role::Home, CancellationToken::new());
+    let store = open().await.unwrap();
+    let after = |term: &str| Some(term.to_owned());
+    store.begin_term("one".into(), after("go")).await.unwrap();
+    store.close().await.unwrap();
+
+    let store = open().await.unwrap();
+    store.begin_term("two".into(), after("late")).await.unwrap();
+    for (term, counter, is_past) in [("go", 0, true), ("go", 1, false), ("late", 0, false)] {
+        let trusted = store.trusts(term, counter).await.unwrap();
+        assert_eq!(trusted, is_past, "({term:?}, {counter})");
+    }
+    let frozen = store
+        .freeze(0, Vec::new(), Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        frozen.follows[0],
+        ("go".to_owned(), 0),
+        "the next home knows it"
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_outpost_can_begin_with_what_another_engine_knew() {
+    let (_tmp, root) = temp_root();
+    let open = |name: &str, role| {
+        let db = root.join(name);
+        async move { Store::open(&db, DbBackend::Native, role, CancellationToken::new()).await }
+    };
+    let row = |name: &str| AgreedRow {
+        path: NfcPath::parse(name).unwrap(),
+        kind: EntryKind::Folder,
+    };
+    let is_refused = |done| matches!(done, Err(StoreError::InvalidArgument(_)));
+
+    let store = open("outpost.db", Role::Outpost).await.unwrap();
+    assert!(is_refused(
+        store.begin_agreed(String::new(), vec![row("a")]).await
+    ));
+    store
+        .begin_agreed("go".into(), vec![row("a"), row("b")])
+        .await
+        .unwrap();
+    assert!(is_refused(
+        store.begin_agreed("go".into(), vec![row("c")]).await
+    ));
+    store.close().await.unwrap();
+
+    let store = open("outpost.db", Role::Outpost).await.unwrap();
+    let meta = store.meta().await.unwrap();
+    assert_eq!((&meta.agreed_term[..], meta.agreed_counter), ("go", 0));
+    assert_eq!(store.list_agreed().await.unwrap(), [row("a"), row("b")]);
+    store.close().await.unwrap();
+
+    let home = open("home.db", Role::Home).await.unwrap();
+    assert!(is_refused(
+        home.begin_agreed("go".into(), vec![row("a")]).await
+    ));
+    home.close().await.unwrap();
+}
+
+/// What is only in the `-wal` is read too, and a damaged page is an error although no query
+/// comes near it.
+#[tokio::test]
+async fn a_copy_of_another_database_is_read_and_checked() {
+    let (_tmp, root) = temp_root();
+    let (db, copy) = (root.join("other.db"), root.join("copy.db"));
+    let writer = Connection::open(&db).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let tables = "CREATE TABLE a (x); INSERT INTO a VALUES (7);
+                  CREATE TABLE b (x); INSERT INTO b VALUES (zeroblob(9000));";
+    writer.execute_batch(tables).unwrap();
+    std::fs::copy(&db, &copy).unwrap();
+    std::fs::copy(root.join("other.db-wal"), root.join("copy.db-wal")).unwrap();
+    let tracker = TaskTracker::new();
+    let look = || {
+        let read = |db: &Connection| db.query_row("SELECT x FROM a", [], |r| r.get::<_, i64>(0));
+        let cancel = CancellationToken::new();
+        read_copy(&copy, DbBackend::Native, &tracker, cancel, read)
+    };
+    assert_eq!(look().await.unwrap(), 7);
+
+    let mut bytes = std::fs::read(&copy).unwrap();
+    // The first page of `b`, after the one of the schema and the one of `a`.
+    bytes[2 * 4096..3 * 4096].fill(0xff);
+    std::fs::write(&copy, bytes).unwrap();
+    look().await.unwrap_err();
+    tracker.close();
+    tracker.wait().await;
+}
+
 /// An outpost's list counts for a home if the home has been where it was agreed on.
 #[tokio::test]
 async fn a_home_trusts_what_is_from_its_own_past() {
@@ -1897,7 +1999,7 @@ async fn a_home_trusts_what_is_from_its_own_past() {
     let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let change = |name: &str| vec![sample_file(name, 1, false, 1, t)];
 
-    store.begin_term("one".into()).await.unwrap();
+    store.begin_term("one".into(), None).await.unwrap();
     store
         .apply_scan_batch(change("a"), vec![], true)
         .await
@@ -1906,7 +2008,7 @@ async fn a_home_trusts_what_is_from_its_own_past() {
         .apply_scan_batch(change("b"), vec![], true)
         .await
         .unwrap();
-    store.begin_term("two".into()).await.unwrap();
+    store.begin_term("two".into(), None).await.unwrap();
     store
         .apply_scan_batch(change("c"), vec![], true)
         .await
@@ -1935,7 +2037,7 @@ async fn a_home_trusts_what_is_from_its_own_past() {
     }
 
     for wrong in ["", "two"] {
-        let refused = store.begin_term(wrong.into()).await.unwrap_err();
+        let refused = store.begin_term(wrong.into(), None).await.unwrap_err();
         assert!(
             matches!(refused, StoreError::InvalidArgument(_)),
             "{refused}"
@@ -1944,7 +2046,7 @@ async fn a_home_trusts_what_is_from_its_own_past() {
     store.close().await.unwrap();
 
     let outpost = open("outpost.db", Role::Outpost).await.unwrap();
-    let refused = outpost.begin_term("three".into()).await.unwrap_err();
+    let refused = outpost.begin_term("three".into(), None).await.unwrap_err();
     assert!(
         matches!(refused, StoreError::InvalidArgument(_)),
         "{refused}"
@@ -1973,7 +2075,7 @@ async fn a_role_changes_only_from_the_one_before_it() {
     // Somebody edited after the next home had said that it has everything.
     let home = open("home.db", Role::Home).await.unwrap();
     for term in ["zero", "one"] {
-        home.begin_term(term.into()).await.unwrap();
+        home.begin_term(term.into(), None).await.unwrap();
     }
     for name in ["a", "b"] {
         let changed = home.apply_scan_batch(vec![file(name)], vec![], true).await;
@@ -2042,7 +2144,7 @@ async fn a_role_changes_only_from_the_one_before_it() {
         next.take_over(frozen.clone()).await.unwrap();
         assert_eq!(next.meta().await.unwrap().role, Role::Home);
     }
-    next.begin_term("two".into()).await.unwrap();
+    next.begin_term("two".into(), None).await.unwrap();
     assert!(next.trusts("zero", 0).await.unwrap());
     assert!(next.trusts("one", 2).await.unwrap());
     assert!(!next.trusts("one", 3).await.unwrap());
@@ -2058,7 +2160,7 @@ async fn a_role_changes_only_from_the_one_before_it() {
     // Its folder was opened twice in that time.
     next.take_over(frozen.clone()).await.unwrap();
     for term in ["two", "three"] {
-        next.begin_term(term.into()).await.unwrap();
+        next.begin_term(term.into(), None).await.unwrap();
     }
     assert!(next.trusts("two", 0).await.unwrap());
     next.give_back().await.unwrap();

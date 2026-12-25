@@ -8,11 +8,13 @@
 //! truncate, and delete goes through the simulation's crash, torn-write, and
 //! power-loss faults.
 
+mod foreign;
 mod schema;
 mod store;
 mod types;
 mod vfs;
 
+pub use foreign::read_copy;
 pub use schema::CURRENT_SCHEMA_VERSION;
 pub use store::Store;
 pub use types::{

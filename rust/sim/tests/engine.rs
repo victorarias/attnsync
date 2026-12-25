@@ -229,6 +229,7 @@ fn config(m: &Machine) -> (EngineConfig, FolderSpec) {
             .map(|name| IgnoreRule::new(name, false))
             .collect(),
         role,
+        go: None,
     };
     (cfg, folder)
 }

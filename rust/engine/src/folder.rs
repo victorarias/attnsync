@@ -2,6 +2,7 @@
 //! what is known about it is here to be asked.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -20,6 +21,7 @@ use tokio_util::task::TaskTracker;
 use crate::audit::digest;
 use crate::conn::Seat;
 use crate::convert::{entry_kind, nfc_path, rel_path};
+use crate::go_era::{Learned, learn};
 use crate::home::both_sync;
 use crate::ignores::PeerIgnores;
 use crate::moves::{Frozen, Proof};
@@ -44,6 +46,8 @@ pub struct Folder<D: Disk, C: Clock> {
     /// By peer: since when audits find that it differs, if the last one did. It outlives the
     /// connection.
     differs: Mutex<BTreeMap<String, SystemTime>>,
+    go_scratch: PathBuf,
+    go_index_unread: Mutex<Option<String>>,
     events: watch::Sender<u64>,
     deadline: Duration,
 }
@@ -82,6 +86,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     pub fn new(
         spec: FolderSpec,
         config: FolderConfig,
+        go_scratch: PathBuf,
         disk: D,
         clock: C,
         events: watch::Sender<u64>,
@@ -98,6 +103,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             seats: Mutex::default(),
             trouble: Mutex::default(),
             differs: Mutex::default(),
+            go_scratch,
+            go_index_unread: Mutex::default(),
             events,
             deadline,
         }
@@ -283,7 +290,23 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             ctx.child_token(),
         )
         .await?;
-        Open::new(self.disk.clone(), self.clock.clone(), folder).await
+        let open = Open::new(self.disk.clone(), self.clock.clone(), folder).await?;
+        if let Some(go) = &self.spec.go
+            && let Some(index) = &go.index
+        {
+            let (term, scratch) = (go.term(), &self.go_scratch);
+            let unread = match learn(&open, index, term, scratch, tracker, ctx).await? {
+                // The first comparison is still the reason for the conflict copies that
+                // people see.
+                Learned::NotNeeded => None,
+                Learned::Yes => Some(None),
+                Learned::No(why) => Some(Some(why)),
+            };
+            if let Some(unread) = unread {
+                *self.go_index_unread.lock().expect("go index lock") = unread;
+            }
+        }
+        Ok(open)
     }
 
     /// Ends the home's role as soon as `next` has all that is here.
@@ -506,9 +529,11 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 None => {}
             }
         }
+        let unread = self.go_index_unread.lock().expect("go index lock");
         FolderState {
             state,
             errors,
+            go_index_unread: unread.clone(),
             audits,
         }
     }
@@ -603,6 +628,15 @@ pub fn self_state(status: &FolderStatus, errors: &mut Vec<Problem>) -> Option<u6
             current.then_some(*counter)
         }
     }
+}
+
+/// Whether the table has a row for all that the last scans found.
+pub fn has_every_row(status: &FolderStatus) -> bool {
+    matches!(
+        status,
+        FolderStatus::Running { name_errors, unreadable_paths, without_row, .. }
+            if name_errors.is_empty() && unreadable_paths.is_empty() && without_row.is_empty()
+    )
 }
 
 fn unnoticed(status: &FolderStatus) -> Option<AuditError> {

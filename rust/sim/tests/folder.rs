@@ -99,6 +99,7 @@ impl Machine {
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("mac").unwrap(),
             role: Role::Home,
+            after: None,
             random: self.random.clone(),
         }
     }

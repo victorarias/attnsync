@@ -117,6 +117,8 @@ pub struct FolderConfig {
     pub machine: MachineTag,
     /// The role of this machine. The folder does not open with the table of another role.
     pub role: Role,
+    /// At a home: the term of the engine before this one, see [`Store::begin_term`].
+    pub after: Option<String>,
     pub random: Random,
 }
 
@@ -132,6 +134,9 @@ pub enum FolderStatus {
         current: bool,
         name_errors: Vec<NameError>,
         unreadable_paths: Vec<NfcPath>,
+        /// Files that the table has no row for, because they changed while they were read.
+        /// The next scan reads them again.
+        without_row: Vec<NfcPath>,
         /// The watcher may miss changes. The hourly scan still finds them.
         watch_degraded: Option<String>,
         /// Why the last clean-up of the trash failed.
@@ -418,7 +423,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 // scan add is news of this opening: if the table is from a backup, others
                 // may have agreed on something else at the same counter.
                 let term = format!("{:032x}", cfg.random.next());
-                store.begin_term(term).await?;
+                store.begin_term(term, cfg.after).await?;
             }
             recover_intents(&disk, &clock, &store, &place.swap_context()).await?;
             Ok((Arc::new(place), store.meta().await?.counter))
@@ -438,6 +443,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             current: false,
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
+            without_row: Vec::new(),
             watch_degraded: None,
             trash_error: None,
             unnoticed: None,
@@ -695,6 +701,16 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             .await
     }
 
+    /// See [`Store::begin_agreed`].
+    pub async fn begin_agreed(
+        &self,
+        term: String,
+        rows: Vec<AgreedRow>,
+    ) -> Result<(), FolderError> {
+        self.with_store(move |s| Box::pin(s.begin_agreed(term, rows)))
+            .await
+    }
+
     pub async fn record_agreed_batch(&self, batch: AgreedBatch) -> Result<(), FolderError> {
         self.with_store(move |s| Box::pin(s.record_agreed_batch(batch)))
             .await
@@ -786,8 +802,8 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
     }
 
     /// Ends the home's role, if the table is still at the counter `at`, and with it the
-    /// folder's task. `agreed` is what this home and the next one both have then. None if the table has changed since. After an error the role may have
-    /// ended or not: the table says.
+    /// folder's task. `agreed` is what this home and the next one both have then. None if the
+    /// table has changed since. After an error the role may have ended or not: the table says.
     pub async fn freeze(
         &self,
         at: u64,
@@ -1243,6 +1259,11 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     async fn work(mut self, mut jobs: mpsc::Receiver<Job<D, C>>) -> Step {
         let place = self.place.clone();
         let mut ended = self.scan().await;
+        // A scan says nothing if another folder has taken the root's name under it. A job may
+        // not take the table that nobody has compared with the disk for what is there.
+        while ended.is_ok() && !place.stop.is_cancelled() && !self.has_scanned() {
+            ended = self.scan().await;
+        }
         while ended.is_ok() && !place.stop.is_cancelled() {
             let audit_ends = self.audit.as_ref().map(|audit| audit.ends_at);
             let wake = [self.scan_at, self.missing.due_at(), audit_ends]
@@ -1278,6 +1299,13 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             },
         });
         ended
+    }
+
+    fn has_scanned(&self) -> bool {
+        !matches!(
+            &*self.status.borrow(),
+            FolderStatus::Running { scan_gen: 0, .. }
+        )
     }
 
     /// Answers a call, and stops the folder if its error says that the folder
@@ -1520,6 +1548,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 current,
                 name_errors,
                 unreadable_paths,
+                without_row,
                 watch_degraded,
                 trash_error: _,
                 unnoticed: _,
@@ -1534,6 +1563,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             name_errors.extend(report.name_errors);
             unreadable_paths.retain(|p| !scanned.covers(p.as_str()));
             unreadable_paths.extend(report.unreadable_paths);
+            without_row.retain(|p| !scanned.covers(p.as_str()));
+            without_row.extend(report.without_row);
             *watch_degraded = degraded;
             now_current = Some(ScanCurrent {
                 counter: *counter,

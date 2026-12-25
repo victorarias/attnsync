@@ -88,6 +88,7 @@ impl Machine {
             marker: ".attn/marker".into(),
             ignores: Vec::new(),
             role,
+            go: None,
         };
         let disk = RealDisk::new();
         let engine = Engine::open(&cfg, vec![folder], &disk, RealClock, &two.tracker, &two.ctx);

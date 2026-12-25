@@ -11,6 +11,7 @@ mod audit;
 mod conn;
 mod convert;
 mod folder;
+mod go_era;
 mod home;
 mod ignores;
 mod moves;
@@ -33,6 +34,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub use attnsync_changeover::GoIndex;
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
 pub use moves::{ClosedFolder, Frozen, MoveError};
@@ -55,6 +57,11 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// Where the copy of a Go index is while it is read.
+    fn scratch(&self, folder: &str) -> PathBuf {
+        self.data_dir.join(format!("{folder}.go"))
+    }
+
     fn database(&self, folder: &str) -> PathBuf {
         self.data_dir.join(format!("{folder}.sqlite"))
     }
@@ -69,6 +76,34 @@ pub struct FolderSpec {
     pub marker: PathBuf,
     pub ignores: Vec<IgnoreRule>,
     pub role: RoleSpec,
+    pub go: Option<GoEra>,
+}
+
+/// The Go engine synced this folder before. Only for a machine that has not been in sync with
+/// this engine yet. Later its table remembers what matters, and a machine that has lost its
+/// table must not hear of the Go engine again: what a restored folder lacks would look like
+/// deleted, and a file that somebody brings back from then like one that the home has
+/// deleted since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoEra {
+    /// Names the machine that was the home then, the same on all machines. A home may only be
+    /// told of it if it was that machine itself: another one never had what those lists say.
+    /// If the home has moved since, it knows from the machine before it.
+    pub home: String,
+    /// On an outpost. Without it, or if it cannot be read, the first comparison goes by
+    /// content.
+    pub index: Option<GoIndex>,
+}
+
+impl GoEra {
+    /// The term that stands for it. It ends at 0, where it begins.
+    fn term(&self) -> String {
+        format!("go:{}", self.home)
+    }
+
+    fn is_term(term: &str) -> bool {
+        term.starts_with("go:")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +129,9 @@ pub enum SyncState {
 pub struct FolderState {
     pub state: SyncState,
     pub errors: Vec<Problem>,
+    /// Why the index of the Go engine could not be read. The folder syncs all the same, but a
+    /// file that only one machine changed while this one was off gets a conflict copy.
+    pub go_index_unread: Option<String>,
     /// What the last audits found. An audit that finds nothing wrong ends the error of the
     /// one before. A person should hear of each one once: [`AuditError::found_at`] tells
     /// two of them apart.
@@ -198,11 +236,13 @@ impl<D: Disk, C: Clock> Engine<D, C> {
                     RoleSpec::Home => Role::Home,
                     RoleSpec::OutpostOf(_) => Role::Outpost,
                 },
+                after: spec.go.as_ref().map(GoEra::term),
                 random: cfg.random.clone(),
             };
             let id = spec.id.clone();
             let (disk, clock) = (disk.clone(), clock.clone());
-            let folder = Folder::new(spec, config, disk, clock, events.clone(), TIMING.deadline);
+            let (scratch, events) = (cfg.scratch(&id), events.clone());
+            let folder = Folder::new(spec, config, scratch, disk, clock, events, TIMING.deadline);
             let folder = Arc::new(folder);
             tracker.spawn(folder.clone().keep_open(tracker.clone(), ctx.clone()));
             (id, folder)

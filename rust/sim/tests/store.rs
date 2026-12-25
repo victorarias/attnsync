@@ -199,7 +199,7 @@ fn vfs_roundtrip_persists_across_close_reopen_and_replays_same_seed() {
                 .await
                 .unwrap();
             store.clear_intent(extra_id).await.unwrap();
-            store.begin_term("term-f".into()).await.unwrap();
+            store.begin_term("term-f".into(), None).await.unwrap();
             store
                 .switch_agreed_term("term-f".into(), 3, AgreedTermMode::DiscardRows)
                 .await
@@ -1053,12 +1053,12 @@ fn vfs_terms_and_drop_without_close_survive_power_loss() {
             .await
             .unwrap();
 
-        store.begin_term("term-8".into()).await.unwrap();
+        store.begin_term("term-8".into(), None).await.unwrap();
         store
             .apply_scan_batch(vec![file_row("a", 1, 1)], vec![], true)
             .await
             .unwrap();
-        store.begin_term("term-9".into()).await.unwrap();
+        store.begin_term("term-9".into(), None).await.unwrap();
         let expected_meta = store.meta().await.unwrap();
 
         st.arm(Fault {
@@ -1426,7 +1426,7 @@ fn a_home_forgets_only_its_oldest_terms() {
         let store = store.await.unwrap();
         // The last one has not ended.
         for n in 0..10_002 {
-            store.begin_term(format!("term {n}")).await.unwrap();
+            store.begin_term(format!("term {n}"), None).await.unwrap();
         }
         for (n, is_known) in [(0, false), (1, true), (5_000, true), (10_001, true)] {
             let trusted = store.trusts(&format!("term {n}"), 0).await.unwrap();

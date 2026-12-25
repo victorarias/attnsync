@@ -215,6 +215,7 @@ async fn run(
             IgnoreRule::new(".DS_Store", true),
         ],
         role: role.clone(),
+        go: None,
     });
     // As in the names that the Go engine gives to conflict copies.
     let tag: String = config.device_id.chars().take(7).collect();

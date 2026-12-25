@@ -14,6 +14,7 @@ use attnsync_kernel::fold_key;
 
 use crate::MachineId;
 use crate::clock::now;
+use crate::ledger::{Value, values};
 use crate::memdisk::Tree;
 
 /// How long, in simulated time, everything takes that needs no time to pass.
@@ -44,6 +45,8 @@ struct Change {
 pub struct Changes {
     seq: u64,
     machines: Vec<Seen>,
+    /// The machine that last took the home over, and all it has held since.
+    held_as_home: (MachineId, BTreeSet<Value>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,7 +84,17 @@ impl Changes {
         Self {
             seq: 0,
             machines: vec![Seen::default(); machines],
+            held_as_home: Default::default(),
         }
+    }
+
+    pub fn takes_over(&mut self, m: MachineId) {
+        self.held_as_home = (m, values(self.tree(m)));
+    }
+
+    /// What the machine that last took the home over can have sent.
+    pub fn held_as_home(&self) -> &BTreeSet<Value> {
+        &self.held_as_home.1
     }
 
     pub fn tree(&self, m: MachineId) -> &Tree {
@@ -104,6 +117,10 @@ impl Changes {
             }
         }
         seen.tree = tree;
+        if self.held_as_home.0 == m {
+            let holds = values(self.tree(m));
+            self.held_as_home.1.extend(holds);
+        }
     }
 
     /// Why a claim that `home` and `outpost` are in sync is false now, if it is.

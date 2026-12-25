@@ -97,6 +97,8 @@ pub const RESUMES_WITHOUT_THE_TERMS: u8 = 28;
 pub const REFUSES_TO_TAKE_OVER: u8 = 29;
 /// In a conflict, the outpost's version takes the name and the home's becomes the copy.
 pub const TAKES_THE_NAME: u8 = 30;
+/// The home sends an outpost that has no list what it no longer has, once, and forgets it.
+pub const SENDS_WHAT_IS_GONE: u8 = 31;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -385,6 +387,9 @@ struct State {
     sessions: BTreeMap<MachineId, Session>,
     /// An outpost: it has said that it has nothing left to do, and heard nothing since.
     is_idle: bool,
+    /// For [`SENDS_WHAT_IS_GONE`]: what the home had, and who got it.
+    gone: Files,
+    got_it: BTreeSet<MachineId>,
 }
 
 struct Session {
@@ -591,6 +596,9 @@ impl Node {
             let mut st = self.lock();
             st.scanned = reported;
             if *st.table.files != files {
+                let had = st.table.files.clone();
+                let gone = had.iter().filter(|(path, _)| !files.contains_key(path));
+                st.gone.extend(gone.map(|(p, i)| (p.clone(), i.clone())));
                 st.table.files = Arc::new(files);
                 st.table.view += 1;
             }
@@ -941,7 +949,18 @@ impl Node {
                         let trusted = agreed_at.is_some_and(|at| table.trusts(&at, self.bug));
                         Msg::Recent(table.term.clone(), trusted, taken)
                     };
+                    let is_lost = matches!(recent, Msg::Recent(_, false, _));
                     line.send(recent).await?;
+                    let sends_it = {
+                        let mut st = self.lock();
+                        self.bug == SENDS_WHAT_IS_GONE
+                            && is_lost
+                            && !st.gone.is_empty()
+                            && st.got_it.insert(peer)
+                    };
+                    if sends_it {
+                        return self.send_what_is_gone(&mut line).await;
+                    }
                 }
                 Msg::Idle(view) => {
                     self.set_idle(peer, number, Some(view));
@@ -977,6 +996,32 @@ impl Node {
                     line.send(Msg::Answer(op, taken)).await?;
                 }
                 _ => return Err(invalid("not a message for the home")),
+            }
+        }
+    }
+
+    /// The outpost takes it all and notes a term that no home knows.
+    async fn send_what_is_gone(&self, line: &mut Line) -> io::Result<()> {
+        let (view, files) = {
+            let st = self.lock();
+            let mut files = st.gone.clone();
+            files.extend((*st.table.files).clone());
+            (st.table.view, files)
+        };
+        let kinds = files.iter().map(|(p, i)| (p.clone(), kind_of(i))).collect();
+        line.send(Msg::View(view, kinds)).await?;
+        line.send(Msg::Recent(String::new(), false, Vec::new()))
+            .await?;
+        let mut got_some = false;
+        loop {
+            match line.next().await? {
+                Msg::Get(path, _) => {
+                    line.send(Msg::Content(files.get(&path).cloned())).await?;
+                    got_some = true;
+                }
+                // Until then it answers what came before.
+                Msg::Idle(_) | Msg::Busy if !got_some => {}
+                _ => return Ok(()),
             }
         }
     }

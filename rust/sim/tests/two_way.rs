@@ -512,6 +512,119 @@ fn what_a_target_sent_can_arrive_after_the_rollback() {
     assert!(arrived > 0);
 }
 
+/// Nothing is on its way to an outpost that has just lost its list. So what it gets then comes
+/// from the home, and may not be what a person has deleted there. Outpost 1 is silent, so the
+/// loss is not over yet.
+#[test]
+fn catches_a_home_that_sends_an_outpost_without_a_list_what_is_gone() {
+    let script = [
+        Step::Silence(1),
+        write(HOME, "b.md", "deleted long ago"),
+        Step::Wait(1_000),
+        delete(HOME, "b.md"),
+        Step::Wait(1_000),
+        Step::Table(2, Table::Lost),
+        Step::Wait(1_000),
+        Step::Silence(1),
+        Step::Wait(1_000),
+    ];
+    caught_by::<SENDS_WHAT_IS_GONE>(&script, Kind::Returned);
+}
+
+/// Outpost 2 is put back from a backup and loses a file that both homes have. The target sends
+/// it again just before the rollback, and people replace it on both homes. When it arrives,
+/// nobody else has it any more, and outpost 2 has no list that says what became of it.
+#[test]
+fn what_an_outpost_gets_back_can_arrive_after_the_rollback() {
+    let mut arrived = 0;
+    for ms in 0..12 {
+        let script = [
+            Step::Table(2, Table::Saved),
+            write(HOME, "b.md", "sent"),
+            Step::Wait(1_000),
+            Step::Move(Turn::Begin(1)),
+            Step::Move(Turn::TakeOver),
+            Step::Wait(1_000),
+            Step::Table(2, Table::AllRestored),
+            Step::Silence(2),
+            Step::Wait(1_000),
+            Step::Silence(2),
+            Step::Wait(ms),
+            write(1, "b.md", "by the target"),
+            write(HOME, "b.md", "by the old home"),
+            Step::Move(Turn::ResumeAlone),
+            Step::Wait(1_000),
+            Step::Move(Turn::GiveBack),
+            Step::Wait(2_000),
+        ];
+        let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+        assert!(!out.failed(), "replaced after {ms} ms: {out}");
+        arrived += times_there(&out, "sent");
+    }
+    println!("it arrived in {arrived} of 12 moments");
+    assert!(arrived > 0);
+}
+
+/// The same, but the bytes on the old home are still those. So outpost 2 and the old home agree
+/// on them, and what the target or a person at the old home did to the file replaces it.
+#[test]
+fn catches_an_old_version_that_the_old_home_still_had() {
+    let made_executable = Act::SetExecutable {
+        path: "b.md".into(),
+        exec: true,
+    };
+    let acts = [
+        (write(1, "b.md", "by the target"), true),
+        (Step::Person(HOME, made_executable), false),
+    ];
+    for ((act, by_target), ms) in acts.iter().flat_map(|act| (0..9).map(move |ms| (act, ms))) {
+        let script = [
+            Step::Table(2, Table::Saved),
+            write(HOME, "b.md", "sent"),
+            Step::Wait(1_000),
+            Step::Move(Turn::Begin(1)),
+            Step::Move(Turn::TakeOver),
+            Step::Wait(1_000),
+            Step::Table(2, Table::AllRestored),
+            Step::Silence(2),
+            Step::Wait(1_000),
+            Step::Silence(2),
+            Step::Wait(ms),
+            act.clone(),
+            Step::Move(Turn::ResumeAlone),
+            Step::Wait(1_000),
+            Step::Move(Turn::GiveBack),
+            Step::Wait(2_000),
+        ];
+        caught_by::<KEEPS_THE_OLD_VERSION>(&script, Kind::Returned);
+        if *by_target {
+            caught_by::<GIVES_BACK_WITHOUT_ITS_LIST>(&script, Kind::Returned);
+        }
+    }
+}
+
+/// People delete the file on both homes before the target takes over, so the target cannot have
+/// sent it.
+#[test]
+fn catches_a_home_that_sends_what_the_target_never_had_as_the_home() {
+    let script = [
+        Step::Silence(2),
+        write(HOME, "b.md", "gone"),
+        Step::Wait(1_000),
+        Step::Move(Turn::Begin(1)),
+        Step::Wait(500),
+        delete(HOME, "b.md"),
+        delete(1, "b.md"),
+        Step::Move(Turn::TakeOver),
+        Step::Silence(2),
+        Step::Wait(1_000),
+        Step::Wait(1_000),
+        Step::Move(Turn::RollBack),
+        Step::Wait(3_000),
+    ];
+    caught_by::<SENDS_WHAT_IS_GONE>(&script, Kind::Returned);
+}
+
 /// Once the target is in sync after the rollback, it knows all that it holds: what it hears of
 /// then, and what it made as the home. Outpost 2 is silent, so that the rollback is not over.
 #[test]

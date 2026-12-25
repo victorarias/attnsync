@@ -16,7 +16,7 @@ use tokio_util::task::TaskTracker;
 use crate::claims::{Changes, INSTANT, Rule, Silence, TOLD};
 use crate::clock::{SimClock, now, sleep};
 use crate::handling::{Handling, NOTED, OPENED};
-use crate::ledger::{Findings, Ledger, Value, values};
+use crate::ledger::{Findings, Ledger, Value, twin, values};
 use crate::link::{self, Conn, SimLink};
 use crate::memdisk::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, Tree};
 use crate::rng::{Fnv, Rng};
@@ -25,7 +25,7 @@ use crate::workload::{self, Act, Did};
 
 mod moves;
 
-use moves::Move;
+use moves::{Move, Sent};
 pub use moves::{NewRole, Turn};
 
 pub type MachineId = usize;
@@ -631,12 +631,14 @@ struct Sim<'p, S: System> {
     /// The machines that have given the home back since then. Their lists are from before the
     /// move, so a new executable bit gives way there. Also what came to each of them in the
     /// move: until it is in sync, it does not know when a person replaces that elsewhere, nor
-    /// the others when a person replaces it there or has done so in the move.
+    /// the others when a person replaces it there.
     gave_back: BTreeMap<MachineId, BTreeSet<Value>>,
     /// What the old home and the target both had when the home last moved.
     had_before_move: BTreeSet<Value>,
     /// In which step that was.
-    moved_in: usize,
+    froze_at: usize,
+    /// What can still arrive at each outpost that a target has served before a rollback.
+    sent_by_target: BTreeMap<MachineId, Sent>,
     /// One of them was the home.
     home_forgot: bool,
     /// When each machine was first seen dead, while it is.
@@ -716,7 +718,8 @@ impl<'p, S: System> Sim<'p, S> {
             lost_table: BTreeSet::new(),
             gave_back: BTreeMap::new(),
             had_before_move: BTreeSet::new(),
-            moved_in: 0,
+            froze_at: 0,
+            sent_by_target: BTreeMap::new(),
             home_forgot: false,
             died: vec![None; slots.len()],
             home_up: now(),
@@ -1222,6 +1225,8 @@ impl<'p, S: System> Sim<'p, S> {
 
     fn loses_its_table(&mut self, m: MachineId) {
         self.lost_table.insert(m);
+        // Its connections ended with it.
+        self.sent_by_target.remove(&m);
         self.home_forgot |= m == self.home;
         self.lost_what_was_agreed(m);
     }
@@ -1258,24 +1263,29 @@ impl<'p, S: System> Sim<'p, S> {
 
     /// What a person replaced on a machine just before it lost its table can have been on
     /// its way to the others. It comes back once it arrives. The same is true if the person
-    /// replaced it just after: the machine no longer knows that it had sent it. And if a target
-    /// had sent it as the home, what it gives back does not say that a person replaced it.
-    fn excuse_what_was_on_its_way(&mut self, m: MachineId) {
+    /// replaced it just after: the machine no longer knows that it had sent it. And what a
+    /// target had sent comes back after a rollback, wherever a person replaced it: `m` has no
+    /// list then that says what became of it. If the old home still has the bytes, the two agree
+    /// on them.
+    fn excuse_what_was_on_its_way(&mut self, m: MachineId, arrived: &BTreeSet<Value>) {
         if self.lost_at.is_empty() {
             return;
         }
         let before_loss =
             |(step, by): (usize, MachineId)| self.lost_at.get(&by).is_some_and(|lost| step < *lost);
-        for v in values(self.changes.tree(m)) {
-            let Some(replaced) = self.ledger.replaced_by(&v) else {
+        for v in arrived {
+            let Some(replaced) = self.ledger.replaced_by(v) else {
                 continue;
             };
-            let made = self.ledger.made_by(&v);
+            let made = self.ledger.made_by(v);
             let made_there = made.filter(|(_, by)| *by == replaced.1);
-            let sent_in_move =
-                (self.gave_back.get(&replaced.1)).is_some_and(|came| came.contains(&v));
-            if before_loss(replaced) || made_there.is_some_and(before_loss) || sent_in_move {
-                self.ledger.excuse(&v);
+            let from_target = self.sent_by_target.get(&m).is_some_and(|sent| {
+                let has = values(self.changes.tree(sent.old_home));
+                let has_the_bytes = has.contains(v) || twin(v).is_some_and(|v| has.contains(&v));
+                sent.what.contains(v) && sent.steps.contains(&replaced.0) && !has_the_bytes
+            });
+            if before_loss(replaced) || from_target || made_there.is_some_and(before_loss) {
+                self.ledger.excuse(v);
             }
         }
     }
@@ -1674,6 +1684,7 @@ impl<'p, S: System> Sim<'p, S> {
             self.read_at[m] = Some(changes);
             let tree = self.tree(m);
             let before = self.changes.tree(m);
+            let arrived = &values(&tree) - &values(before);
             if self.plan.everyone && tree != *before {
                 self.history.saw(m, before, &tree);
                 self.ledger.engine(before, &tree);
@@ -1683,7 +1694,7 @@ impl<'p, S: System> Sim<'p, S> {
                 }
             }
             self.changes.saw(m, tree, false);
-            self.excuse_what_was_on_its_way(m);
+            self.excuse_what_was_on_its_way(m, &arrived);
         }
         if !self.plan.everyone {
             return;
@@ -1744,6 +1755,7 @@ impl<'p, S: System> Sim<'p, S> {
                         self.lost_at.clear();
                         self.lost_table.clear();
                         self.gave_back.clear();
+                        self.sent_by_target.clear();
                         self.home_forgot = false;
                         self.ledger.loss_is_over(self.changes.tree(self.home));
                     }

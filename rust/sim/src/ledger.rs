@@ -118,7 +118,7 @@ pub fn value(path: &str, item: &Item) -> Value {
 }
 
 /// The same bytes at the same path, with the other executable bit.
-fn twin((path, item): &Value) -> Option<Value> {
+pub fn twin((path, item): &Value) -> Option<Value> {
     let Item::File { content, exec } = item else {
         return None;
     };
@@ -437,14 +437,6 @@ impl Ledger {
     /// In which step and on which machine a person replaced this.
     pub fn replaced_by(&self, v: &Value) -> Option<(usize, MachineId)> {
         self.made.get(v)?.replaced
-    }
-
-    /// What a person replaced on machine `m` in this step or later.
-    pub fn replaced_on(&self, m: MachineId, since: usize) -> impl Iterator<Item = Value> {
-        let there = move |(step, by)| by == m && step >= since;
-        let made = self.made.iter();
-        made.filter(move |(_, made)| made.replaced.is_some_and(there))
-            .map(|(v, _)| v.clone())
     }
 
     /// In which step and on which machine a person made this.

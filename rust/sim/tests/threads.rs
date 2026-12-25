@@ -30,8 +30,18 @@ const OUTPOST: &str = "outpost";
 /// What a socket holds here.
 const BUFFER: usize = 200 << 10;
 
-/// Far past the slowest run, so that a test that hangs says where.
+/// How long one wait may take. The longest of 1,836 took 23 s, on a disk that was so busy that
+/// the tests needed three minutes.
 const TRIPWIRE: Duration = Duration::from_secs(300);
+
+/// Waits for the next sign of life, so a test that hangs says where, and one that is only slow
+/// goes on. Two engines that report news for ever and never agree end with the job on CI.
+async fn next<T>(what: &str, sign: impl Future<Output = T>) -> T {
+    let Ok(sign) = tokio::time::timeout(TRIPWIRE, sign).await else {
+        panic!("it stood still for {TRIPWIRE:?}: {what}");
+    };
+    sign
+}
 
 struct Stream(DuplexStream);
 
@@ -129,7 +139,8 @@ impl Machine {
         fs::rename(&marker, &away).expect("a marker");
         self.write("this makes the engine look", "");
         while is_open() {
-            events.changed().await.expect("the engine runs");
+            let event = next("a folder without its marker closes", events.changed()).await;
+            event.expect("the engine runs");
         }
         fs::rename(&away, &marker).expect("a marker");
     }
@@ -150,7 +161,7 @@ impl Tasks {
     async fn stop(self) {
         self.ctx.cancel();
         self.tracker.close();
-        self.tracker.wait().await;
+        next("the engines stop", self.tracker.wait()).await;
     }
 
     /// Connects the two until `ctx` ends.
@@ -173,10 +184,13 @@ async fn in_sync(home: &Machine, outpost: &Machine) {
         if home.is_in_sync() && outpost.is_in_sync() && home.tree() == outpost.tree() {
             return;
         }
-        tokio::select! {
-            changed = one.changed() => changed.expect("the home runs"),
-            changed = other.changed() => changed.expect("the outpost runs"),
-        }
+        let event = async {
+            tokio::select! {
+                changed = one.changed() => changed.expect("the home runs"),
+                changed = other.changed() => changed.expect("the outpost runs"),
+            }
+        };
+        next("the machines agree", event).await;
     }
 }
 
@@ -186,10 +200,7 @@ fn with_threads(test: impl Future<Output = ()>) {
         .enable_all()
         .build()
         .expect("a runtime");
-    runtime.block_on(async {
-        let done = tokio::time::timeout(TRIPWIRE, test).await;
-        done.expect("the machines never end up in sync");
-    });
+    runtime.block_on(test);
 }
 
 /// An outpost offers as many files at once as it may, and the next one as soon as the home
@@ -250,11 +261,12 @@ fn connections_and_folders_can_come_and_go() {
                 if outpost.is_in_sync() {
                     break;
                 }
-                events.changed().await.expect("the outpost runs");
+                let event = next("the outpost works", events.changed()).await;
+                event.expect("the outpost runs");
             }
             link.cancel();
             for ended in connections {
-                let ended = ended.await.expect("no panic");
+                let ended = next("the connection ends", ended).await.expect("no panic");
                 assert!(
                     !matches!(ended, Ended::Invalid(_)),
                     "round {round}: {ended:?}"

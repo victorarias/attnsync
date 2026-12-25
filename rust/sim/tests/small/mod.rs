@@ -95,6 +95,8 @@ pub const GIVES_BACK_WITHOUT_ITS_LIST: u8 = 27;
 pub const RESUMES_WITHOUT_THE_TERMS: u8 = 28;
 /// The target never becomes the home.
 pub const REFUSES_TO_TAKE_OVER: u8 = 29;
+/// In a conflict, the outpost's version takes the name and the home's becomes the copy.
+pub const TAKES_THE_NAME: u8 = 30;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -751,7 +753,7 @@ impl Node {
     async fn put(&self, path: &RelPath, base: Option<&Kind>, new: &Item) -> io::Result<bool> {
         let target = self.path(path);
         let found = self.read(&target).await?;
-        let gives_way = self.bug == HOME_GIVES_WAY
+        let gives_way = [HOME_GIVES_WAY, TAKES_THE_NAME].contains(&self.bug)
             && self.is_home
             && !matches!(base, None | Some(Kind::Folder))
             && !matches!(found, None | Some(Item::Dir));
@@ -1229,6 +1231,17 @@ impl Node {
                 }
                 self.refresh().await?;
                 return Ok(done);
+            }
+            Action::ConflictCopy { from, expected, .. } if self.bug == TAKES_THE_NAME => {
+                let new = self.lock().table.files.get(&from).cloned();
+                match new {
+                    Some(new) if kind_of(&new) == expected => Change::Put {
+                        path: from,
+                        base: Some(expected),
+                        new,
+                    },
+                    _ => return Ok(false),
+                }
             }
             Action::ConflictCopy { from, to, expected } => {
                 let _work = self.work.lock().await;

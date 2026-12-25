@@ -439,6 +439,14 @@ impl Ledger {
         self.made.get(v)?.replaced
     }
 
+    /// What a person replaced on machine `m` in this step or later.
+    pub fn replaced_on(&self, m: MachineId, since: usize) -> impl Iterator<Item = Value> {
+        let there = move |(step, by)| by == m && step >= since;
+        let made = self.made.iter();
+        made.filter(move |(_, made)| made.replaced.is_some_and(there))
+            .map(|(v, _)| v.clone())
+    }
+
     /// In which step and on which machine a person made this.
     pub fn made_by(&self, v: &Value) -> Option<(usize, MachineId)> {
         Some(self.made.get(v)?.by)

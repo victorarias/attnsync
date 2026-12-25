@@ -629,8 +629,14 @@ struct Sim<'p, S: System> {
     /// have theirs, and it is no use to the home they have now.
     lost_table: BTreeSet<MachineId>,
     /// The machines that have given the home back since then. Their lists are from before the
-    /// move and say nothing of a file that came in it. So a new executable bit gives way there.
-    gave_back: BTreeSet<MachineId>,
+    /// move, so a new executable bit gives way there. Also what came to each of them in the
+    /// move: until it is in sync, it does not know when a person replaces that elsewhere, nor
+    /// the others when a person replaces it there or has done so in the move.
+    gave_back: BTreeMap<MachineId, BTreeSet<Value>>,
+    /// What the old home and the target both had when the home last moved.
+    had_before_move: BTreeSet<Value>,
+    /// In which step that was.
+    moved_in: usize,
     /// One of them was the home.
     home_forgot: bool,
     /// When each machine was first seen dead, while it is.
@@ -708,7 +714,9 @@ impl<'p, S: System> Sim<'p, S> {
             forgot: None,
             lost_at: BTreeMap::new(),
             lost_table: BTreeSet::new(),
-            gave_back: BTreeSet::new(),
+            gave_back: BTreeMap::new(),
+            had_before_move: BTreeSet::new(),
+            moved_in: 0,
             home_forgot: false,
             died: vec![None; slots.len()],
             home_up: now(),
@@ -1088,11 +1096,7 @@ impl<'p, S: System> Sim<'p, S> {
             self.conns[o] = Some(Connection { conn, ended });
             self.handling.connects(o);
             self.meets(o);
-            if let Some(s) = &mut self.silences[o] {
-                s.until.get_or_insert(now());
-                // The home counts from here if this connection goes silent at once.
-                s.noticed_by = now() + self.plan.silence.unwrap_or_default();
-            }
+            self.ends_silence(o);
         }
     }
 
@@ -1254,7 +1258,8 @@ impl<'p, S: System> Sim<'p, S> {
 
     /// What a person replaced on a machine just before it lost its table can have been on
     /// its way to the others. It comes back once it arrives. The same is true if the person
-    /// replaced it just after: the machine no longer knows that it had sent it.
+    /// replaced it just after: the machine no longer knows that it had sent it. And if a target
+    /// had sent it as the home, what it gives back does not say that a person replaced it.
     fn excuse_what_was_on_its_way(&mut self, m: MachineId) {
         if self.lost_at.is_empty() {
             return;
@@ -1267,7 +1272,9 @@ impl<'p, S: System> Sim<'p, S> {
             };
             let made = self.ledger.made_by(&v);
             let made_there = made.filter(|(_, by)| *by == replaced.1);
-            if before_loss(replaced) || made_there.is_some_and(before_loss) {
+            let sent_in_move =
+                (self.gave_back.get(&replaced.1)).is_some_and(|came| came.contains(&v));
+            if before_loss(replaced) || made_there.is_some_and(before_loss) || sent_in_move {
                 self.ledger.excuse(&v);
             }
         }
@@ -1288,10 +1295,17 @@ impl<'p, S: System> Sim<'p, S> {
                 let is_now = |at| step.is_none_or(|step| at == step);
                 self.ledger
                     .forget(&v, |at, by| is_now(at) && (lost(m) || lost(by)));
+                let came_to = |o| (self.gave_back.get(&o)).is_some_and(|came| came.contains(&v));
+                if let Some((at, by)) = self.ledger.replaced_by(&v)
+                    && is_now(at)
+                    && (came_to(m) || came_to(by))
+                {
+                    self.ledger.excuse(&v);
+                }
                 if self.lost_at.contains_key(&m) {
                     self.ledger.forget_bit(&v, is_now);
                 }
-                if self.gave_back.contains(&m) {
+                if self.gave_back.contains_key(&m) {
                     self.ledger.forget_own_bit(&v, m, is_now);
                 }
             }
@@ -1543,11 +1557,9 @@ impl<'p, S: System> Sim<'p, S> {
 
     fn silence_or_resume(&mut self, o: MachineId) {
         let Some(c) = &self.conns[o] else { return };
-        if let Some(s) = &mut self.silences[o]
-            && s.until.is_none()
-        {
+        if self.silences[o].is_some_and(|s| s.until.is_none()) {
             c.conn.resume();
-            s.until = Some(now());
+            self.ends_silence(o);
             self.note(format!("resume {o}"));
         } else {
             c.conn.silence();
@@ -1573,15 +1585,27 @@ impl<'p, S: System> Sim<'p, S> {
         }
     }
 
+    /// The link to `o` speaks. If it goes silent again at once, both sides count from here.
+    fn ends_silence(&mut self, o: MachineId) {
+        if let Some(s) = &mut self.silences[o] {
+            s.until.get_or_insert(now());
+            s.spoke_at = now();
+            s.noticed_by = now() + self.plan.silence.unwrap_or_default();
+        }
+    }
+
     /// The home hears nothing from `o` from now on.
     fn begin_silence(&mut self, o: MachineId) {
         // A link that spoke for no time at all brought no news.
-        let (since, noticed_by) = match self.silences[o] {
-            Some(s) if s.until.is_none_or(|u| now() <= u + INSTANT) => (s.since, s.noticed_by),
-            _ => (now(), now() + self.plan.silence.unwrap_or_default()),
+        let (since, spoke_at, noticed_by) = match self.silences[o] {
+            Some(s) if s.until.is_none_or(|u| now() <= u + INSTANT) => {
+                (s.since, s.spoke_at, s.noticed_by)
+            }
+            _ => (now(), now(), now() + self.plan.silence.unwrap_or_default()),
         };
         self.silences[o] = Some(Silence {
             since,
+            spoke_at,
             noticed_by,
             until: None,
         });
@@ -1724,6 +1748,18 @@ impl<'p, S: System> Sim<'p, S> {
                         self.ledger.loss_is_over(self.changes.tree(self.home));
                     }
                 }
+            }
+        }
+        let is_in_sync = |o| (self.alive(self.home)).is_some_and(|home| S::in_sync(&home.node, o));
+        let in_sync: Vec<MachineId> = self
+            .outposts()
+            .into_iter()
+            .filter(|o| is_in_sync(*o))
+            .collect();
+        for o in in_sync {
+            // Its list has all that it holds.
+            if let Some(came) = self.gave_back.get_mut(&o) {
+                came.clear();
             }
         }
         self.check_answers();

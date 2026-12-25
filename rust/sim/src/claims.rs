@@ -56,6 +56,9 @@ struct Seen {
 #[derive(Clone, Copy, Debug)]
 pub struct Silence {
     pub since: Instant,
+    /// When it last carried something, if that was later. Both sides wait for their deadline
+    /// from here.
+    pub spoke_at: Instant,
     /// When the home knows of it at the latest.
     pub noticed_by: Instant,
     pub until: Option<Instant>,
@@ -157,7 +160,7 @@ impl Changes {
         let (h, o) = (&self.machines[home], &self.machines[outpost]);
         let last = h.last.values().map(|change| change.at).max();
         // The home may have noticed a silence long before the outpost does.
-        let link_up = silence.map(|s| s.until.unwrap_or(s.since + rule.deadline));
+        let link_up = silence.map(|s| s.until.unwrap_or(s.spoke_at + rule.deadline));
         let up = Some(rule.home_up).max(link_up);
         let is_false = |path: &String| {
             // The home may have changed it, or a folder that it is in, under another

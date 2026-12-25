@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::{CONVERGE_POLL, Kind, MachineId, Sim, System, put_back};
 use crate::claims::INSTANT;
 use crate::clock::now;
+use crate::ledger::values;
 use crate::memdisk::Tree;
 
 /// How often a call on a closed folder is made again when the disk failed. One fault is
@@ -157,6 +158,7 @@ impl<S: System> Sim<'_, S> {
     fn freezes(&mut self, frozen: S::Frozen) {
         if let Some(mv) = &mut self.moving {
             mv.at = At::Frozen(frozen);
+            self.had_before_move = values(self.changes.tree(mv.from));
         }
         self.note("frozen".into());
     }
@@ -281,8 +283,14 @@ impl<S: System> Sim<'_, S> {
     }
 
     /// Who met the target holds a list that the old home does not know.
-    fn forget_the_target(&mut self, to: MachineId, met: BTreeSet<MachineId>) {
-        self.gave_back.insert(to);
+    fn forget_the_target(&mut self, from: MachineId, to: MachineId, met: BTreeSet<MachineId>) {
+        let mut came = values(self.changes.tree(to));
+        came.extend(self.ledger.replaced_on(to, self.moved_in));
+        let mut came = &came - &self.had_before_move;
+        // Nothing reached the closed folder of the old home. What a person replaced there was
+        // there before the move.
+        came.retain(|v| self.ledger.replaced_by(v).is_none_or(|(_, by)| by != from));
+        self.gave_back.insert(to, came);
         self.forgot = Some(now());
         self.excuse_what_is_forgotten(None);
         for o in met {
@@ -328,6 +336,10 @@ impl<S: System> Sim<'_, S> {
                 self.stop_machine(to).await;
                 if self.change_role(to, NewRole::TakeOver(frozen)).await {
                     self.stats.takeovers += 1;
+                    // People may have edited either folder since the freeze.
+                    let has = values(self.changes.tree(to));
+                    self.had_before_move.retain(|v| has.contains(v));
+                    self.moved_in = self.step;
                     self.home_is(to);
                     let at = At::TakenOver(BTreeSet::new());
                     Some(Move { from, to, at })
@@ -356,7 +368,7 @@ impl<S: System> Sim<'_, S> {
             // To give it back again changes nothing.
             (Turn::RollBack, At::TakenOver(met) | At::GivenBack(met)) => {
                 self.give_back(to).await;
-                self.forget_the_target(to, met);
+                self.forget_the_target(from, to, met);
                 self.resume(from).await;
                 None
             }
@@ -364,7 +376,7 @@ impl<S: System> Sim<'_, S> {
                 for c in self.conns.iter().flatten() {
                     c.conn.cut();
                 }
-                self.forget_the_target(to, met);
+                self.forget_the_target(from, to, met);
                 self.stats.alone += 1;
                 self.resume(from).await;
                 Some(Move {

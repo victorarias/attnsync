@@ -323,6 +323,31 @@ fn catches_the_loss_of_the_other_one_of_two_equal_copies() {
     assert_eq!(times_there(&out, edit), 1);
 }
 
+/// A silent link speaks for a moment and is silent again. Outpost 2 hears a ping that was on
+/// its way, or it has given up the link and dials again. Either way its deadline begins again,
+/// and until then it cannot know.
+#[test]
+fn a_silent_link_that_speaks_for_a_moment_gets_another_deadline() {
+    let limit = u64::try_from(SILENCE_LIMIT.as_millis()).expect("milliseconds");
+    let half: &[Step] = &[Step::Wait(limit / 2), Step::Silence(2)];
+    for until_it_speaks in [half, &[Step::Wait(limit)]] {
+        let script = [
+            &[Step::Silence(2)],
+            until_it_speaks,
+            &[
+                Step::Wait(1),
+                Step::Silence(2),
+                write(HOME, "a", "news"),
+                Step::Wait(limit * 2 / 3),
+            ],
+        ]
+        .concat();
+        let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+        assert!(!out.failed(), "after {until_it_speaks:?}: {out}");
+        assert_eq!(out.stats.silences, 2);
+    }
+}
+
 const MOVED: [Step; 3] = [
     Step::Move(Turn::Begin(1)),
     Step::Move(Turn::TakeOver),
@@ -419,6 +444,95 @@ fn catches_a_target_that_gives_the_home_back_without_its_list() {
     let deleted = [delete(1, "a"), Step::Wait(1_000)];
     let script = [&MOVED[..], &deleted, &ROLLED_BACK].concat();
     caught_by::<GIVES_BACK_WITHOUT_ITS_LIST>(&script, Kind::Returned);
+}
+
+/// Outpost 2 brings the old home a file that the target made. Then a person replaces it at one
+/// of the two, which the other cannot know when the target comes back. So the file is still
+/// there, or a conflict copy of it, also when no other machine has it.
+#[test]
+fn what_a_target_made_can_come_back_with_it() {
+    let version = "by the target";
+    let script = |act: &Step, is_restored: bool| {
+        let begins = [Step::Table(2, Table::Saved)];
+        let mut script = [&begins, &MOVED[..]].concat();
+        script.extend([
+            write(1, "b.md", version),
+            Step::Wait(1_000),
+            Step::Move(Turn::ResumeAlone),
+            Step::Wait(1_000),
+        ]);
+        if is_restored {
+            script.push(Step::Table(2, Table::AllRestored));
+        }
+        script.extend([
+            act.clone(),
+            Step::Wait(1_000),
+            Step::Move(Turn::GiveBack),
+            Step::Wait(1_000),
+        ]);
+        script
+    };
+    let on_top = write(HOME, "b.md", "on top of it");
+    for act in [&on_top, &delete(1, "b.md")] {
+        for is_restored in [false, true] {
+            let script = script(act, is_restored);
+            let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+            assert!(!out.failed(), "{act:?}, {is_restored}: {out}");
+            assert_eq!(times_there(&out, version), 1);
+        }
+    }
+    // Only the older one may become the copy.
+    caught_by::<TAKES_THE_NAME>(&script(&on_top, true), Kind::GaveWay);
+}
+
+/// The target sends a file, and a person replaces it there just before the rollback. The old
+/// version can still arrive at outpost 2, which then has no list that says what became of it.
+#[test]
+fn what_a_target_sent_can_arrive_after_the_rollback() {
+    let mut arrived = 0;
+    for ms in 0..40 {
+        let script = [
+            Step::Silence(2),
+            write(1, "b.md", "sent"),
+            Step::Wait(1_000),
+            Step::Silence(2),
+            Step::Wait(ms),
+            write(1, "b.md", "on top of it"),
+            Step::Move(Turn::ResumeAlone),
+            Step::Wait(1_000),
+            Step::Move(Turn::GiveBack),
+            Step::Wait(1_000),
+        ];
+        let script = [&MOVED[..], &script].concat();
+        let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+        assert!(!out.failed(), "replaced after {ms} ms: {out}");
+        arrived += times_there(&out, "sent");
+    }
+    println!("it arrived in {arrived} of 40 moments");
+    assert!(arrived > 0);
+}
+
+/// Once the target is in sync after the rollback, it knows all that it holds: what it hears of
+/// then, and what it made as the home. Outpost 2 is silent, so that the rollback is not over.
+#[test]
+fn catches_a_target_that_keeps_what_was_replaced_after_a_rollback() {
+    let then = [
+        Step::Wait(1_000),
+        write(HOME, "b.md", "new"),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        Step::Wait(1_000),
+    ];
+    let hears_of_it = [&ROLLED_BACK[..], &[write(HOME, "b.md", "old")]].concat();
+    let made_it = [
+        &[write(1, "b.md", "old"), Step::Wait(1_000)],
+        &ROLLED_BACK[..],
+    ]
+    .concat();
+    for old in [hears_of_it, made_it] {
+        let script = [&[Step::Silence(2)], &MOVED[..], &old, &then].concat();
+        caught_by::<KEEPS_THE_OLD_VERSION>(&script, Kind::Returned);
+    }
 }
 
 /// Outpost 2 never meets the target. What it did meanwhile counts after the rollback.

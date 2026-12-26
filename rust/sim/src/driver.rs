@@ -651,8 +651,10 @@ struct Sim<'p, S: System> {
     gave_back: BTreeMap<MachineId, BTreeSet<Value>>,
     /// What the old home and the target both had when the home last moved.
     had_before_move: BTreeSet<Value>,
-    /// In which step that was.
+    /// The first step whose acts the old home does not know, because it had frozen.
     froze_at: usize,
+    /// When people did something, and in which step.
+    acts: Vec<(Instant, usize)>,
     /// How often the home has moved since the last rollback. What it has followed since, and
     /// who has not met it yet.
     moves_in_a_row: usize,
@@ -743,6 +745,7 @@ impl<'p, S: System> Sim<'p, S> {
             gave_back: BTreeMap::new(),
             had_before_move: BTreeSet::new(),
             froze_at: 0,
+            acts: Vec::new(),
             moves_in_a_row: 0,
             follows: BTreeMap::new(),
             not_met: BTreeSet::new(),
@@ -1543,6 +1546,7 @@ impl<'p, S: System> Sim<'p, S> {
         self.changes.saw(m, after, true);
         self.excuse_what_is_forgotten(Some(self.step));
         self.acted_at = now();
+        self.acts.push((now(), self.step));
         let Some(did) = did else { return };
         match did {
             Did::Write => self.stats.writes += 1,

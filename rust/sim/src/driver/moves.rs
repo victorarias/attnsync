@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use attnsync_clock::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{CONVERGE_POLL, Kind, MachineId, Sim, System, put_back};
@@ -70,12 +72,18 @@ pub(super) struct Sent {
     pub old_home: MachineId,
 }
 
+/// How long a home can take to freeze once it has looked for what people did.
+/// Receipt: 14 ms at most in 3,812 freezes (2026-12-26).
+const FREEZING: Duration = Duration::from_millis(50);
+
+type Answer<F> = Arc<Mutex<Option<(Instant, io::Result<Option<F>>)>>>;
+
 enum At<F> {
     Freezing {
         ctx: CancellationToken,
-        /// What the engine answered. None while it has not, or nobody has asked it.
-        answer: Arc<Mutex<Option<io::Result<Option<F>>>>>,
-        asked: bool,
+        /// What the engine answered, and when. None while it has not, or nobody has asked it.
+        answer: Answer<F>,
+        asked: Option<Instant>,
     },
     Frozen(F),
     /// Also who has met the target as the home.
@@ -137,16 +145,16 @@ impl<S: System> Sim<'_, S> {
         let Some(home) = self.slots[*from].running.as_ref() else {
             return;
         };
-        if *asked || ctx.is_cancelled() {
+        if asked.is_some() || ctx.is_cancelled() {
             return;
         }
-        *asked = true;
+        *asked = Some(now());
         // An engine that has stopped since answers into the old one.
         *answer = Arc::default();
         let (freeze, answer) = (S::freeze(&home.node, *to, ctx.clone()), answer.clone());
         home.tracker.spawn(async move {
             let frozen = freeze.await;
-            *answer.lock().expect("an answer") = Some(frozen);
+            *answer.lock().expect("an answer") = Some((now(), frozen));
         });
     }
 
@@ -162,21 +170,27 @@ impl<S: System> Sim<'_, S> {
         let (from, heard) = (*from, answer.lock().expect("an answer").take());
         match heard {
             None => {}
-            Some(Ok(None)) => *asked = false,
+            Some((_, Ok(None))) => *asked = None,
             // Before it starts again, its table is asked.
-            Some(Err(_)) => self.stop_machine(from).await,
-            Some(Ok(Some(frozen))) => {
+            Some((at, Err(_))) => {
+                *asked = Some(at);
                 self.stop_machine(from).await;
-                self.freezes(frozen);
+            }
+            Some((at, Ok(Some(frozen)))) => {
+                self.stop_machine(from).await;
+                self.freezes(frozen, at);
             }
         }
     }
 
-    fn freezes(&mut self, frozen: S::Frozen) {
+    /// The home had frozen by `at`. What people had just done there, it did not see.
+    fn freezes(&mut self, frozen: S::Frozen, at: Instant) {
         if let Some(mv) = &mut self.moving {
             mv.at = At::Frozen(frozen);
             self.had_before_move = values(self.changes.tree(mv.from));
-            self.froze_at = self.step;
+            let unseen = at - FREEZING - self.rule().watch_lag - INSTANT;
+            let first = self.acts.iter().find(|(when, _)| *when >= unseen);
+            self.froze_at = first.map_or(self.step, |(_, step)| *step);
         }
         self.note("frozen".into());
     }
@@ -184,14 +198,15 @@ impl<S: System> Sim<'_, S> {
     /// Whether machine `m`, which is about to start, went down after it froze and before
     /// anybody heard the answer.
     pub(super) async fn has_frozen(&mut self, m: MachineId) -> bool {
-        match &mut self.moving {
+        let asked = match &mut self.moving {
             Some(Move {
                 from,
                 at: At::Freezing { asked, .. },
                 ..
-            }) if *from == m => *asked = false,
+            }) if *from == m => asked.take().unwrap_or_else(now),
             _ => return false,
-        }
+        };
+        let at = self.died[m].unwrap_or(asked);
         for _ in 0..TRIES {
             let machine = self.machine(m);
             let (tracker, ctx) = (machine.tracker.clone(), machine.ctx.clone());
@@ -201,7 +216,7 @@ impl<S: System> Sim<'_, S> {
                 .await;
             match frozen {
                 Ok(Some(frozen)) if !died => {
-                    self.freezes(frozen);
+                    self.freezes(frozen, at);
                     return true;
                 }
                 Ok(None) if !died => return false,
@@ -349,7 +364,7 @@ impl<S: System> Sim<'_, S> {
                     at: At::Freezing {
                         ctx: CancellationToken::new(),
                         answer: Arc::default(),
-                        asked: false,
+                        asked: None,
                     },
                 });
             }
@@ -438,7 +453,7 @@ impl<S: System> Sim<'_, S> {
             };
             if give_up {
                 ctx.cancel();
-                if !asked {
+                if asked.is_none() {
                     return;
                 }
             }

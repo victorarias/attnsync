@@ -1,0 +1,3 @@
+The power went when a new file was durable at its path but not yet gone from the stage, and
+a person moved it to another folder and edited it in place. Recovery made a conflict copy
+of it, which was the same file.

@@ -1,0 +1,3 @@
+An engine died in a delete, without a power loss, and a person moved the folder that the
+file came from. Recovery did not sync that folder, so a power loss after it brought the
+file back there, and it was the same file as the one in the trash.

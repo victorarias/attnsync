@@ -11,8 +11,10 @@
 //!   on XFS.
 //! - What was at a user's path is moved, never unlinked: back to its path, to a
 //!   conflict copy, or to the trash. The one exception is such a file with two
-//!   names: its name in the stage is removed, because the other one stays
-//!   ([`Env::drop_stage_name`]).
+//!   names: its name in the stage is removed, because the other one stays, also where
+//!   a person has moved it since ([`Env::drop_stage_name`]). Known limit: it keeps both
+//!   names if it left the folder, if it is where nothing can be read, or if somebody
+//!   moves it once more in the seconds of that search. Nothing is lost by that.
 //! - Only what equals the expected old content or the new content goes to the
 //!   trash. An inode number proves nothing about content: it can be edited in
 //!   place, and ext4 reuses numbers.
@@ -109,9 +111,12 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         let parent_usable = self.sync_folder(&parent_abs).await?;
         if staged {
             self.sync_folder(self.ctx.stage_dir).await?;
-            if parent_usable {
-                let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
-                self.drop_stage_name(&stage_abs, &target_abs).await?;
+            let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
+            let dropped = parent_usable && self.drop_stage_name(&stage_abs, &target_abs).await?;
+            // Only a power loss leaves a second name or brings one back, and it ends the
+            // engine. Whoever knows how the call ended has none to look for.
+            if !dropped && matches!(change, Change::Unknown) {
+                self.drop_stage_name_if_moved(&stage_abs).await?;
             }
         }
         match intent.op {
@@ -728,8 +733,15 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     }
 
     /// If a power loss left one file under two names, removes the one in the
-    /// stage. The content stays under `other_abs`. True if it did.
+    /// stage. The content stays under `other_abs`, unless that is a name in the stage too.
+    /// True if it did.
     async fn drop_stage_name(&self, stage_abs: &Path, other_abs: &Path) -> Result<bool, SwapError> {
+        let id = |meta: crate::Meta| (meta.device, meta.inode);
+        let other_dir = folder_meta(self.disk, other_abs.parent().unwrap_or(other_abs)).await?;
+        let stage_dir = folder_meta(self.disk, self.ctx.stage_dir).await?;
+        if other_dir.map(id) == stage_dir.map(id) {
+            return Ok(false);
+        }
         let mut found = Vec::new();
         for abs in [stage_abs, other_abs] {
             match self.disk.lstat(abs).await {
@@ -747,6 +759,66 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         self.disk.remove_file(stage_abs).await?;
         self.disk.sync_dir(self.ctx.stage_dir).await?;
         Ok(true)
+    }
+
+    /// The same if a person has moved the file, or a folder above it, while the engine was
+    /// down: the other name can be anywhere in the folder. What the op was is settled as if
+    /// the stage had been empty, so a power loss after this changes nothing.
+    async fn drop_stage_name_if_moved(&self, stage_abs: &Path) -> Result<(), SwapError> {
+        if let Some(other_abs) = self.other_name(stage_abs).await? {
+            self.drop_stage_name(stage_abs, &other_abs).await?;
+        }
+        Ok(())
+    }
+
+    /// Where else in the folder the file in the stage is, also below an ignored path. It
+    /// makes the names in every folder durable: the one that the file came from can be
+    /// anywhere too, and would have it back after a power loss. A folder that cannot be
+    /// read is passed over.
+    ///
+    /// Receipt: 1.7 to 2.7 s for 39,000 files in 1,560 folders on btrfs. A folder has one
+    /// note at a time, so this runs once after an engine died in an apply, and the scan
+    /// that follows reads all of the folder anyway.
+    async fn other_name(&self, stage_abs: &Path) -> Result<Option<PathBuf>, SwapError> {
+        let staged = match self.disk.lstat(stage_abs).await {
+            Ok(meta) => (meta.device, meta.inode),
+            Err(e) if is_passed_over(&e) => return Ok(None),
+            Err(e) => return Err(SwapError::Io(e)),
+        };
+        // The stage and the folder's own trash. By its number, because a disk that does not
+        // tell case apart can spell it in another way.
+        let ours = self.disk.lstat(&self.ctx.root.join(".attn")).await?;
+        let ours = (ours.device, ours.inode);
+        let mut left = vec![self.ctx.root.to_path_buf()];
+        let mut found = None;
+        while let Some(dir_abs) = left.pop() {
+            if !self.sync_folder(&dir_abs).await? {
+                continue;
+            }
+            let entries = match self.disk.read_dir(&dir_abs).await {
+                Ok(entries) => entries,
+                Err(e) if is_passed_over(&e) => continue,
+                Err(e) => return Err(SwapError::Io(e)),
+            };
+            for entry in entries {
+                let abs = dir_abs.join(&entry.name);
+                let meta = match self.disk.lstat(&abs).await {
+                    Ok(meta) => meta,
+                    Err(e) if is_passed_over(&e) => continue,
+                    Err(e) => return Err(SwapError::Io(e)),
+                };
+                let id = (meta.device, meta.inode);
+                if meta.file_type == FileType::Dir {
+                    // No rename leaves the filesystem.
+                    if id != ours && id.0 == staged.0 {
+                        left.push(abs);
+                    }
+                } else if id == staged {
+                    found = Some(abs);
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub(crate) async fn trash(&self, src_abs: &Path, rel: &NfcPath) -> Result<PathBuf, SwapError> {
@@ -860,6 +932,13 @@ fn with_original(row: PathRow, original: Option<NfcPath>) -> PathRow {
         original: original.filter(|_| row.is_conflict),
         ..row
     }
+}
+
+/// Whether nothing that a person could have moved can be seen there.
+fn is_passed_over(e: &io::Error) -> bool {
+    is_missing_or_not_dir(e)
+        || is_special_file_error(e)
+        || e.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// Whether a rename failed because the folder cannot take the entry: it does not

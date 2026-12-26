@@ -5,7 +5,7 @@
 )]
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -566,4 +566,77 @@ async fn real_disk_swapback_user_child_held_fd_and_cross_fs_fallback_trash() {
     assert_eq!(pruned, 1);
 
     store.close().await.unwrap();
+}
+
+/// A second hard link is what btrfs leaves of a delete whose power went. The person has
+/// moved the file since, and edited it in place.
+#[tokio::test]
+async fn a_second_name_in_the_stage_goes_wherever_a_person_moved_the_file() {
+    let (_tmp, base) = temp_root();
+    let root = base.join("folder");
+    let (attn_dir, trash_dir) = (root.join(".attn"), base.join("trash"));
+    let (stage_dir, marker) = (attn_dir.join("stage"), attn_dir.join("marker"));
+    let moved = root.join("notes/old/moved.md");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"marker").unwrap();
+    std::fs::write(&moved, b"edited").unwrap();
+    std::fs::hard_link(&moved, stage_dir.join("stage-1")).unwrap();
+
+    let disk = RealDisk::new();
+    let store = Store::open(
+        &base.join("index.sqlite"),
+        DbBackend::Native,
+        Role::Outpost,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let deleted = NewIntent {
+        op: IntentOp::Delete,
+        path: NfcPath::parse("doc.md").unwrap(),
+        to_path: None,
+        agreed_from: None,
+        stage_path: "stage-1".into(),
+        stage_inode: disk.lstat(&moved).await.unwrap().inode,
+        parent_was_ro: false,
+        target_was_ro: false,
+        expected: Some(EntryKind::File {
+            hash: blake3_hash(b"as it was"),
+            exec: false,
+        }),
+        new_entry: None,
+        written: None,
+        agreed_stamp: None,
+        accepted: None,
+        bump_counter: true,
+        original: None,
+    };
+    store.insert_intent(deleted).await.unwrap();
+    let ctx = SwapContext {
+        root: &root,
+        stage_dir: &stage_dir,
+        marker_abs: &marker,
+        trash_dir: &trash_dir,
+        fs_behavior: disk.fs_behavior(&attn_dir).await.unwrap(),
+        ignores: &IgnoreList::new(vec![]),
+        machine: &MachineTag::parse("host").unwrap(),
+        stage_alloc: &StageAllocator::new(1),
+        accepted_keep_last: 16,
+        hook: None,
+        cancel: &NEVER,
+    };
+    recover_intents(&disk, &RealClock, &store, &ctx)
+        .await
+        .unwrap();
+
+    assert!(store.list_intents().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&stage_dir).unwrap().count(), 0);
+    let top = std::fs::read_dir(&root).unwrap();
+    let mut top: Vec<_> = top.map(|e| e.unwrap().file_name()).collect();
+    top.sort();
+    assert_eq!(top, [".attn", "notes"], "no copy of it");
+    assert_eq!(std::fs::read(&moved).unwrap(), b"edited");
+    assert_eq!(std::fs::metadata(&moved).unwrap().nlink(), 1);
 }

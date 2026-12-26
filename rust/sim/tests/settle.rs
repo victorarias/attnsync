@@ -569,6 +569,163 @@ fn a_file_left_under_two_names_is_one_file_again() {
     assert!(both > 0, "no seed left the file under both names");
 }
 
+/// The power goes when only the folder that a file moved into is durable, so btrfs has the
+/// file under both names. Before the engine is back, a person moves it and edits it in
+/// place. It stays one file, where the person put it.
+#[test]
+fn a_file_left_under_two_names_stays_where_a_person_moved_it() {
+    let doc = Path::new("/folder/doc.md");
+    let moved = Path::new("/folder/d/e/moved.md");
+    let edit = b"EDITED WHERE IT IS NOW";
+    let bytes = |body: &[u8]| StagedContent::Bytes {
+        bytes: body.to_vec(),
+        hash: Hash(*blake3::hash(body).as_bytes()),
+        exec: false,
+        mtime: std::time::UNIX_EPOCH,
+    };
+    for op in [IntentOp::Create, IntentOp::Delete, IntentOp::Replace] {
+        let mut both = 0;
+        // The engine dies after each of its calls once, and the seed says whether the old
+        // name stays. The power goes a second time after each call of the recovery once.
+        let runs = (0..12).flat_map(|after| (20_400..20_404).map(move |seed| (after, seed)));
+        for (again, (after, seed)) in (0..12).flat_map(|n| runs.clone().map(move |run| (n, run))) {
+            block_on(seed, async {
+                let rig = match op {
+                    IntentOp::Replace => Rig::with_pending_replace(seed).await,
+                    _ => Rig::new(&StorageConfig::default(), seed).await,
+                };
+                let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+                let alloc = StageAllocator::new(1);
+                let ctx = rig.context(&parts, &alloc, None);
+                let path = NfcPath::parse("doc.md").unwrap();
+                let meta = ApplyMeta {
+                    accepted: Some(("outpost-1".into(), 55)),
+                    bump_counter: true,
+                    ..ApplyMeta::default()
+                };
+                match op {
+                    // A save of a person came out of the swap and is on its way to its copy.
+                    IntentOp::Replace => {
+                        rig.write("/folder/doc.md", b"NEW");
+                        rig.write("/folder/.attn/stage/stage-1", b"A SAVE");
+                    }
+                    IntentOp::Delete => rig.write("/folder/doc.md", b"OLD"),
+                    _ => {}
+                }
+                rig.st.arm(Fault {
+                    after,
+                    kind: FaultKind::CrashAfter {
+                        lose_unsynced: false,
+                    },
+                    under: None,
+                });
+                let (disk, clock) = (&rig.disk, rig.st.clock());
+                let _ = match op {
+                    IntentOp::Create => {
+                        apply_create(disk, &clock, &rig.store, &ctx, path, bytes(b"NEW"), meta)
+                            .await
+                    }
+                    IntentOp::Delete => {
+                        let old = file_kind(b"OLD");
+                        apply_delete(disk, &clock, &rig.store, &ctx, path, old, meta).await
+                    }
+                    _ => rig.recover().await.map(|_| SwapOutcome::TargetMissing),
+                };
+                rig.st.disarm();
+                // Another program syncs the folder that the file went to, and the power goes.
+                let to = if op == IntentOp::Delete {
+                    STAGE
+                } else {
+                    FOLDER
+                };
+                let disk = rig.st.restart();
+                disk.sync_dir(Path::new(to)).await.unwrap();
+                rig.st.arm(Fault {
+                    after: 0,
+                    kind: FaultKind::CrashBefore {
+                        lose_unsynced: true,
+                    },
+                    under: None,
+                });
+                let _ = disk.make_dir(Path::new("/probe")).await;
+                rig.st.disarm();
+                let rig = rig.restart().await;
+                if rig.st.files_with_two_names().is_empty() {
+                    return;
+                }
+                both += 1;
+                let from = match op {
+                    IntentOp::Replace => {
+                        let tree = rig.st.tree(Path::new(FOLDER), &[".attn"]);
+                        let copy = tree.keys().find(|path| path.contains(".sync-conflict-"));
+                        Path::new(FOLDER).join(copy.expect("the save is in its copy"))
+                    }
+                    _ => doc.to_path_buf(),
+                };
+                rig.st.user_mkdir(moved.parent().unwrap()).unwrap();
+                rig.st.user_rename(&from, moved).unwrap();
+                rig.st.user_write(moved, edit, false).unwrap();
+
+                rig.st.arm(Fault {
+                    after: again,
+                    kind: FaultKind::CrashAfter {
+                        lose_unsynced: true,
+                    },
+                    under: None,
+                });
+                let _ = rig.recover().await;
+                rig.st.disarm();
+                let rig = rig.restart().await;
+                rig.recover().await.unwrap();
+                let at = format!("{op:?}, after {after}, seed {seed}, again after {again}");
+                assert_eq!(rig.st.files_with_two_names(), vec![], "{at}");
+                let tree = rig.st.tree(Path::new(FOLDER), &[".attn"]);
+                let with_edit = tree.iter().filter(
+                    |(_, item)| matches!(item, Item::File { content, .. } if content == edit),
+                );
+                let with_edit: Vec<&String> = with_edit.map(|(path, _)| path).collect();
+                assert_eq!(with_edit, ["d/e/moved.md"], "{at}");
+                assert!(rig.store.list_intents().await.unwrap().is_empty(), "{at}");
+                // A delete took the file out of its place, or it would not be in the stage. A
+                // file that is somewhere else does not say that it was ever put at its path.
+                let accepted = rig.store.list_accepted("outpost-1", &[55]).await.unwrap();
+                match op {
+                    IntentOp::Create => assert!(accepted.is_empty(), "{at}"),
+                    _ => assert_eq!(accepted.len(), 1, "{at}"),
+                }
+            });
+        }
+        assert!(both > 0, "{op:?}: no seed left the file under both names");
+    }
+}
+
+/// On a disk that does not tell case apart, the engine's own folder can be spelled in
+/// another way. What is in the stage has no second name because of that.
+#[test]
+fn the_stage_is_no_second_name_however_its_folder_is_spelled() {
+    for spelled in [".attn", ".Attn", ".ATTN"] {
+        block_on(20_450, async {
+            let cfg = StorageConfig {
+                case_insensitive: true,
+                ..StorageConfig::default()
+            };
+            let rig = Rig::with_pending_replace_of("doc.md", &cfg, 20_450).await;
+            if spelled != ".attn" {
+                let (from, to) = (Path::new("/folder/.attn"), Path::new(FOLDER).join(spelled));
+                rig.st.user_rename(from, &to).unwrap();
+            }
+            // A swap took the save of a person out, and the engine died.
+            rig.write("/folder/doc.md", b"NEW");
+            rig.write("/folder/.attn/stage/stage-1", b"USER-SAVE");
+            rig.recover().await.unwrap();
+            let tree = rig.st.tree(Path::new(FOLDER), &[spelled]);
+            let is_save =
+                |item: &Item| matches!(item, Item::File { content, .. } if content == b"USER-SAVE");
+            assert!(tree.values().any(is_save), "{spelled}: {tree:?}");
+        });
+    }
+}
+
 /// A save that belongs in `doc.md` whose own folder cannot take it goes to the
 /// nearest one that can.
 #[test]

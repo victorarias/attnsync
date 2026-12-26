@@ -4683,18 +4683,29 @@ fn probes_a_through_k_and_conflict_dedupe_content_check() {
     });
 }
 
-/// A download that ends at every crash point of the apply beside it, if there is
-/// one: it syncs the stage.
-struct DownloadEnds(Option<MemDisk>);
+/// A download that ends at every crash point of the apply beside it, or another program
+/// that saves there: each of these folders is synced.
+struct OthersSync(MemDisk, Vec<PathBuf>);
 
-impl SwapHook for DownloadEnds {
+impl SwapHook for OthersSync {
     fn on_point(&self, _: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
-            if let Some(disk) = &self.0 {
-                let _ = disk.sync_dir(Path::new(STAGE)).await;
+            for dir in &self.1 {
+                let _ = self.0.sync_dir(dir).await;
             }
         })
     }
+}
+
+/// What the runs of the sweep are about.
+#[derive(Clone, Copy, PartialEq)]
+enum Aim {
+    Any,
+    /// An entry moves aside as a conflict copy.
+    MovesAside,
+    /// The power goes when a file is durable under its new name only, and somebody moves it
+    /// or its folder before the engine is back.
+    TwoNames,
 }
 
 #[test]
@@ -4702,12 +4713,16 @@ fn c421_randomized_crash_downtime_user_action_recovery_fault_power_loss_sweep() 
     // Item 11: random apply -> crash at random write -> random user action while
     // down -> crash or failing write inside recovery -> clean recovery ->
     // immediate power loss -> verify ledger + store/disk + RO invariants!
-    for_each_seed("swap", 500, |seed| crash_and_recover(seed, false));
-    // The same for an entry that moves aside as a conflict copy.
-    for_each_seed("conflict-copy", 200, |seed| crash_and_recover(seed, true));
+    for_each_seed("swap", 500, |seed| crash_and_recover(seed, Aim::Any));
+    for_each_seed("conflict-copy", 200, |seed| {
+        crash_and_recover(seed, Aim::MovesAside);
+    });
+    for_each_seed("two-names", 500, |seed| {
+        crash_and_recover(seed, Aim::TwoNames);
+    });
 }
 
-fn crash_and_recover(seed: u64, moves_aside: bool) {
+fn crash_and_recover(seed: u64, aim: Aim) {
     {
         let round = seed;
         block_on(seed, async move {
@@ -4778,10 +4793,15 @@ fn crash_and_recover(seed: u64, moves_aside: bool) {
             agree(&store, &["d", "d/e", "jd", "ro"], &[]).await;
 
             // Pick a random apply op + crash fault at a random write.
-            let op_choice = if moves_aside { 8 } else { rng.below(8) };
+            let op_choice = match aim {
+                Aim::Any => rng.below(8),
+                Aim::MovesAside => 8,
+                Aim::TwoNames => [0, 3, 5, 8][rng.index(4)],
+            };
             let target_rel = match op_choice {
                 8 => ["a.md", "d/c1.md", "d/e/f.md", "ro/r1.md", "d/e", "ro"][rng.index(6)],
                 0..=2 => ["a.md", "d/c1.md", "d/e/f.md", "ro/r1.md"][rng.index(4)],
+                3 if aim == Aim::TwoNames => ["d/new.md", "ro/new.md"][rng.index(2)],
                 3 => "ro/new.md",
                 4 => "d/newdir",
                 5 => ["a.md", "d/e/f.md", "ro/r1.md"][rng.index(3)],
@@ -4855,8 +4875,18 @@ fn crash_and_recover(seed: u64, moves_aside: bool) {
                 }
             });
             // Not drawn from `rng`, which would change what the corpus seeds do.
-            let syncs = Rng::new(!seed).chance(40);
-            let hook = SaveFirst(save, DownloadEnds(syncs.then(|| disk.clone())));
+            let mut syncs = Vec::new();
+            if Rng::new(!seed).chance(40) {
+                syncs.push(PathBuf::from(STAGE));
+            }
+            if aim == Aim::TwoNames {
+                let to = match op_choice {
+                    5 => PathBuf::from(STAGE),
+                    _ => (Path::new(FOLDER).join(target_rel).parent().unwrap()).to_path_buf(),
+                };
+                syncs = vec![to];
+            }
+            let hook = SaveFirst(save, OthersSync(disk.clone(), syncs));
             let ctx = make_ctx(beh, &ignores, &machine, &alloc, Some(&hook));
 
             st.arm(Fault {
@@ -5016,7 +5046,10 @@ fn crash_and_recover(seed: u64, moves_aside: bool) {
                     .is_ok_and(|m| m.file_type == attnsync_disk::FileType::Dir && m.owner_writable),
                 None => true,
             };
-            let user_action = rng.below(12);
+            let user_action = match aim {
+                Aim::TwoNames => [5, 8, 9, 11][rng.index(4)],
+                _ => rng.below(12),
+            };
             let user_payload = format!("U-DOWN-{round}").into_bytes();
             let drop_from_ledger =
                 |ledger: &mut BTreeSet<Vec<u8>>, tree: &BTreeMap<String, Item>, key: &str| {
@@ -5143,7 +5176,50 @@ fn crash_and_recover(seed: u64, moves_aside: bool) {
                 _ => {} // No downtime action.
             }
 
-            let parent_moved = matches!(user_action, 5 | 8 | 9) && parent_rel_opt.is_some();
+            // The file itself goes to another folder, or went with its parent, and is edited in
+            // place there. Draws of its own, so that the seeds in the corpus stay what they are.
+            let mut later = Rng::new(seed.rotate_left(32));
+            let now_tree = st.tree(Path::new(FOLDER), &[".attn"]);
+            let is_file = |rel: &&String| matches!(now_tree.get(*rel), Some(Item::File { .. }));
+            let name = Path::new(&seen_rel).file_name().unwrap().to_str().unwrap();
+            let mut there = now_tree
+                .keys()
+                .filter(is_file)
+                .find(|rel| **rel == seen_rel || rel.contains(".sync-conflict-"))
+                .cloned();
+            match user_action {
+                5 | 8 | 9 => {
+                    let mut files = now_tree.keys().filter(is_file);
+                    there = files
+                        .find(|rel| {
+                            (rel.contains("-moved/") || rel.contains("-aside/"))
+                                && rel.ends_with(name)
+                        })
+                        .cloned();
+                }
+                11 if parent_writable => {
+                    if let Some(rel) = &mut there {
+                        let to = Path::new(FOLDER).join("elsewhere/here.md");
+                        st.user_mkdir(to.parent().unwrap()).unwrap();
+                        // Not out of a read-only folder.
+                        if st.user_rename(&Path::new(FOLDER).join(&*rel), &to).is_ok() {
+                            "elsewhere/here.md".clone_into(rel);
+                        }
+                    }
+                }
+                _ => there = None,
+            }
+            if let Some(rel) = there.filter(|_| later.chance(50)) {
+                let tree = st.tree(Path::new(FOLDER), &[".attn"]);
+                let edited = format!("U-LATER-{round}").into_bytes();
+                if st
+                    .user_write(&Path::new(FOLDER).join(&rel), &edited, false)
+                    .is_ok()
+                {
+                    drop_from_ledger(&mut ledger, &tree, &rel);
+                    ledger.insert(edited);
+                }
+            }
 
             // Recovery attempt #1: inject a random crash OR failing write INSIDE recovery!
             if let Ok(store2) = Store::open(
@@ -5248,14 +5324,11 @@ fn crash_and_recover(seed: u64, moves_aside: bool) {
                     );
                 }
             }
-            // If the user moved the parent, or the file itself, while the engine
-            // was down, the second name is where recovery cannot find it. The two
-            // names stay one file: the moved one and the copy in the trash, or
-            // after a rejected delete two files in the folder, which both sync.
-            // Nothing is lost.
+            // Also if the user moved the parent, or the file itself, while the engine
+            // was down.
             let twice = st.files_with_two_names();
             assert!(
-                twice.is_empty() || parent_moved,
+                twice.is_empty(),
                 "round {round} (seed {seed:#x}, op={op_choice}, ua={user_action}): one file under two names: {twice:?}"
             );
             let folder_tree = st.tree(Path::new(FOLDER), &[".attn"]);

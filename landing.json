@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "8e2833e6461bcd0a54e414046820d80bf4b7be5d",
+  "head": "95762a05950b5c6bed99bb0df9507debbbdb2810",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 463.459,
+    "ranOn": "95762a05950b5c6bed99bb0df9507debbbdb2810"
+  },
+  "noMediaReason": "only the simulation's judge and its tests change; nothing a person sees",
+  "recordings": []
+}

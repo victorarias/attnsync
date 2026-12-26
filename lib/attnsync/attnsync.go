@@ -139,6 +139,10 @@ func (e *Engine) Configure(cfg config.Configuration) error {
 	return nil
 }
 
+// Scan scans the folder and returns once every change made before the call is
+// in the index.
+func (e *Engine) Scan(folder string) error { return e.model.ScanFolder(folder) }
+
 func (e *Engine) Subscribe(mask events.EventType) events.Subscription {
 	return e.events.Subscribe(mask)
 }

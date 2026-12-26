@@ -211,6 +211,8 @@ func (p *peer) handle(c command, reply map[string]any) error {
 		}
 		reply["snapshot"] = encodeSnapshot(s)
 		return nil
+	case "scan":
+		return p.engine.Scan(p.cfg.FolderID)
 	case "disconnect":
 		p.disconnect()
 		return nil

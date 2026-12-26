@@ -136,6 +136,7 @@ Every line has `"kind"`.
 | cmd | Arguments | Effect | Reply fields |
 |---|---|---|---|
 | `snapshot` | none | `Engine.Snapshot(folder_id, peer_device_id)` | `snapshot`: object below |
+| `scan` | none | `Engine.Scan(folder_id)`: replies once every change made before the command is in the index. The Rust peer does not have it: `wait_path` says when it has seen a change. | none |
 | `disconnect` | none | Cancels the current `ServeConn` and waits for it to return (its `conn_ended` line comes first). No-op when nothing is served. | none |
 | `connect` | `socket`: path of a listening unix stream socket | Dials `socket` and serves the connection with `ServeConn`. Replies once dialled; an error if a stream is still being served. | none |
 | `shutdown` | none | Ends any stream, stops the engine, waits for it, replies, exits with status 0. | none |

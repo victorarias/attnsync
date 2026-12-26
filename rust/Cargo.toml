@@ -14,6 +14,7 @@ attnsync-disk = { path = "disk" }
 attnsync-engine = { path = "engine" }
 attnsync-kernel = { path = "kernel" }
 attnsync-link = { path = "link" }
+attnsync-sim = { path = "sim" }
 attnsync-store = { path = "store" }
 blake3 = "1.8"
 caseless = "0.2"

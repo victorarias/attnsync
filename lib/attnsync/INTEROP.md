@@ -6,7 +6,9 @@ same files. One engine runs in the test process (the Go engine, through
 the Go one in `cmd/attnsync-peer`. The Rust engine has a peer program too
 (`rust/attnsync-peer`). It takes the same settings and commands, but its engine
 has its own protocol, so it only speaks with itself. Its tests are in
-`rust/attnsync-peer/tests/`. "The Rust peer" below says what differs.
+`rust/attnsync-peer/tests/`. "The Rust peer" below says what differs. One of the
+tests, `differential.rs`, runs two Go peers beside two Rust peers, does the same
+to the files of both pairs, and compares what is there in the end.
 
 ```
                       go test (lib/attnsync/interop_test.go)

@@ -55,6 +55,19 @@ ci)
 	: "${ATTNSYNC_SIM_SEED_BASE:?ci draws fresh seeds from ATTNSYNC_SIM_SEED_BASE}"
 	PROPTEST_CASES=${PROPTEST_CASES:-4096} ATTNSYNC_SIM_SEEDS=${ATTNSYNC_SIM_SEEDS:-2000} \
 		cargo test --workspace --locked
+	# Beside the Go engine, on the same operations. It needs Go, and fails without it. A seed
+	# takes half a minute, so the gate leaves these out. cargo passes if a name matches no
+	# test, so look for each name first.
+	differential=(cargo test -p attnsync-peer --test differential --locked --)
+	names=(both_engines_end_with_the_same where_the_engines_differ)
+	listed=$("${differential[@]}" --ignored --list)
+	for name in "${names[@]}"; do
+		grep -qx "$name: test" <<<"$listed" || {
+			echo "rust-checks.sh: no ignored test $name" >&2
+			exit 1
+		}
+	done
+	ATTNSYNC_SIM_SEEDS=5 "${differential[@]}" --ignored --exact --nocapture "${names[@]}"
 	;;
 *)
 	echo "usage: rust-checks.sh gate|ci" >&2

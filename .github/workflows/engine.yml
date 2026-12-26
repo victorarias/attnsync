@@ -35,6 +35,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # The differential test compares with the Go engine.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Install the toolchain from rust/rust-toolchain.toml
         working-directory: rust
         run: rustup toolchain install

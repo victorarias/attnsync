@@ -94,6 +94,7 @@ dependencies = [
  "attnsync-engine",
  "attnsync-kernel",
  "attnsync-link",
+ "attnsync-sim",
  "blake3",
  "postcard",
  "serde",

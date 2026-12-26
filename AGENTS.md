@@ -15,7 +15,10 @@ being built to replace it (plot `s-0s7rx7` in attn's garden).
 - CI on every push to `main` (`.github/workflows/engine.yml`) runs the Go
   tests and `scripts/rust-checks.sh ci` on Linux and macOS, with fresh
   simulation seeds drawn from the commit, and `cargo-mutants` on `rust/kernel/`
-  whenever `rust/kernel/` changes. Nothing is scheduled.
+  whenever `rust/kernel/` changes. The `ci` checks also compare this engine
+  with the Go one on the same operations
+  (`rust/attnsync-peer/tests/differential.rs`), which takes too long for the
+  gate. Nothing is scheduled.
 - A failing simulation seed prints the command that replays it
   (`ATTNSYNC_SIM_SEED=0x… cargo test …`). Its fix lands with the seed in
   `rust/corpus/sim/<system>/`, which every later run replays.

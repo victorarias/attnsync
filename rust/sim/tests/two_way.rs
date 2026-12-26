@@ -588,6 +588,24 @@ fn catches_an_old_version_from_before_all_last_agreed() {
     caught_by::<PUTS_BACK_WHAT_IS_GONE>(&script, Kind::Returned);
 }
 
+/// Outpost 2 was in sync after the delete, so the file cannot be on its way to it. Outpost 1 is
+/// silent and never had the file, so they have not all agreed that it is gone.
+#[test]
+fn catches_an_old_version_from_before_the_outpost_was_last_in_sync() {
+    let script = [
+        Step::Silence(1),
+        write(2, "b.md", "deleted"),
+        Step::Wait(1_000),
+        delete(2, "b.md"),
+        Step::Wait(1_000),
+        Step::Table(HOME, Table::Lost),
+        Step::Wait(3_000),
+        Step::Silence(1),
+        Step::Wait(1_000),
+    ];
+    caught_by::<PUTS_BACK_WHAT_IS_GONE>(&script, Kind::Returned);
+}
+
 /// An outpost that is in sync with the home after the loss gets nothing from before it any
 /// more. Outpost 2 is silent, so the loss is not over yet.
 #[test]

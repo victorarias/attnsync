@@ -6,7 +6,7 @@
 //! difference that an engine's own write made is a false claim at once: an
 //! engine knows what it is about to do.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use attnsync_clock::Instant;
@@ -47,12 +47,14 @@ pub struct Changes {
     machines: Vec<Seen>,
     /// The home, and all it has held since it became it.
     held_as_home: (MachineId, BTreeSet<Value>),
+    /// Of that, what it has held since each outpost was last in sync with it.
+    held_since_sync: BTreeMap<MachineId, BTreeSet<Value>>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Seen {
     tree: Tree,
-    last: std::collections::BTreeMap<String, Change>,
+    last: BTreeMap<String, Change>,
 }
 
 /// A time in which a link carried nothing and reported no error.
@@ -85,6 +87,7 @@ impl Changes {
             seq: 0,
             machines: vec![Seen::default(); machines],
             held_as_home: Default::default(),
+            held_since_sync: BTreeMap::new(),
         }
     }
 
@@ -92,7 +95,19 @@ impl Changes {
         // One that resumes after nobody took over has sent what it had before, too.
         if self.held_as_home.0 != m {
             self.held_as_home = (m, values(self.tree(m)));
+            self.held_since_sync.clear();
         }
+    }
+
+    /// The home and outpost `o` are in sync, so nothing older is on its way to it.
+    pub fn in_sync(&mut self, o: MachineId) {
+        let holds = values(self.tree(self.held_as_home.0));
+        self.held_since_sync.insert(o, holds);
+    }
+
+    /// What can be on its way from the home to outpost `o`.
+    pub fn can_arrive(&self, o: MachineId) -> &BTreeSet<Value> {
+        self.held_since_sync.get(&o).unwrap_or(&self.held_as_home.1)
     }
 
     /// What the home can have sent.
@@ -122,6 +137,9 @@ impl Changes {
         seen.tree = tree;
         if self.held_as_home.0 == m {
             let holds = values(self.tree(m));
+            for held in self.held_since_sync.values_mut() {
+                held.extend(holds.iter().cloned());
+            }
             self.held_as_home.1.extend(holds);
         }
     }

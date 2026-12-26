@@ -1262,7 +1262,7 @@ impl<'p, S: System> Sim<'p, S> {
         if m == self.home {
             self.home_forgot = true;
             for o in self.outposts() {
-                let sent = self.changes.held_as_home().iter().cloned();
+                let sent = self.changes.can_arrive(o).iter().cloned();
                 self.sent_before_loss.entry(o).or_default().extend(sent);
             }
         }
@@ -1823,6 +1823,7 @@ impl<'p, S: System> Sim<'p, S> {
                 came.clear();
             }
             self.sent_before_loss.remove(&o);
+            self.changes.in_sync(o);
         }
         self.check_answers();
         let found = (0..self.slots.len()).flat_map(|m| self.audits(m)).next();

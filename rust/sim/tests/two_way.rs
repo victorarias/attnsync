@@ -5,8 +5,8 @@
 mod small;
 
 use attnsync_sim::{
-    Act, Fnv, HOME, Item, Kind, MachineId, Outcome, Plan, Rng, Stats, Step, Table, Turn, check,
-    check_corpus, play, run, seeds,
+    Act, Fnv, HOME, Item, Kind, MachineId, Outcome, Plan, Rng, Stats, Step, StorageConfig, Table,
+    Turn, check, check_corpus, play, run, seeds,
 };
 use small::*;
 
@@ -513,6 +513,100 @@ fn what_a_target_sent_can_arrive_after_the_rollback() {
     assert!(arrived > 0);
 }
 
+/// The home sends a file to outpost 2, which has a slow disk, and then goes back to a backup from
+/// before it. A person replaces the file on outpost 1, just before that or just after. The old
+/// version arrives at outpost 2 all the same, when no other machine has it any more, and nobody
+/// can tell outpost 2 what became of it.
+#[test]
+fn what_a_home_sent_can_arrive_after_its_loss() {
+    let slow = StorageConfig {
+        max_latency_us: 100_000,
+        ..StorageConfig::default()
+    };
+    let plan = Plan {
+        disks: vec![StorageConfig::default(), StorageConfig::default(), slow],
+        ..plan_with_home_moves()
+    };
+    let replace = write(1, "b.md", "on top of it");
+    let restored = Step::Table(HOME, Table::AllRestored);
+    // The home hears of the new version first, or never.
+    let before = [replace.clone(), Step::Wait(100), restored.clone()];
+    let after = [restored, replace, Step::Wait(0)];
+    for (then, ms) in [before, after]
+        .iter()
+        .flat_map(|then| (0..200).step_by(20).map(move |ms| (then, ms)))
+    {
+        let begins = [
+            Step::Table(HOME, Table::Saved),
+            Step::Silence(2),
+            write(1, "b.md", "sent"),
+            Step::Wait(1_000),
+            Step::Silence(2),
+            Step::Wait(ms),
+        ];
+        let script = [&begins[..], then, &[Step::Wait(5_000)]].concat();
+        let out = play::<Small<CORRECT>>(1, &plan, &script);
+        assert!(!out.failed(), "{then:?} after {ms} ms: {out}");
+        if ms > 0 {
+            assert_eq!(times_there(&out, "sent"), 1, "{then:?} after {ms} ms");
+        }
+    }
+}
+
+/// The home never had the file, so it cannot be on its way from it, whether a person deleted it
+/// before the home lost its table or after.
+#[test]
+fn catches_an_old_version_that_a_home_without_a_table_never_had() {
+    let lost = Step::Table(HOME, Table::Lost);
+    for then in [
+        [delete(1, "b.md"), Step::Wait(1_000), lost.clone()],
+        [lost, delete(1, "b.md"), Step::Wait(0)],
+    ] {
+        let begins = [
+            Step::Silence(1),
+            write(1, "b.md", "only here"),
+            Step::Wait(1_000),
+        ];
+        let ends = [Step::Silence(1), Step::Wait(3_000)];
+        let script = [&begins[..], &then, &ends].concat();
+        caught_by::<PUTS_BACK_WHAT_IS_GONE>(&script, Kind::Returned);
+    }
+}
+
+/// All agreed that the file is gone before the home lost its table, so nothing can still be on
+/// its way.
+#[test]
+fn catches_an_old_version_from_before_all_last_agreed() {
+    let script = [
+        write(1, "b.md", "deleted"),
+        Step::Wait(1_000),
+        delete(1, "b.md"),
+        Step::Wait(3_000),
+        Step::Table(HOME, Table::Lost),
+        Step::Wait(3_000),
+    ];
+    caught_by::<PUTS_BACK_WHAT_IS_GONE>(&script, Kind::Returned);
+}
+
+/// An outpost that is in sync with the home after the loss gets nothing from before it any
+/// more. Outpost 2 is silent, so the loss is not over yet.
+#[test]
+fn catches_an_old_version_that_arrives_once_the_outpost_is_in_sync() {
+    let script = [
+        Step::Silence(2),
+        write(1, "b.md", "deleted"),
+        Step::Wait(1_000),
+        delete(1, "b.md"),
+        Step::Wait(1_000),
+        Step::Table(HOME, Table::Lost),
+        Step::Wait(1_000),
+        Step::Wait(3_000),
+        Step::Silence(2),
+        Step::Wait(1_000),
+    ];
+    caught_by::<PUTS_BACK_WHAT_IS_GONE_LATE>(&script, Kind::Returned);
+}
+
 /// Nothing is on its way to an outpost that has just lost its list. So what it gets then comes
 /// from the home, and may not be what a person has deleted there. Outpost 1 is silent, so the
 /// loss is not over yet.
@@ -679,6 +773,62 @@ fn catches_the_loss_of_bytes_with_a_new_executable_bit() {
     ];
     let script = [&MOVED[..], &made, &ROLLED_BACK].concat();
     caught_by::<DROPS_THE_LOSER>(&script, Kind::Lost);
+}
+
+fn make_executable(m: MachineId, path: &str) -> Step {
+    let path = path.into();
+    Step::Person(m, Act::SetExecutable { path, exec: true })
+}
+
+/// A person makes a file executable just before the home loses its table, and the bit gives
+/// way. Then every machine goes back to a backup from before the file, and its bytes go too.
+/// Outpost 2 is silent, so that they do not all agree in between.
+#[test]
+fn bytes_can_go_with_a_backup_after_their_bit_gave_way() {
+    let script = [
+        Step::Table(HOME, Table::Saved),
+        Step::Table(1, Table::Saved),
+        Step::Table(2, Table::Saved),
+        write(1, "b.md", "newer than the backups"),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        make_executable(1, "b.md"),
+        Step::Table(HOME, Table::Lost),
+        Step::Wait(3_000),
+        // Nobody sends it to one that has gone back already.
+        Step::Silence(1),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Table(1, Table::AllRestored),
+        Step::Table(2, Table::AllRestored),
+        Step::Silence(1),
+        Step::Silence(2),
+        Step::Wait(3_000),
+    ];
+    let out = play::<Small<CORRECT>>(1, &plan_with_home_moves(), &script);
+    assert!(!out.failed(), "{out}");
+    assert_eq!(times_there(&out, "newer than the backups"), 0);
+}
+
+/// Two machines go back to a backup and lose a file, but the third still has it, and made it
+/// executable. So its bytes have to stay.
+#[test]
+fn catches_the_loss_of_bytes_that_a_backup_left_with_another_bit() {
+    let script = [
+        write(HOME, "b.md", "old"),
+        Step::Wait(1_000),
+        Step::Table(HOME, Table::Saved),
+        Step::Table(1, Table::Saved),
+        write(HOME, "b.md", "new"),
+        Step::Wait(1_000),
+        Step::Silence(2),
+        make_executable(2, "b.md"),
+        Step::Table(1, Table::AllRestored),
+        Step::Table(HOME, Table::AllRestored),
+        Step::Silence(2),
+        Step::Wait(3_000),
+    ];
+    let out = caught_by::<DROPS_THE_LOSER>(&script, Kind::Lost);
+    assert_eq!(times_there(&out, "new"), 1);
 }
 
 /// What a rollback excuses is over once all are in sync again.

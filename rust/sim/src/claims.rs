@@ -45,7 +45,7 @@ struct Change {
 pub struct Changes {
     seq: u64,
     machines: Vec<Seen>,
-    /// The machine that last took the home over, and all it has held since.
+    /// The home, and all it has held since it became it.
     held_as_home: (MachineId, BTreeSet<Value>),
 }
 
@@ -88,11 +88,14 @@ impl Changes {
         }
     }
 
-    pub fn takes_over(&mut self, m: MachineId) {
-        self.held_as_home = (m, values(self.tree(m)));
+    pub fn home_is(&mut self, m: MachineId) {
+        // One that resumes after nobody took over has sent what it had before, too.
+        if self.held_as_home.0 != m {
+            self.held_as_home = (m, values(self.tree(m)));
+        }
     }
 
-    /// What the machine that last took the home over can have sent.
+    /// What the home can have sent.
     pub fn held_as_home(&self) -> &BTreeSet<Value> {
         &self.held_as_home.1
     }

@@ -257,6 +257,8 @@ impl<S: System> Sim<'_, S> {
 
     fn home_is(&mut self, m: MachineId) {
         self.home = m;
+        self.changes.home_is(m);
+        self.sent_before_loss.remove(&m);
         self.moved_at = Some(now());
         self.history.home_is(m);
         self.handling.home_is(m, self.changes.tree(m));
@@ -370,7 +372,6 @@ impl<S: System> Sim<'_, S> {
                     let has = values(self.changes.tree(to));
                     self.had_before_move.retain(|v| has.contains(v));
                     self.home_is(to);
-                    self.changes.takes_over(to);
                     let at = At::TakenOver(BTreeSet::new());
                     Some(Move { from, to, at })
                 } else {

@@ -660,6 +660,9 @@ struct Sim<'p, S: System> {
     not_met: BTreeSet<MachineId>,
     /// What can still arrive at each outpost that a target has served before a rollback.
     sent_by_target: BTreeMap<MachineId, Sent>,
+    /// What the home can have sent to each outpost before it lost its table, until the two are
+    /// in sync again.
+    sent_before_loss: BTreeMap<MachineId, BTreeSet<Value>>,
     /// One of them was the home.
     home_forgot: bool,
     /// When each machine was first seen dead, while it is.
@@ -744,6 +747,7 @@ impl<'p, S: System> Sim<'p, S> {
             follows: BTreeMap::new(),
             not_met: BTreeSet::new(),
             sent_by_target: BTreeMap::new(),
+            sent_before_loss: BTreeMap::new(),
             home_forgot: false,
             died: vec![None; slots.len()],
             home_up: now(),
@@ -1251,7 +1255,14 @@ impl<'p, S: System> Sim<'p, S> {
         self.lost_table.insert(m);
         // Its connections ended with it.
         self.sent_by_target.remove(&m);
-        self.home_forgot |= m == self.home;
+        self.sent_before_loss.remove(&m);
+        if m == self.home {
+            self.home_forgot = true;
+            for o in self.outposts() {
+                let sent = self.changes.held_as_home().iter().cloned();
+                self.sent_before_loss.entry(o).or_default().extend(sent);
+            }
+        }
         self.lost_what_was_agreed(m);
     }
 
@@ -1290,7 +1301,8 @@ impl<'p, S: System> Sim<'p, S> {
     /// replaced it just after: the machine no longer knows that it had sent it. And what a
     /// target had sent comes back after a rollback, wherever a person replaced it: `m` has no
     /// list then that says what became of it. If the old home still has the bytes, the two agree
-    /// on them.
+    /// on them. What the home had sent before it lost its table comes back too, also if a person
+    /// replaced it while it was on its way, but not what the home of now sends.
     fn excuse_what_was_on_its_way(&mut self, m: MachineId, arrived: &BTreeSet<Value>) {
         if self.lost_at.is_empty() {
             return;
@@ -1303,12 +1315,20 @@ impl<'p, S: System> Sim<'p, S> {
             };
             let made = self.ledger.made_by(v);
             let made_there = made.filter(|(_, by)| *by == replaced.1);
+            let has = |m| values(self.changes.tree(m));
             let from_target = self.sent_by_target.get(&m).is_some_and(|sent| {
-                let has = values(self.changes.tree(sent.old_home));
+                let has = has(sent.old_home);
                 let has_the_bytes = has.contains(v) || twin(v).is_some_and(|v| has.contains(&v));
                 sent.what.contains(v) && sent.steps.contains(&replaced.0) && !has_the_bytes
             });
-            if before_loss(replaced) || from_target || made_there.is_some_and(before_loss) {
+            let from_home = self.sent_before_loss.get(&m).is_some_and(|sent| {
+                let is_served =
+                    (self.conns[m].iter()).any(|conn| conn.ended.load(Ordering::SeqCst) & 1 == 0);
+                let from_home_now = is_served && has(self.home).contains(v);
+                sent.contains(v) && !from_home_now
+            });
+            let from_itself = before_loss(replaced) || made_there.is_some_and(before_loss);
+            if from_itself || from_target || from_home {
                 self.ledger.excuse(v);
             }
         }
@@ -1780,6 +1800,7 @@ impl<'p, S: System> Sim<'p, S> {
                         self.lost_table.clear();
                         self.gave_back.clear();
                         self.sent_by_target.clear();
+                        self.sent_before_loss.clear();
                         self.home_forgot = false;
                         self.ledger.loss_is_over(self.changes.tree(self.home));
                     }
@@ -1797,6 +1818,7 @@ impl<'p, S: System> Sim<'p, S> {
             if let Some(came) = self.gave_back.get_mut(&o) {
                 came.clear();
             }
+            self.sent_before_loss.remove(&o);
         }
         self.check_answers();
         let found = (0..self.slots.len()).flat_map(|m| self.audits(m)).next();

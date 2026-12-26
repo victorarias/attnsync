@@ -99,6 +99,11 @@ pub const REFUSES_TO_TAKE_OVER: u8 = 29;
 pub const TAKES_THE_NAME: u8 = 30;
 /// The home sends an outpost that has no list what it no longer has, once, and forgets it.
 pub const SENDS_WHAT_IS_GONE: u8 = 31;
+/// An outpost whose list the home does not trust puts back what is gone there, before it does
+/// anything else.
+pub const PUTS_BACK_WHAT_IS_GONE: u8 = 32;
+/// The same, but only after it has had nothing to do for a while.
+pub const PUTS_BACK_WHAT_IS_GONE_LATE: u8 = 33;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -392,7 +397,8 @@ struct State {
     sessions: BTreeMap<MachineId, Session>,
     /// An outpost: it has said that it has nothing left to do, and heard nothing since.
     is_idle: bool,
-    /// For [`SENDS_WHAT_IS_GONE`]: what the home had, and who got it.
+    /// For the defects that bring back what is gone: what this machine had, and at the home who
+    /// got it.
     gone: Files,
     got_it: BTreeSet<MachineId>,
 }
@@ -1060,6 +1066,7 @@ impl Node {
         line.send(Msg::Hello(agreed_at, offered)).await?;
         let mut home: Option<(u64, Tree)> = None;
         let mut heard_recent = false;
+        let mut was_lost = false;
         let mut said_idle = None;
         // The step under way: an offer without an answer, or a file asked for.
         let mut fetching: Option<(RelPath, Kind, Option<Kind>)> = None;
@@ -1122,7 +1129,12 @@ impl Node {
                     Err(_) => retry_at = Some(self.clock.instant() + RETRY),
                 }
             }
-            let wait_until = retry_at.unwrap_or(self.clock.instant() + PING_EVERY);
+            let nothing_to_do = if self.bug == PUTS_BACK_WHAT_IS_GONE_LATE {
+                2 * RETRY
+            } else {
+                PING_EVERY
+            };
+            let wait_until = retry_at.unwrap_or(self.clock.instant() + nothing_to_do);
             let msg = tokio::select! {
                 biased;
                 () = self.ctx.cancelled() => return Ok(()),
@@ -1131,7 +1143,13 @@ impl Node {
                     if self.bug != STALLS { retry_at = None; }
                     continue
                 }
-                () = self.clock.sleep_until(wait_until) => { retry_at = None; continue }
+                () = self.clock.sleep_until(wait_until) => {
+                    retry_at = None;
+                    if self.bug == PUTS_BACK_WHAT_IS_GONE_LATE && was_lost {
+                        self.put_back_what_is_gone().await?;
+                    }
+                    continue
+                }
             };
             match msg {
                 Msg::View(view, kinds) => {
@@ -1143,6 +1161,10 @@ impl Node {
                     }
                 }
                 Msg::Recent(term, trusted, taken) => {
+                    was_lost = !trusted;
+                    if self.bug == PUTS_BACK_WHAT_IS_GONE && was_lost {
+                        self.put_back_what_is_gone().await?;
+                    }
                     let mut st = self.lock();
                     let offers = std::mem::take(&mut st.table.offers);
                     if trusted {
@@ -1201,6 +1223,15 @@ impl Node {
                 _ => return Err(invalid("not a message for an outpost")),
             }
         }
+    }
+
+    async fn put_back_what_is_gone(&self) -> io::Result<()> {
+        let _work = self.work.lock().await;
+        let gone = std::mem::take(&mut self.lock().gone);
+        for (path, item) in gone {
+            self.put(&path, None, &item).await?;
+        }
+        self.refresh().await
     }
 
     /// What is agreed from now on is from this view of the home, or an older one.

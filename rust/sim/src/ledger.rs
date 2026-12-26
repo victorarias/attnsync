@@ -82,6 +82,9 @@ struct Made {
     was_twin: bool,
     /// When and where people replaced it, or let go of one of two equal ones.
     let_go_by: BTreeSet<(usize, MachineId)>,
+    /// It went when a folder went back to a backup, and nobody had its bytes any more, also
+    /// not with the other executable bit.
+    went_with_a_backup: bool,
     /// Every machine held the same and knew it when a person had replaced this and
     /// it was gone, so nothing brings it back.
     over: bool,
@@ -241,6 +244,7 @@ impl Ledger {
                 from_twin: twin(new).is_some_and(|twin| before.contains(&twin)),
                 was_twin: twin(new).is_some_and(|twin| before.contains(&twin)),
                 let_go_by: BTreeSet::new(),
+                went_with_a_backup: false,
                 over: false,
                 excused: false,
             };
@@ -406,8 +410,12 @@ impl Ledger {
     pub fn goes_back(&mut self, before: &Tree, after: &Tree, others: &[&Tree]) {
         let (had, holds) = (values(before), values(after));
         let elsewhere: BTreeSet<Value> = others.iter().flat_map(|tree| values(tree)).collect();
-        for v in had.difference(&holds).filter(|v| !elsewhere.contains(*v)) {
+        let is_there = |v: &Value| holds.contains(v) || elsewhere.contains(v);
+        for v in had.iter().filter(|v| !is_there(v)) {
             self.excuse(v);
+            if let Some(made) = self.made.get_mut(v) {
+                made.went_with_a_backup = !twin(v).is_some_and(|twin| is_there(&twin));
+            }
         }
         for v in holds.difference(&had) {
             let made = self.made.get_mut(v);
@@ -537,7 +545,8 @@ impl Ledger {
                     !made.was_twin || twin.let_go_by.iter().any(|act| *act != made.by)
                 };
                 let gone = self.made.get(&twin);
-                holds.contains(&twin) || gone.is_some_and(|t| t.was_let_go() && is_another(t))
+                let is_gone = |t: &Made| t.went_with_a_backup || t.was_let_go() && is_another(t);
+                holds.contains(&twin) || gone.is_some_and(is_gone)
             })
     }
 

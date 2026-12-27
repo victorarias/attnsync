@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use attnsync_clock::{Random, RealClock};
 use attnsync_disk::{IgnoreRule, RealDisk};
 use attnsync_engine::{
-    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, WaitRefused,
-    Want,
+    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, GoEra, GoIndex, RoleSpec, SyncState,
+    WaitRefused, Want,
 };
 use attnsync_kernel::{Hash, MachineTag, RelPath};
 use attnsync_link::Link;
@@ -57,6 +57,34 @@ enum Role {
 struct Folder {
     folder_id: String,
     folder_path: PathBuf,
+    /// If the Go engine synced the folder before.
+    go: Option<Go>,
+}
+
+#[derive(Deserialize)]
+struct Go {
+    home: String,
+    index: Option<Index>,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    dir: PathBuf,
+    folder: String,
+    home_device: String,
+}
+
+impl From<Go> for GoEra {
+    fn from(go: Go) -> Self {
+        Self {
+            home: go.home,
+            index: go.index.map(|index| GoIndex {
+                dir: index.dir,
+                folder: index.folder,
+                home_device: index.home_device,
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -215,7 +243,7 @@ async fn run(
             IgnoreRule::new(".DS_Store", true),
         ],
         role: role.clone(),
-        go: None,
+        go: folder.go.map(GoEra::from),
     });
     // As in the names that the Go engine gives to conflict copies.
     let tag: String = config.device_id.chars().take(7).collect();

@@ -19,6 +19,8 @@ being built to replace it (plot `s-0s7rx7` in attn's garden).
   with the Go one on the same operations
   (`rust/attnsync-peer/tests/differential.rs`), which takes too long for the
   gate. Nothing is scheduled.
+- `scripts/shadow` compares the two engines on a copy of a real folder, and
+  measures what each costs. By hand only; it explains itself.
 - A failing simulation seed prints the command that replays it
   (`ATTNSYNC_SIM_SEED=0x… cargo test …`). Its fix lands with the seed in
   `rust/corpus/sim/<system>/`, which every later run replays.

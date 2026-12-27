@@ -8,7 +8,9 @@ the Go one in `cmd/attnsync-peer`. The Rust engine has a peer program too
 has its own protocol, so it only speaks with itself. Its tests are in
 `rust/attnsync-peer/tests/`. "The Rust peer" below says what differs. One of the
 tests, `differential.rs`, runs two Go peers beside two Rust peers, does the same
-to the files of both pairs, and compares what is there in the end.
+to the files of both pairs, and compares what is there in the end. `shadow.rs`
+does so on a copy of a real folder and measures both; `scripts/shadow` starts it,
+by hand only.
 
 ```
                       go test (lib/attnsync/interop_test.go)
@@ -178,7 +180,8 @@ peer> {"cmd":"connect","id":9,"kind":"reply"}
 |---|---|
 | `device_id`, `peer_device_id` | Any text. The first 7 characters of `device_id` name conflict copies, so they may not have what a file name may not have. |
 | `role` | Decides what the engine does: `home` or `outpost`. |
-| `more_folders` | Optional setting: a list of `{"folder_id", "folder_path"}`. All folders share one stream. |
+| `more_folders` | Optional setting: a list of `{"folder_id", "folder_path"}`, each with its own `go` if it needs one. All folders share one stream. |
+| `go` | Optional setting, for a folder that the Go engine synced before: `{"home", "index"}`. `home` names the machine that was the home then, any text, the same on both sides. `index` is for the outpost: `{"dir", "folder", "home_device"}`, a copy of the Go engine's index directory, the folder's ID in it, and the home's device ID in it. |
 | `folder` | Optional in every command: the ID of the folder it is about. Without it, the command is about `folder_id`. |
 | fd 3 | Optional. If it is no socket, the peer waits for `connect`. |
 | `event` | Always `StateChanged` with an empty `folder` and no `time`: something in a snapshot may have changed. |

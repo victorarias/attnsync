@@ -11,7 +11,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -31,6 +32,14 @@ const DEVICES: [&str; 2] = [
 /// failed. The longest that a pair took to rest was 43 s, for 58 small cases on a disk that
 /// others kept busy.
 pub const TRIPWIRE: Duration = Duration::from_secs(600);
+
+/// After how long without news the test looks at what the programs do. That is after the
+/// first ping of a quiet connection and before its deadline, so the connection still stands.
+/// In 33 runs on macOS no pair had no news for so long.
+const LOOK_AFTER: Duration = Duration::from_secs(30);
+
+/// How long the test waits at a time. If one wait takes much longer, the machine stood still.
+const WAKE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -58,6 +67,8 @@ fn go_peer() -> &'static Path {
 struct Machine {
     child: Child,
     stdin: ChildStdin,
+    /// Ends when the program has.
+    reader: JoinHandle<()>,
 }
 
 pub struct Pair {
@@ -76,6 +87,14 @@ pub struct Pair {
     go_index: Option<Value>,
     /// How many bytes went over the streams of [`Self::connect`], both ways.
     carried: Arc<AtomicU64>,
+    /// Nobody has asked for the end of the stream.
+    is_connected: bool,
+    began: (Instant, SystemTime),
+    // For whoever reads why a run failed.
+    ended: Vec<String>,
+    snapshots: [Option<String>; 2],
+    /// The longest that one wait of [`WAKE`] took, and when it was over.
+    longest_wait: (Duration, String),
 }
 
 /// What a program has used since it started.
@@ -144,6 +163,11 @@ impl Pair {
             tripwire,
             go_index,
             carried: Arc::default(),
+            is_connected: false,
+            began: (Instant::now(), SystemTime::now()),
+            ended: Vec::new(),
+            snapshots: [None, None],
+            longest_wait: (Duration::ZERO, String::new()),
         };
         for side in SIDES {
             let own = pair.dir.join(side);
@@ -224,6 +248,7 @@ impl Pair {
 
     pub fn start(&mut self) {
         let (home, outpost) = UnixStream::pair().unwrap();
+        self.is_connected = true;
         for (side, stream) in [home, outpost].into_iter().enumerate() {
             let machine = self.start_one(side, stream);
             self.machines.push(machine);
@@ -264,7 +289,7 @@ impl Pair {
             .unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let lines = self.tell.clone();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
                 let line = serde_json::from_str(&line).unwrap();
                 if lines.send((side, line)).is_err() {
@@ -275,15 +300,20 @@ impl Pair {
         Machine {
             stdin: child.stdin.take().unwrap(),
             child,
+            reader,
         }
     }
 
     /// Both programs end by themselves, which they do only if no task is left.
     pub fn stop(&mut self) {
+        self.will_end();
         for mut machine in std::mem::take(&mut self.machines) {
             writeln!(machine.stdin, "{}", json!({"id": 0, "cmd": "shutdown"})).unwrap();
             assert!(machine.child.wait().unwrap().success());
+            machine.reader.join().unwrap();
         }
+        // The next programs did not say this.
+        self.take_all();
     }
 
     fn ask(&mut self, side: usize, mut command: Value) -> i64 {
@@ -295,14 +325,65 @@ impl Pair {
 
     /// `missing` is for whoever reads why nothing came.
     fn hear(&mut self, missing: impl Fn(&Self) -> Vec<String>) {
-        let Ok((side, line)) = self.lines.recv_timeout(self.tripwire) else {
-            let now = [HOME, OUTPOST].map(|side| self.logged(side));
-            panic!(
-                "no news from {:?}, not the same on both machines: {:?}, logs: {now:?}",
+        let quiet = Instant::now();
+        let mut looks = None;
+        loop {
+            let waits = Instant::now();
+            let heard = self.lines.recv_timeout(WAKE);
+            if waits.elapsed() > self.longest_wait.0 {
+                self.longest_wait = (waits.elapsed(), self.clocks());
+            }
+            if let Ok((side, line)) = heard {
+                let id = line["id"].as_i64();
+                self.take(side, line);
+                let look = id.filter(|id| looks.is_some_and(|looks: [i64; 2]| looks.contains(id)));
+                let Some(look) = look else {
+                    return;
+                };
+                self.replies.remove(&look);
+            } else if quiet.elapsed() >= self.tripwire {
+                panic!(
+                    "no news from {:?}, not the same on both machines: {:?}\n{}",
+                    self.engine,
+                    missing(self),
+                    self.report()
+                );
+            } else if looks.is_none() && quiet.elapsed() >= LOOK_AFTER {
+                looks = Some(self.look());
+            }
+        }
+    }
+
+    /// The test is about to end the stream. A reply comes after all that its program said
+    /// before, so an end that nobody asked for is heard first.
+    fn will_end(&mut self) {
+        if self.is_connected && self.engine == Engine::Attnsync {
+            self.both(&json!({"cmd": "snapshot"}));
+        }
+        self.is_connected = false;
+    }
+
+    fn take_all(&mut self) {
+        while let Ok((side, line)) = self.lines.try_recv() {
+            self.take(side, line);
+        }
+    }
+
+    fn take(&mut self, side: usize, line: Value) {
+        if !line["snapshot"].is_null() {
+            self.snapshots[side] = Some(format!("{}: {}", self.clocks(), line["snapshot"]));
+        }
+        if line["kind"] == "conn_ended" {
+            let ended = format!("{}, {}: {}", self.clocks(), SIDES[side], line["error"]);
+            self.ended.push(ended);
+            // Nobody but this test ends a stream. The Go program can say it after its reply.
+            assert!(
+                self.engine == Engine::Go || !self.is_connected,
+                "a connection of {:?} ended, and nobody asked for it\n{}",
                 self.engine,
-                missing(self)
+                self.report()
             );
-        };
+        }
         match line["kind"].as_str() {
             Some("reply") => {
                 // The Go program does not number its last reply.
@@ -312,6 +393,59 @@ impl Pair {
             Some("ready" | "conn_ended" | "event" | "overflow") => self.news += 1,
             _ => panic!("{} says {line}", SIDES[side]),
         }
+    }
+
+    /// Shows what the programs do while nobody says anything. It decides nothing. Returns the
+    /// ids of what it asked them.
+    fn look(&mut self) -> [i64; 2] {
+        println!(
+            "{}: {:?} has had no news for a while",
+            self.clocks(),
+            self.engine
+        );
+        if cfg!(target_os = "macos") {
+            let show = |program: &str, args: &[&str]| {
+                let shown = Command::new(program).args(args).output();
+                let shown = shown.map_or_else(
+                    |e| e.to_string(),
+                    |shown| String::from_utf8_lossy(&shown.stdout).into_owned(),
+                );
+                println!("{program} {args:?}\n{shown}");
+            };
+            // The bytes that wait in each socket.
+            show("netstat", &["-f", "unix"]);
+            for machine in &self.machines {
+                let pid = machine.child.id().to_string();
+                show("lsof", &["-a", "-U", "-p", &pid]);
+                show("sample", &[&pid, "3", "-mayDie"]);
+            }
+        }
+        [HOME, OUTPOST].map(|side| self.ask(side, json!({"cmd": "snapshot"})))
+    }
+
+    /// The time since this pair began, on the clock that never jumps and on the wall clock.
+    fn clocks(&self) -> String {
+        let (steady, wall) = self.began;
+        let wall = wall.elapsed().unwrap_or_default();
+        format!(
+            "at {:.1} s ({:.1} s on the wall clock)",
+            steady.elapsed().as_secs_f64(),
+            wall.as_secs_f64()
+        )
+    }
+
+    /// What helps to see why a run failed.
+    fn report(&self) -> String {
+        let (longest, when) = &self.longest_wait;
+        format!(
+            "now: {}\nconnections that ended: {:#?}\nlast snapshots: {:#?}\n\
+             longest wait of 1 s: {:.1} s, over {when}\nlogs: {:?}",
+            self.clocks(),
+            self.ended,
+            self.snapshots,
+            longest.as_secs_f64(),
+            [HOME, OUTPOST].map(|side| self.logged(side))
+        )
     }
 
     fn logged(&self, side: usize) -> String {
@@ -340,10 +474,12 @@ impl Pair {
         if self.machines.is_empty() {
             return;
         }
+        self.will_end();
         self.both(&json!({"cmd": "disconnect"}));
     }
 
     pub fn connect(&mut self) {
+        self.is_connected = true;
         // The name of a socket can have only about 100 bytes.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s");
@@ -430,9 +566,9 @@ impl Pair {
             // The Go engine has news as long as somebody makes it scan.
             assert!(
                 started.elapsed() < self.tripwire,
-                "{:?} does not come to rest: {:?}",
+                "{:?} does not come to rest\n{}",
                 self.engine,
-                [HOME, OUTPOST].map(|side| self.logged(side))
+                self.report()
             );
             if scans && self.engine == Engine::Go {
                 self.both(&json!({"cmd": "scan"}));

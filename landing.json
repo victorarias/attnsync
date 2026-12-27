@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "95762a05950b5c6bed99bb0df9507debbbdb2810",
+  "head": "45359e34b80b18e9c08d64ce477b9394dd333b64",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 600.006,
+    "ranOn": "45359e34b80b18e9c08d64ce477b9394dd333b64"
+  },
+  "noMediaReason": "Nothing a person sees changes; the note has a diagram",
+  "recordings": []
+}

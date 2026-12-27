@@ -198,6 +198,8 @@ struct State {
     /// How long after a change its report comes, if a barrier can overtake it.
     late_report: Option<Duration>,
     trace: Fnv,
+    /// How often a file or a folder was synced.
+    syncs: u64,
     fired: Fired,
     init_seq: u64,
 }
@@ -1390,6 +1392,7 @@ impl State {
         let at = self.now();
         self.trace
             .add(format!("{op} {} {at:?}", path.display()).as_bytes());
+        self.syncs += u64::from(op.starts_with("fsync"));
         match self.fault_for(path) {
             None => f(self, None),
             Some(FaultKind::Fail) => {
@@ -1462,6 +1465,7 @@ impl Storage {
             fault: None,
             watches: Vec::new(),
             trace: Fnv::default(),
+            syncs: 0,
             fired: Fired::default(),
             init_seq: 0,
         };
@@ -1631,6 +1635,31 @@ impl Storage {
 
     pub fn trace(&self) -> u64 {
         self.lock().trace.value()
+    }
+
+    /// How often a file or a folder was synced on this machine.
+    pub fn syncs(&self) -> u64 {
+        self.lock().syncs
+    }
+
+    /// The memory that the content of the files takes. A test that measures the engine's
+    /// leaves it out.
+    pub fn content_memory(&self) -> usize {
+        let st = self.lock();
+        let inodes = st.fss.iter().flat_map(|fs| fs.inodes.values());
+        inodes
+            .map(|inode| match &inode.body {
+                Body::File { data, durable } => data.capacity() + durable.capacity(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// How many files the engine has open.
+    pub fn open_files(&self) -> usize {
+        let st = self.lock();
+        let inodes = st.fss.iter().flat_map(|fs| fs.inodes.values());
+        inodes.map(|inode| inode.open_count).sum()
     }
 
     pub fn fired(&self) -> Fired {

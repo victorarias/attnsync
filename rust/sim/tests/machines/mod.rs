@@ -12,16 +12,16 @@ use attnsync_sim::{Item, MemDisk, Rng, SimClock, Storage, StorageConfig, connect
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub struct Machine {
+pub struct Machine<C: Clock = SimClock> {
     pub name: &'static str,
     pub storage: Storage,
-    pub clock: SimClock,
-    pub engine: Engine<MemDisk, SimClock>,
+    pub clock: C,
+    pub engine: Engine<MemDisk, C>,
     pub tracker: TaskTracker,
     ctx: CancellationToken,
 }
 
-impl Machine {
+impl Machine<SimClock> {
     /// Has a folder for each of `folders`: its name, and its home.
     pub fn start(name: &'static str, seed: u64, folders: &[(&str, &str)]) -> Self {
         let storage = Storage::new(&StorageConfig::default(), seed);
@@ -31,6 +31,21 @@ impl Machine {
     /// With what `storage` has. `go` is of all folders.
     pub fn start_on(
         storage: Storage,
+        name: &'static str,
+        seed: u64,
+        folders: &[(&str, &str)],
+        go: Option<GoEra>,
+    ) -> Self {
+        let clock = storage.clock();
+        Self::start_with(storage, clock, name, seed, folders, go)
+    }
+}
+
+impl<C: Clock> Machine<C> {
+    /// The engine waits on `clock`, which tells the time of `storage`.
+    pub fn start_with(
+        storage: Storage,
+        clock: C,
         name: &'static str,
         seed: u64,
         folders: &[(&str, &str)],
@@ -65,7 +80,6 @@ impl Machine {
             random: Rng::new(seed).into_random(),
         };
         let (tracker, ctx) = (TaskTracker::new(), CancellationToken::new());
-        let clock = storage.clock();
         let disk = storage.disk();
         let engine = Engine::open(&cfg, specs, &disk, clock.clone(), &tracker, &ctx);
         Self {
@@ -112,7 +126,7 @@ impl Machine {
 }
 
 /// Nothing in these tests ends a connection.
-pub fn join(a: &Machine, b: &Machine) {
+pub fn join<C: Clock>(a: &Machine<C>, b: &Machine<C>) {
     let (to_b, to_a, _) = connect(1 << 16, 1, &a.storage.life(), &b.storage.life());
     for (machine, peer, link) in [(a, b.name, to_b), (b, a.name, to_a)] {
         let (engine, ctx) = (machine.engine.clone(), machine.ctx.clone());
@@ -124,7 +138,7 @@ pub fn join(a: &Machine, b: &Machine) {
     }
 }
 
-pub async fn stop<const N: usize>(machines: [Machine; N]) {
+pub async fn stop<C: Clock, const N: usize>(machines: [Machine<C>; N]) {
     for machine in &machines {
         machine.ctx.cancel();
     }

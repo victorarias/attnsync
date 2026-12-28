@@ -3938,23 +3938,23 @@ fn a_dropped_wait_does_not_keep_a_large_file_read() {
         folder.wait_scan_current().await.unwrap();
         // It is written faster than it can be read here, so no wait ends.
         let write = async {
-            for i in 0..100 {
+            for i in 0..250 {
                 m.write("large", &vec![i; 17 << 20]);
-                m.sleep(Duration::from_millis(100)).await;
+                m.sleep(Duration::from_millis(10)).await;
             }
         };
         let give_up = async {
-            m.sleep(Duration::from_secs(1)).await;
+            m.sleep(Duration::from_millis(500)).await;
             assert!(m.st.bytes_read() < 1 << 20);
             tokio::select! {
                 _ = folder.wait_scan_current() => panic!("the file rests"),
-                () = m.sleep(Duration::from_secs(1)) => {}
+                () = m.sleep(Duration::from_millis(500)) => {}
             }
             // What it reads now, it still reads to the end.
-            m.sleep(Duration::from_secs(1)).await;
+            m.sleep(Duration::from_millis(500)).await;
             let read = m.st.bytes_read();
             assert!(read > 17 << 20);
-            m.sleep(Duration::from_secs(5)).await;
+            m.sleep(Duration::from_secs(1)).await;
             assert!(m.st.bytes_read() - read < 1 << 20);
         };
         tokio::join!(write, give_up);

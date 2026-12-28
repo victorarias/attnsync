@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::entry::{is_missing_or_not_dir, row_is_of};
+use crate::real::READ_CHUNK;
 use crate::{
     Disk, DiskFile, FileType, FsBehavior, IgnoreList, Meta, Watch, is_special_file_error,
     is_symlink_error,
@@ -53,10 +54,6 @@ pub const RACY_WINDOW: Duration = Duration::from_secs(1);
 /// 0.6 s (2026-12-28, ai-sandbox). One read of a file of this size takes 10 ms, so a
 /// smaller one gains little, and is with others as soon as it is saved.
 const LARGE: u64 = 16 << 20;
-
-/// Streaming BLAKE3 read chunk size, aligned to `RealDisk`'s measured
-/// `READ_CHUNK` (128 KiB, `rust/disk/src/real.rs`).
-const HASH_BUF_BYTES: usize = crate::real::READ_CHUNK;
 
 /// Attempts to read a stable BLAKE3 hash before deferring the path to the next
 /// scan via `ScanReport::unstable_paths` (1 initial read + 1 immediate retry
@@ -971,9 +968,11 @@ async fn hash_file_stable<D: Disk>(
 
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0u64;
-        loop {
+        // The last read goes one byte past the end, to notice that the file has grown.
+        while offset <= m1.len {
             check_cancel(cancel)?;
-            let chunk = match file.read_at(offset, HASH_BUF_BYTES).await {
+            let left = usize::try_from(m1.len - offset).unwrap_or(usize::MAX);
+            let chunk = match file.read_at(offset, left.clamp(1, READ_CHUNK)).await {
                 Ok(c) => c,
                 Err(_) => return Ok(HashOutcome::Unreadable),
             };

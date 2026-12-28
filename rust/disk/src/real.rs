@@ -25,12 +25,11 @@ use crate::{
 };
 
 /// Maximum bytes read per disk-pool job.
-/// Receipt (2026-12-21, ai-sandbox btrfs): warm 64 KiB `pread` p50 = 3.4 µs
-/// (p95 = 9.0 µs); warm 128 KiB `pread` p50 = 11.3 µs (p95 = 26.9 µs). At
-/// 128 KiB (also the Go engine's minimum block size,
-/// `syncthing-invariants.md:965`), each read job stays sub-millisecond so
-/// large-file hashing yields promptly to cancellation and sibling folders.
-pub(crate) const READ_CHUNK: usize = 128 * 1024;
+/// Receipt (2026-12-28, ai-sandbox btrfs, 512 MiB): a `pread` of 1 MiB takes 0.12 ms in the
+/// middle and 0.28 ms at p95 if the file is in memory, 0.22 and 3.7 ms if it is not. So
+/// hashing a large file yields soon to a cancellation and to other folders. With 128 KiB it
+/// is 0.02 ms, but there are 8 times as many jobs, and handing one over costs more than that.
+pub(crate) const READ_CHUNK: usize = 1 << 20;
 
 /// Fixed worker threads in the bounded disk-I/O pool.
 /// Receipt (2026-12-21, ai-sandbox btrfs): 64 KiB `fsync` p50 = 7.7 ms

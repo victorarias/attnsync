@@ -11,7 +11,6 @@ use attnsync_store::{EntryKind, Hash, NfcPath, PathRow, Written};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::ignore::IgnoreList;
-use crate::real::READ_CHUNK;
 use crate::scan::{conflict_fields, is_racy_ctime};
 use crate::swap::SwapError;
 use crate::{Disk, DiskFile, FileType, FsBehavior, Meta, is_special_file_error, is_symlink_error};
@@ -49,6 +48,9 @@ pub(crate) async fn classify_entry<D: Disk>(disk: &D, abs: &Path) -> Result<Entr
     }
 }
 
+/// Mostly notes are read here, and each read makes its room first.
+const CHUNK: usize = 128 << 10;
+
 pub(crate) async fn read_entry_kind<D: Disk>(
     disk: &D,
     abs: &Path,
@@ -79,7 +81,7 @@ pub(crate) async fn read_entry_kind<D: Disk>(
             let mut hasher = blake3::Hasher::new();
             let mut offset = 0u64;
             loop {
-                let chunk = f.read_at(offset, READ_CHUNK).await?;
+                let chunk = f.read_at(offset, CHUNK).await?;
                 if chunk.is_empty() {
                     break;
                 }

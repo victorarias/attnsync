@@ -41,8 +41,10 @@ const POOL_WORKERS: usize = 2;
 
 /// Maximum pending + running disk-pool jobs, enforced asynchronously via a
 /// `Semaphore` so submitting work never blocks a Tokio worker thread.
-/// Receipt: 256 × 128 KiB = 32 MiB ceiling, matching Go's `PullerMaxPendingKiB`
-/// (32 MiB, `syncthing-invariants.md:1225`).
+/// It is a tripwire, and does not bound the memory: a job makes room for its bytes when it
+/// runs, and whoever asked waits for them before asking for more. So there is one answer of
+/// up to [`READ_CHUNK`] for each folder, whose scan reads one file at a time, and smaller ones
+/// for pieces: one for each connection that serves, and one for each file that is copied here.
 const POOL_QUEUE_CAP: usize = 256;
 
 /// Maximum distinct queued watcher paths before collapsing to

@@ -569,6 +569,20 @@ fn a_file_left_under_two_names_is_one_file_again() {
     assert!(both > 0, "no seed left the file under both names");
 }
 
+/// Makes the name of a new file in the stage durable, before the file goes to its path.
+struct DownloadBeside(Storage);
+
+impl SwapHook for DownloadBeside {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if point == CrashPoint::BeforeCreateRename {
+                // The machine may be dead by then.
+                let _ = self.0.disk().sync_dir(Path::new(STAGE)).await;
+            }
+        })
+    }
+}
+
 /// The power goes when only the folder that a file moved into is durable, so btrfs has the
 /// file under both names. Before the engine is back, a person moves it and edits it in
 /// place. It stays one file, where the person put it.
@@ -596,7 +610,8 @@ fn a_file_left_under_two_names_stays_where_a_person_moved_it() {
                 };
                 let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
                 let alloc = StageAllocator::new(1);
-                let ctx = rig.context(&parts, &alloc, None);
+                let beside = DownloadBeside(rig.st.clone());
+                let ctx = rig.context(&parts, &alloc, Some(&beside));
                 let path = NfcPath::parse("doc.md").unwrap();
                 let meta = ApplyMeta {
                     accepted: Some(("outpost-1".into(), 55)),
@@ -818,4 +833,73 @@ fn a_read_only_root_takes_the_conflict_copy_and_stays_read_only() {
         let root = rig.disk.lstat(Path::new(FOLDER)).await.unwrap();
         assert!(!root.owner_writable, "the root stayed writable");
     });
+}
+
+/// The power goes when neither the new file's name in the stage nor the one at its path is
+/// durable, so its number is free. A person makes a file at that path, which gets the same
+/// number, before the engine is back. It is not an edit of the file that never came.
+#[test]
+fn a_new_file_with_the_number_of_a_lost_one_is_not_an_edit_of_it() {
+    let doc = Path::new("/folder/doc.md");
+    for op in [IntentOp::Create, IntentOp::Replace] {
+        let mut same_number = 0;
+        for after in 0..12 {
+            block_on(20_500, async {
+                let cfg = StorageConfig {
+                    reuse_inodes: true,
+                    ..StorageConfig::default()
+                };
+                let rig = Rig::new(&cfg, 20_500).await;
+                let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+                let alloc = StageAllocator::new(1);
+                let ctx = rig.context(&parts, &alloc, None);
+                let path = NfcPath::parse("doc.md").unwrap();
+                let new = StagedContent::Bytes {
+                    bytes: b"NEW".to_vec(),
+                    hash: Hash(*blake3::hash(b"NEW").as_bytes()),
+                    exec: false,
+                    mtime: std::time::UNIX_EPOCH,
+                };
+                let meta = ApplyMeta {
+                    accepted: Some(("outpost-1".into(), 55)),
+                    bump_counter: true,
+                    ..ApplyMeta::default()
+                };
+                if op == IntentOp::Replace {
+                    rig.write("/folder/doc.md", b"OLD");
+                }
+                rig.st.arm(Fault {
+                    after,
+                    kind: FaultKind::CrashAfter {
+                        lose_unsynced: true,
+                    },
+                    under: None,
+                });
+                let (disk, clock) = (&rig.disk, rig.st.clock());
+                let _ = if op == IntentOp::Create {
+                    apply_create(disk, &clock, &rig.store, &ctx, path, new, meta).await
+                } else {
+                    let old = file_kind(b"OLD");
+                    apply_replace(disk, &clock, &rig.store, &ctx, path, old, new, meta).await
+                };
+                rig.st.disarm();
+                let rig = rig.restart().await;
+                let intents = rig.store.list_intents().await.unwrap();
+                let [intent] = &intents[..] else { return };
+                if rig.holds(Path::new("/folder"), b"NEW") || rig.holds(Path::new(STAGE), b"NEW") {
+                    return;
+                }
+                rig.st.user_write(doc, b"MINE", true).unwrap();
+                let number = rig.st.disk().lstat(doc).await.unwrap().inode;
+                same_number += usize::from(number == intent.stage_inode);
+                rig.recover().await.unwrap();
+                rig.assert_nothing_accepted().await;
+                assert!(rig.holds(Path::new(FOLDER), b"MINE"));
+            });
+        }
+        assert!(
+            same_number > 0,
+            "{op:?}: no file got the number of the lost one"
+        );
+    }
 }

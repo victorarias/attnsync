@@ -1,5 +1,5 @@
-//! Staging: a new file, folder or symlink is written whole and made durable in
-//! `<folder>/.attn/stage/` before one call puts it at its path.
+//! Staging: a new file, folder or symlink is written whole in `<folder>/.attn/stage/`, and
+//! what is in it is durable, before one call puts it at its path.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -177,9 +177,10 @@ impl<D: Disk> StageWriter<D> {
             self.disk.set_mode(&self.guard.abs, mode).await?;
         }
         self.disk.set_mtime(&self.guard.abs, mtime).await?;
+        // Not its name in the stage. If a power loss takes that, the intent reads as not made,
+        // and the file is fetched again.
         f.sync().await?;
         drop(f);
-        self.disk.sync_dir(&self.stage_dir).await?;
         Ok(StagedFile {
             name: self.name,
             guard: self.guard,

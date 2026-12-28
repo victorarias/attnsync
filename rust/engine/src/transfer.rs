@@ -342,16 +342,12 @@ async fn read_as_in<D: Disk, C: Clock>(
         return None;
     }
     let abs = open.folder.root().join(get.path.as_str());
-    let mut file = open.disk.open(&abs).await.ok()?;
-    if !row.is_of(&file.meta().await.ok()?) {
-        return None;
-    }
     let len = piece_len(row.size, get.piece);
     let offset = u64::from(get.piece) * PIECE_BYTES;
-    let bytes = file
-        .read_at(offset, usize::try_from(len).ok()?)
-        .await
-        .ok()?;
-    let unchanged = row.is_of(&file.meta().await.ok()?);
-    (unchanged && bytes.len() as u64 == len).then_some(bytes)
+    let part = open
+        .disk
+        .read_part(&abs, offset, usize::try_from(len).ok()?);
+    let part = part.await.ok()?;
+    let unchanged = row.is_of(&part.before) && row.is_of(&part.after);
+    (unchanged && part.bytes.len() as u64 == len).then_some(part.bytes)
 }

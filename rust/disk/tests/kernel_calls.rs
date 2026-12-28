@@ -20,6 +20,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use attnsync_disk::{
     Disk, DiskFile, FileType, RealDisk, Watch, WatchEvent, is_swap_unsupported, is_symlink_error,
+    read_part_in_steps,
 };
 use tempfile::TempDir;
 
@@ -227,6 +228,55 @@ async fn an_entry_below_what_is_no_folder_any_more_is_gone() {
         }
     }
     assert_eq!(read_file(&disk, &elsewhere.join("a.md")).await, b"private");
+}
+
+/// The simulation reads a part of a file in steps, and a real machine in one job. Whoever asks
+/// must not see which.
+#[tokio::test]
+async fn a_part_read_in_one_job_is_what_the_steps_read() {
+    let (_tmp, root, disk) = setup().await;
+    let (dir, file) = (root.join("dir"), root.join("dir/file"));
+    disk.make_dir(&dir).await.unwrap();
+    let content: Vec<u8> = (0..300 << 10).map(|i| (i % 251) as u8).collect();
+    write_file(&disk, &file, &content).await;
+    let (link, link_dir) = (root.join("link"), root.join("link_dir"));
+    disk.make_symlink(&file, &link).await.unwrap();
+    disk.make_symlink(&dir, &link_dir).await.unwrap();
+    let unreadable = root.join("unreadable");
+    write_file(&disk, &unreadable, b"private").await;
+    disk.set_mode(&unreadable, 0).await.unwrap();
+
+    const PIECE: u64 = 128 << 10;
+    let len = PIECE as usize;
+    for (offset, what) in [
+        (0, &content[..len]),
+        (PIECE, &content[len..2 * len]),
+        (2 * PIECE, &content[2 * len..]),
+        (3 * PIECE, &[]),
+    ] {
+        let part = disk.read_part(&file, offset, len).await.unwrap();
+        assert!(part.bytes == what, "from {offset}");
+        assert_eq!(part.before, disk.lstat(&file).await.unwrap());
+        assert_eq!(part.after, part.before);
+        let steps = read_part_in_steps(&disk, &file, offset, len).await;
+        assert!(part == steps.unwrap(), "from {offset}");
+    }
+
+    let told = |e: io::Error| (e.kind(), is_symlink_error(&e));
+    for path in [
+        root.join("gone"),
+        dir.clone(),
+        link,
+        link_dir.join("file"),
+        file.join("below"),
+        unreadable.clone(),
+    ] {
+        let part = disk.read_part(&path, 0, len).await.map_err(told);
+        let steps = read_part_in_steps(&disk, &path, 0, len).await;
+        assert_eq!(part, steps.map_err(told), "{path:?}");
+        // Only root can read what nobody may.
+        assert!(part.is_err() || path == unreadable, "{path:?}");
+    }
 }
 
 #[tokio::test]

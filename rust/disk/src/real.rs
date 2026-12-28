@@ -20,7 +20,7 @@ use rustix::io as nix_io;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::{
-    DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Space, Watch, WatchEvent,
+    DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Part, Space, Watch, WatchEvent,
     special_file_error, swap_unsupported_error, symlink_error,
 };
 
@@ -556,6 +556,26 @@ fn open_regular_sync(path: &Path, writable: bool, create_new: bool) -> io::Resul
     }
 }
 
+fn meta_sync(fd: &OwnedFd) -> io::Result<Meta> {
+    stat_to_meta(&fstat(fd).map_err(map_errno)?)
+}
+
+/// Up to `len` bytes from `offset`, fewer only at the end of the file.
+fn read_sync(fd: &OwnedFd, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        match nix_io::pread(fd, &mut buf[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(nix_io::Errno::INTR) => continue,
+            Err(e) => return Err(map_errno(e)),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
 struct ProbeCleanup<'a> {
     dir_fd: &'a OwnedFd,
     name: &'a str,
@@ -763,6 +783,25 @@ impl Disk for RealDisk {
             pool: self.pool.clone(),
             fd: Arc::new(fd),
         })
+    }
+
+    /// Serving a file reads it in pieces of 128 KiB. As four jobs for each, the sender of 1 GiB
+    /// made 190,000 voluntary switches (2026-12-28).
+    async fn read_part(&self, path: &Path, offset: u64, len: usize) -> io::Result<Part> {
+        let path = path.to_path_buf();
+        self.pool
+            .run(move || {
+                let fd = open_regular_sync(&path, false, false)?;
+                let before = meta_sync(&fd)?;
+                let bytes = read_sync(&fd, offset, len)?;
+                let after = meta_sync(&fd)?;
+                Ok(Part {
+                    before,
+                    bytes,
+                    after,
+                })
+            })
+            .await
     }
 
     async fn open_rw(&self, path: &Path) -> io::Result<RealFile> {
@@ -1209,20 +1248,7 @@ impl DiskFile for RealFile {
             let fd = self.fd.clone();
             let chunk = self
                 .pool
-                .run(move || {
-                    let mut buf = vec![0u8; want];
-                    let mut filled = 0;
-                    while filled < want {
-                        match nix_io::pread(&*fd, &mut buf[filled..], cur_offset + filled as u64) {
-                            Ok(0) => break,
-                            Ok(n) => filled += n,
-                            Err(nix_io::Errno::INTR) => continue,
-                            Err(e) => return Err(map_errno(e)),
-                        }
-                    }
-                    buf.truncate(filled);
-                    Ok(buf)
-                })
+                .run(move || read_sync(&fd, cur_offset, want))
                 .await?;
             let got = chunk.len();
             if out.is_empty() {
@@ -1280,12 +1306,7 @@ impl DiskFile for RealFile {
 
     async fn meta(&mut self) -> io::Result<Meta> {
         let fd = self.fd.clone();
-        self.pool
-            .run(move || {
-                let st = fstat(&*fd).map_err(map_errno)?;
-                stat_to_meta(&st)
-            })
-            .await
+        self.pool.run(move || meta_sync(&fd)).await
     }
 }
 

@@ -215,6 +215,18 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// FIFOs.
     fn open(&self, path: &Path) -> impl Future<Output = io::Result<Self::File>> + Send;
 
+    /// Opens the file as [`Disk::open`] does, looks at it, reads as [`DiskFile::read_at`] does,
+    /// and looks at it again. In this order, a change that both looks hide was none to the
+    /// bytes. [`RealDisk`] does it all in one job of its pool.
+    fn read_part(
+        &self,
+        path: &Path,
+        offset: u64,
+        len: usize,
+    ) -> impl Future<Output = io::Result<Part>> + Send {
+        read_part_in_steps(self, path, offset, len)
+    }
+
     /// Opens a regular file to read and write in place, without following
     /// symlinks or blocking on FIFOs.
     fn open_rw(&self, path: &Path) -> impl Future<Output = io::Result<Self::File>> + Send;
@@ -303,6 +315,33 @@ pub trait Disk: Clone + Send + Sync + 'static {
     /// Returns the SQLite storage backend matching this disk (`Native` on
     /// [`RealDisk`], `Vfs` on `MemDisk` in simulation).
     fn db_backend(&self) -> attnsync_store::DbBackend;
+}
+
+/// Bytes of a file, and what it was before they were read and after.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub before: Meta,
+    pub bytes: Vec<u8>,
+    pub after: Meta,
+}
+
+/// [`Disk::read_part`], one call after the other, so that others can write in between. The
+/// simulation runs this one.
+pub async fn read_part_in_steps<D: Disk>(
+    disk: &D,
+    path: &Path,
+    offset: u64,
+    len: usize,
+) -> io::Result<Part> {
+    let mut file = disk.open(path).await?;
+    let before = file.meta().await?;
+    let bytes = file.read_at(offset, len).await?;
+    let after = file.meta().await?;
+    Ok(Part {
+        before,
+        bytes,
+        after,
+    })
 }
 
 pub trait DiskFile: Send + 'static {

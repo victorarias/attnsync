@@ -1033,6 +1033,11 @@ impl Run {
         }
     }
 
+    fn go_knows(&self, group: &str) -> String {
+        let go = self.pairs.iter().filter(|pair| pair.engine() == Engine::Go);
+        go.map(|pair| pair.go_knows(group)).collect()
+    }
+
     fn compare(&self, turn: &Turn, all: &[(Engine, Tree)], names: &[(String, Node)]) {
         let of_group = |path: &String| is_at_or_under(path, &turn.group);
         let expected = Ending {
@@ -1057,8 +1062,9 @@ impl Run {
             // engines must do the same, see below.
             assert!(
                 of(tree).without_folders() == expected,
-                "{engine:?} has other files, {}",
-                story()
+                "{engine:?} has other files, {}\n{}",
+                story(),
+                self.go_knows(&turn.group)
             );
         }
         for two in all.windows(2) {

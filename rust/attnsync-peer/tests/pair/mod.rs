@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+use crate::people::read_part;
+
 pub const HOME: usize = 0;
 pub const OUTPOST: usize = 1;
 pub const SIDES: [&str; 2] = ["home", "outpost"];
@@ -448,6 +450,27 @@ impl Pair {
         )
     }
 
+    /// What each machine of a Go pair has in its trash at `top`, and what its index says of the
+    /// paths there. The `fiprotobuf` has the hash of the content that a version was made from,
+    /// by which Go decides whether two versions are in conflict.
+    pub fn go_knows(&self, top: &str) -> String {
+        let mut all = String::new();
+        for (side, name) in SIDES.into_iter().enumerate() {
+            let trash = read_part(&self.trash(side), top);
+            all += &format!("{name}, trash: {trash:#?}\n");
+            let index = self.dir.join(name).join("index");
+            for entry in std::fs::read_dir(index).unwrap() {
+                let file = entry.unwrap().path();
+                let is_folder = file.file_name().unwrap().to_string_lossy();
+                if is_folder.starts_with("folder") && is_folder.ends_with(".db") {
+                    let rows = index_rows(&file, top);
+                    all += &rows.unwrap_or_else(|e| format!("{}: {e}\n", file.display()));
+                }
+            }
+        }
+        all
+    }
+
     fn logged(&self, side: usize) -> String {
         let log = std::fs::read_to_string(self.dir.join(SIDES[side]).join("log"));
         let log = log.unwrap_or_default();
@@ -606,4 +629,22 @@ impl Pair {
             }
         }
     }
+}
+
+fn index_rows(file: &Path, top: &str) -> rusqlite::Result<String> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(file, flags)?;
+    let mut rows = db.prepare(
+        "SELECT format('%s: device %d, sequence %d, version %s, deleted %d, flags %d, size %d, \
+         modified %d, fiprotobuf %s', n.name, f.device_idx, f.sequence, v.version, f.deleted, \
+         f.local_flags, f.size, f.modified, hex(i.fiprotobuf))
+         FROM files f
+         JOIN file_names n ON n.idx = f.name_idx
+         JOIN file_versions v ON v.idx = f.version_idx
+         LEFT JOIN fileinfos i ON i.sequence = f.sequence
+         WHERE n.name = ?1 OR n.name LIKE ?1 || '/%'
+         ORDER BY n.name, f.device_idx",
+    )?;
+    let rows = rows.query_map([top], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(row? + "\n")).collect()
 }

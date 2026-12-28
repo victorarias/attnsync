@@ -98,6 +98,7 @@ dependencies = [
  "attnsync-sim",
  "blake3",
  "postcard",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

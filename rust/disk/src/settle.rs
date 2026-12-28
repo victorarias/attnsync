@@ -301,7 +301,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     }
 
     /// Ends a replace or create. It completes if the change was made or, when
-    /// nobody knows, if the target holds the new content.
+    /// nobody knows, if the target holds the new content or our inode.
     async fn finish_upsert(
         &self,
         intent: &Intent,
@@ -344,9 +344,11 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             // Also if somebody has deleted its folder since.
             Change::Made => true,
             Change::NotMade(_) => false,
-            // Not by the number of the file: it is free again if a power loss took the file, and
-            // a person's file can have it by now.
-            Change::Unknown => row.is_some(),
+            Change::Unknown => {
+                row.is_some()
+                    || (intent.stage_inode != 0
+                        && meta.is_some_and(|m| m.inode == intent.stage_inode))
+            }
         };
         if !happened {
             return self.clear(intent, change.refusal(refusal)).await;

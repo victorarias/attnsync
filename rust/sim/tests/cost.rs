@@ -114,9 +114,9 @@ fn an_idle_machine_arms_no_other_timer() {
 
 /// How often the outpost syncs its disk for each small file of a first copy. Each sync waits
 /// for the disk, and the folder does one change at a time, so this decides how long a first
-/// copy takes. One is of the file in the stage, two are for the folders that the file leaves and
-/// enters, and two for the table (the intent and the row). The rest is the table's checkpoints:
-/// 5.06 in all (2026-12-28).
+/// copy takes. Two are in the stage (the file and its folder), two for the folders that the file
+/// leaves and enters, and two for the table (the intent and the row). The rest is the table's
+/// checkpoints: 6.06 in all (2026-12-27).
 #[test]
 fn a_received_file_costs_few_syncs() {
     block_on(1, async {
@@ -136,6 +136,6 @@ fn a_received_file_costs_few_syncs() {
         };
         // The difference leaves out what a connection costs.
         let each = (syncs(600).await - syncs(200).await) as f64 / 400.0;
-        assert!(each <= 5.1, "{each} syncs for each file");
+        assert!(each <= 6.1, "{each} syncs for each file");
     });
 }

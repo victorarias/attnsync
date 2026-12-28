@@ -183,7 +183,8 @@ peer> {"cmd":"connect","id":9,"kind":"reply"}
 | `more_folders` | Optional setting: a list of `{"folder_id", "folder_path"}`, each with its own `go` if it needs one. All folders share one stream. |
 | `go` | Optional setting, for a folder that the Go engine synced before: `{"home", "index"}`. `home` names the machine that was the home then, any text, the same on both sides. `index` is for the outpost: `{"dir", "folder", "home_device"}`, a copy of the Go engine's index directory, the folder's ID in it, and the home's device ID in it. |
 | `folder` | Optional in every command: the ID of the folder it is about. Without it, the command is about `folder_id`. |
-| fd 3 | Optional. If it is no socket, the peer waits for `connect`. |
+| fd 3 | Optional. If there is none, the peer waits for `connect`. If it is no socket, the peer ends with an error on fd 2. |
+| `ready` | Also has `has_stream`: whether the peer got a stream as fd 3. |
 | `event` | Always `StateChanged` with an empty `folder` and no `time`: something in a snapshot may have changed. |
 | `conn_ended` | `error` is always there and says how the stream ended. |
 | `snapshot` | `state` (`idle`, `syncing`, or `away` when there is no live stream), `need_items`, `error`, `errors` and `audits`. `idle` on the home means that both sides are in sync. `audits` lists what the last audits found, as `{"what", "count", "paths"}`. |

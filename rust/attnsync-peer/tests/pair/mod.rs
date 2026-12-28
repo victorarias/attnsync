@@ -386,6 +386,9 @@ impl Pair {
                 self.report()
             );
         }
+        if line["kind"] == "ready" && self.engine == Engine::Attnsync {
+            assert_eq!(line["has_stream"], true, "{} has no stream", SIDES[side]);
+        }
         match line["kind"].as_str() {
             Some("reply") => {
                 // The Go program does not number its last reply.

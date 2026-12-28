@@ -4,7 +4,7 @@
 //! it, stop them, or cut it.
 
 use std::io::{self, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{BorrowedFd, FromRawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 
@@ -27,6 +27,9 @@ use tokio_util::task::TaskTracker;
 
 /// The first stream, if whoever started this program gave it one.
 const STREAM_FD: i32 = 3;
+
+/// No such descriptor, on Linux and on macOS.
+const EBADF: i32 = 9;
 
 /// attn writes it into each folder that it syncs.
 const MARKER: &str = ".attn/notebook-sync";
@@ -139,7 +142,7 @@ impl Link for Stream {
 
 fn main() -> Result<(), AnyError> {
     // First of all, before this process opens anything that could get the number.
-    let stream = inherited_stream();
+    let stream = inherited_stream()?;
     let path = std::env::args_os().nth(1);
     let path = path.ok_or("usage: attnsync-peer CONFIG.json")?;
     #[expect(clippy::disallowed_methods, reason = "the engine does not run yet")]
@@ -166,12 +169,31 @@ fn commands() -> io::Result<mpsc::UnboundedReceiver<io::Result<String>>> {
     Ok(lines)
 }
 
-#[expect(clippy::disallowed_methods, reason = "it is no file of the folder")]
-fn inherited_stream() -> Option<std::os::unix::net::UnixStream> {
-    let is_socket = std::fs::metadata(format!("/dev/fd/{STREAM_FD}"))
-        .is_ok_and(|fd| fd.file_type().is_socket());
+/// None if there is no such descriptor. If it is anything but a socket, this program ends: to go
+/// on without a word would look like a connection that stands still.
+#[expect(clippy::disallowed_types, reason = "it is no file of the folder")]
+fn inherited_stream() -> Result<Option<std::os::unix::net::UnixStream>, AnyError> {
+    #[expect(
+        unsafe_code,
+        reason = "it is only copied, and a closed one is an error"
+    )]
+    let copy = unsafe { BorrowedFd::borrow_raw(STREAM_FD) }.try_clone_to_owned();
+    let copy = match copy {
+        Err(e) if e.raw_os_error() == Some(EBADF) => return Ok(None),
+        copy => copy.map_err(|e| format!("descriptor {STREAM_FD}: {e}"))?,
+    };
+    // Of the descriptor itself, not of a path such as /dev/fd/3.
+    let meta = std::fs::File::from(copy).metadata();
+    let kind = meta
+        .map_err(|e| format!("descriptor {STREAM_FD}: {e}"))?
+        .file_type();
+    if !kind.is_socket() {
+        return Err(format!("descriptor {STREAM_FD} is no socket: {kind:?}").into());
+    }
     #[expect(unsafe_code, reason = "nothing else in this process owns the number")]
-    is_socket.then(|| unsafe { std::os::unix::net::UnixStream::from_raw_fd(STREAM_FD) })
+    Ok(Some(unsafe {
+        std::os::unix::net::UnixStream::from_raw_fd(STREAM_FD)
+    }))
 }
 
 /// Writes a line for each audit error that is not in `told`. Returns those there are now.
@@ -292,7 +314,8 @@ async fn run(
         streams: 0,
         serving: None,
     };
-    emit(&json!({"kind": "ready", "device_id": config.device_id}));
+    let has_stream = stream.is_some();
+    emit(&json!({"kind": "ready", "device_id": config.device_id, "has_stream": has_stream}));
     if let Some(stream) = stream {
         stream.set_nonblocking(true)?;
         peer.serve(UnixStream::from_std(stream)?);

@@ -636,3 +636,17 @@ fn someone_can_wait_for_a_path() {
     pair.wait_in_sync();
     pair.wait_for(HOME, NOTES, "drafts", None);
 }
+
+/// Whoever starts it gave it something else in place of the stream. If it went on, nobody would
+/// see why the machines never connect.
+#[test]
+fn what_is_no_stream_ends_the_program() {
+    let ended = Command::new("sh")
+        .args(["-c", r#"exec "$0" no-such-config.json 3</dev/null"#])
+        .arg(env!("CARGO_BIN_EXE_attnsync-peer"))
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success());
+    assert!(why.contains("descriptor 3 is no socket"), "{why}");
+}

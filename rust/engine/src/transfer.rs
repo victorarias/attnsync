@@ -177,8 +177,7 @@ async fn copy_here<D: Disk, C: Clock>(
     hash: Hash,
     exec: bool,
 ) -> Option<StagedFile> {
-    let view = open.view();
-    let from = open.folder.root().join(view.file_with(&hash)?.as_str());
+    let from = open.folder.root().join(open.file_with(&hash)?.as_str());
     // Before anything else: in a move, the old name is about to go. An open file stays.
     let mut file = open.disk.open(&from).await.ok()?;
     let mut writer = open.folder.begin_stage(entry.size).await.ok()?;

@@ -119,6 +119,9 @@ impl From<StoreError> for ScanError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanReport {
     pub counter: u64,
+    /// The scan moved the counter: a row is new, gone, or for another content or name. New
+    /// times alone do not count.
+    pub has_content_changes: bool,
     pub upserts: usize,
     pub deletes: usize,
     pub hashed_files: usize,
@@ -264,6 +267,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
         let counter = store.apply_scan_batch(vec![], vec![], false).await?;
         return Ok(ScanReport {
             counter,
+            has_content_changes: false,
             upserts: 0,
             deletes: 0,
             hashed_files: 0,
@@ -1192,6 +1196,7 @@ async fn commit_scan<D: Disk>(
         let counter = store.apply_scan_batch(vec![], vec![], false).await?;
         return Ok(ScanReport {
             counter,
+            has_content_changes: false,
             upserts: 0,
             deletes: 0,
             hashed_files: acc.hashed_files,
@@ -1230,6 +1235,7 @@ async fn commit_scan<D: Disk>(
 
     Ok(ScanReport {
         counter,
+        has_content_changes,
         upserts: total_upserts,
         deletes: total_deletes,
         hashed_files: acc.hashed_files,

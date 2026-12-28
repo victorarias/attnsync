@@ -127,6 +127,10 @@ pub enum FolderStatus {
     Running {
         /// The table's counter after the last scan.
         counter: u64,
+        /// The counter after the last scan that found something else than the table said: a
+        /// person changed it. What the engine writes moves `counter` only, because it puts
+        /// that into the table itself.
+        changed_at: u64,
         /// Rises with every scan.
         scan_gen: u64,
         /// Nothing is known to have changed since that scan, and no delete waits
@@ -439,6 +443,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
 
         let (status_tx, status) = watch::channel(FolderStatus::Running {
             counter,
+            changed_at: counter,
             scan_gen: 0,
             current: false,
             name_errors: Vec::new(),
@@ -1544,6 +1549,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         self.status.send_modify(|status| {
             let FolderStatus::Running {
                 counter,
+                changed_at,
                 scan_gen,
                 current,
                 name_errors,
@@ -1557,6 +1563,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 return;
             };
             *counter = report.counter;
+            if report.has_content_changes {
+                *changed_at = report.counter;
+            }
             *scan_gen += 1;
             *current = up_to_date;
             name_errors.retain(|e| !scanned.covers(&e.path));

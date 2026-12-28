@@ -62,7 +62,7 @@ impl View {
     }
 
     /// A file that holds this content.
-    pub fn file_with(&self, hash: &Hash) -> Option<&RelPath> {
+    fn file_with(&self, hash: &Hash) -> Option<&RelPath> {
         let by_hash = self.by_hash.get_or_init(|| {
             let hash_of = |(path, row): (&RelPath, &Row)| match &row.kind {
                 Kind::File { hash, .. } => Some((*hash, path.clone())),
@@ -123,6 +123,8 @@ pub struct Open<D: Disk, C: Clock> {
     pub folder: LocalFolder<D, C>,
     view: watch::Sender<Arc<View>>,
     looks: tokio::sync::Mutex<Rest>,
+    /// A file for each content that has come since the view was read.
+    arrived: Mutex<BTreeMap<Hash, RelPath>>,
     /// Transfers whose connection has ended. The next one goes on with them.
     partials: Mutex<BTreeMap<PartialKey, Partial<D>>>,
 }
@@ -135,6 +137,7 @@ impl<D: Disk, C: Clock> Open<D, C> {
             folder,
             view: watch::Sender::new(Arc::new(view)),
             looks: tokio::sync::Mutex::new(Rest::new(&clock)),
+            arrived: Mutex::default(),
             partials: Mutex::default(),
             clock,
         })
@@ -159,10 +162,31 @@ impl<D: Disk, C: Clock> Open<D, C> {
             let newer = view.meta.counter >= newest.meta.counter;
             if newer {
                 *newest = view.clone();
+                // One that came while the table was read may be lost here. It is fetched again
+                // if another file has its content.
+                self.arrived.lock().expect("arrived lock").clear();
             }
             newer
         });
         Ok((began, view, agreed))
+    }
+
+    pub fn note_arrived(&self, hash: Hash, path: RelPath) {
+        let mut arrived = self.arrived.lock().expect("arrived lock");
+        arrived.insert(hash, path);
+    }
+
+    /// A file here that had this content a moment ago.
+    pub fn file_with(&self, hash: &Hash) -> Option<RelPath> {
+        let view = self.view();
+        let in_view = view.file_with(hash).cloned();
+        in_view.or_else(|| {
+            self.arrived
+                .lock()
+                .expect("arrived lock")
+                .get(hash)
+                .cloned()
+        })
     }
 
     /// Waits until the newest view is at `counter` or later. Many who wait share

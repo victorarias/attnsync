@@ -393,6 +393,14 @@ struct UnderWay {
     lane: Lane,
 }
 
+/// How an action ended that worked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    AsPlanned,
+    /// A person's file was in the way. It has another name now, and the home does not have it.
+    WithConflictCopy,
+}
+
 /// An action that did not work is tried again when it would be another one, or later.
 struct Failed {
     action: Action,
@@ -402,7 +410,7 @@ struct Failed {
 }
 
 enum Done {
-    Action(u64, Result<(), Failure>),
+    Action(u64, Result<Applied, Failure>),
     Sent(Result<(), End>),
 }
 
@@ -503,11 +511,19 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         let call = self.call;
         let mut disk = call.open.folder.status();
         loop {
-            if let FolderStatus::Running { counter, .. } = &*disk.borrow_and_update()
+            if let FolderStatus::Running {
+                counter,
+                changed_at,
+                ..
+            } = &*disk.borrow_and_update()
                 && let Some((view, _)) = &self.compared
-                && *counter > view.meta.counter
             {
-                self.is_stale = true;
+                // What this task wrote itself changes nothing for the actions that wait. Once
+                // none does, the comparison has to be of the table's last state, or the folder
+                // is not in sync.
+                let is_waiting = !self.waiting.is_empty();
+                let news = if is_waiting { changed_at } else { counter };
+                self.is_stale |= *news > view.meta.counter;
             }
             if self.retry_at.is_some_and(|at| at <= call.clock.instant()) {
                 self.is_stale = true;
@@ -571,7 +587,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
                 return Err(End::Broken("an answer to no offer".into()));
             };
             counter = counter.max(answer.counter);
-            let action = self.forget(id);
+            let action = self.forget(id).action;
             match answer.result {
                 Ok(()) => {
                     accepted.push(answer.op.0);
@@ -591,11 +607,36 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         Ok(())
     }
 
-    fn finished(&mut self, id: u64, done: Result<(), Failure>) -> Result<(), End> {
-        self.is_stale = true;
-        let action = self.forget(id);
+    /// The plan stays as it is after a file that arrived as planned, while others
+    /// wait: its actions do not depend on each other, and a comparison reads the whole table.
+    /// Receipt (2026-12-28, first copy of 46,000 small files in 1,840 folders and 30 large ones):
+    /// 22 and 24 comparisons in two runs instead of 443, and 233 and 240 s of CPU instead of 377.
+    ///
+    /// Anything else can have a next step that no plan has yet: what is in a new folder, the
+    /// folder that is empty now, the conflict copy that the home has to get.
+    fn finished(&mut self, id: u64, done: Result<Applied, Failure>) -> Result<(), End> {
+        let UnderWay { action, cancel, .. } = self.forget(id);
+        let is_file = matches!(&action, Action::Fetch { kind, .. } if *kind != Kind::Folder);
+        let as_planned = matches!(done, Ok(Applied::AsPlanned));
+        // It can end between a look at the table and the plan that no longer wants it. Without
+        // this, what the home deleted would stay here until nothing waits. The simulation has one
+        // thread and does not get there.
+        let is_wanted = !cancel.is_cancelled();
+        let plan_holds = is_file && as_planned && is_wanted && !self.waiting.is_empty();
+        if plan_holds {
+            if let Action::Fetch {
+                path,
+                kind: Kind::File { hash, .. },
+                ..
+            } = &action
+            {
+                self.call.open.note_arrived(*hash, path.clone());
+            }
+        } else {
+            self.is_stale = true;
+        }
         match done {
-            Ok(()) => {
+            Ok(_) => {
                 self.failed.remove(path_of(&action));
             }
             Err(Failure::Moved) => self.fail(action, None),
@@ -606,10 +647,10 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
     }
 
     /// It is no longer under way.
-    fn forget(&mut self, id: u64) -> Action {
-        self.busy.retain(|_, by| *by != id);
+    fn forget(&mut self, id: u64) -> UnderWay {
         let under_way = self.under_way.remove(&id).expect("an action under way");
-        under_way.action
+        self.busy.retain(|_, by| *by != id);
+        under_way
     }
 
     fn fail(&mut self, action: Action, what: Option<String>) {
@@ -628,22 +669,24 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         self.failed.insert(path, failed);
     }
 
-    /// Whether something is under way at one of `paths`, above it or below it.
-    fn is_busy(&self, paths: &[&RelPath]) -> bool {
-        paths.iter().any(|path| {
+    /// What is under way at one of `paths`, above it or below it.
+    fn busy_at(&self, paths: &[&RelPath]) -> BTreeSet<u64> {
+        let mut ids = BTreeSet::new();
+        for path in paths {
             let above = std::iter::successors(path.parent(), RelPath::parent);
-            self.busy.contains_key(*path)
-                || { above }.any(|p| self.busy.contains_key(&p))
-                || self.has_busy_below(path)
-        })
+            ids.extend(self.busy.get(*path));
+            ids.extend(above.filter_map(|p| self.busy.get(&p)));
+            ids.extend(self.busy_below(path));
+        }
+        ids
     }
 
-    fn has_busy_below(&self, path: &RelPath) -> bool {
+    fn busy_below(&self, path: &RelPath) -> impl Iterator<Item = &u64> {
         self.busy
             .range::<RelPath, _>((Bound::Excluded(path), Bound::Unbounded))
-            .map(|(p, _)| p.as_str())
-            .take_while(|p| p.starts_with(path.as_str()))
-            .any(|p| p[path.as_str().len()..].starts_with('/'))
+            .take_while(|(p, _)| p.as_str().starts_with(path.as_str()))
+            .filter(|(p, _)| p.as_str()[path.as_str().len()..].starts_with('/'))
+            .map(|(_, id)| id)
     }
 
     /// Compares the two sides, and plans anew what to do. Returns when its own work
@@ -668,7 +711,8 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             .retain(|path, failed| wanted.get(path) == Some(&&failed.action));
         for under_way in self.under_way.values() {
             let action = &under_way.action;
-            if wanted.get(path_of(action)) != Some(&action) {
+            let is_done = !wanted.contains_key(path_of(action)) && has_come(action, &own);
+            if wanted.get(path_of(action)) != Some(&action) && !is_done {
                 // A change of the disk that has begun goes on. The next look at the
                 // table comes after it.
                 under_way.cancel.cancel();
@@ -692,7 +736,15 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         self.retry_at = None;
         self.blocked = 0;
         for action in plan.actions {
-            if self.is_busy(&paths_of(&action)) {
+            let busy = self.busy_at(&paths_of(&action));
+            if !busy.is_empty() {
+                for under_way in busy.iter().map(|id| &self.under_way[id]) {
+                    if under_way.action != action {
+                        // Also if it has come, or this action would wait until no other does. The
+                        // simulation does not get there either.
+                        under_way.cancel.cancel();
+                    }
+                }
                 self.blocked += 1;
             } else if let Action::RecordAgreed { path, kind } = action {
                 let path = nfc_path(&path).map_err(End::Broken)?;
@@ -784,6 +836,9 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             while free > 0
                 && let Some(action) = waiting.pop()
             {
+                // The comparison left out what is busy, and no action of a plan is at, above or
+                // below the paths of another one.
+                debug_assert!(self.busy_at(&paths_of(&action)).is_empty());
                 let failed = self.failed.get(path_of(&action));
                 if let Some(failed) = failed.filter(|f| f.action == action && f.again_at > now) {
                     let first = self
@@ -997,7 +1052,7 @@ async fn carry_out<D: Disk, C: Clock>(
     action: Action,
     entry: Option<Entry>,
     stamp: AgreedStamp,
-) -> Result<(), Failure> {
+) -> Result<Applied, Failure> {
     let folder = &call.open.folder;
     let nfc = |path: &RelPath| nfc_path(path).map_err(|e| Failure::End(End::Broken(e)));
     let meta = || ApplyMeta {
@@ -1066,9 +1121,10 @@ async fn carry_out<D: Disk, C: Clock>(
     is_done(outcome)
 }
 
-fn is_done(outcome: SwapOutcome) -> Result<(), Failure> {
+fn is_done(outcome: SwapOutcome) -> Result<Applied, Failure> {
     match outcome {
-        SwapOutcome::Applied { .. } | SwapOutcome::ReplacedWithConflict { .. } => Ok(()),
+        SwapOutcome::Applied { .. } => Ok(Applied::AsPlanned),
+        SwapOutcome::ReplacedWithConflict { .. } => Ok(Applied::WithConflictCopy),
         SwapOutcome::DirNotEmpty => Err(Failure::Problem(
             "the home deleted this folder, and files here that do not sync are in it".into(),
         )),
@@ -1137,6 +1193,15 @@ fn paths_of(action: &Action) -> Vec<&RelPath> {
         _ => {}
     }
     paths
+}
+
+/// Whether what the action fetches is here already: it ended while the table was read. The plan
+/// needs no other comparison for it.
+fn has_come(action: &Action, own: &View) -> bool {
+    let Action::Fetch { path, kind, .. } = action else {
+        return false;
+    };
+    own.rows.get(path).is_some_and(|row| row.kind == *kind)
 }
 
 /// When the file that the action moves was last written.

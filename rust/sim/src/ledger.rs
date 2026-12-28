@@ -295,7 +295,8 @@ impl Ledger {
 
     /// An engine changed a machine from `before` to `after`. If the folder of a file goes
     /// while the engine has the file in its hands, it leaves it as a conflict copy in the
-    /// next folder above that is still there. Whoever has that copy lacks nothing.
+    /// next folder above that is still there. Whoever has that copy lacks nothing. A folder with
+    /// a new spelling is gone for the engine too, unless the disk takes both for one.
     pub fn engine(&mut self, before: &Tree, after: &Tree) {
         let there = folders(after);
         for (path, item) in after {
@@ -309,13 +310,14 @@ impl Ledger {
                 let folder = v.0.rsplit_once('/').filter(|(_, n)| *n == name);
                 let is_gone = |(folder, _): (&str, &str)| {
                     let is_below = above.is_empty() || folder.starts_with(&format!("{above}/"));
-                    is_below && !there.contains(folder)
+                    is_below && (!there.contains(folder) || self.is_respelled(folder))
                 };
                 v.1 == *item && made.replaced.is_none() && folder.is_some_and(is_gone)
             };
-            if let Some((of, _)) = self.made.iter().find(was_below) {
-                self.left_above.entry(copy).or_insert_with(|| LeftAbove {
-                    of: of.clone(),
+            let of = self.made.iter().find(was_below).map(|(of, _)| of.clone());
+            if let Some(of) = of {
+                self.left_above.entry(copy).or_insert(LeftAbove {
+                    of,
                     replaced: false,
                 });
             }

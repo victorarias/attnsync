@@ -728,6 +728,38 @@ fn the_stage_is_no_second_name_however_its_folder_is_spelled() {
     }
 }
 
+/// A save that something else took the place of stands beside it. Only if a person has renamed
+/// the folder meanwhile, also by case alone, it is in the next folder above.
+#[test]
+fn a_conflict_copy_is_beside_its_file_unless_the_folder_went() {
+    for (renamed, beside) in [(None, "g/p"), (Some("/folder/g/P"), "g")] {
+        block_on(20_210, async {
+            let rig =
+                Rig::with_pending_replace_of("g/p/doc.md", &StorageConfig::default(), 20_210).await;
+            rig.write("/folder/g/p/doc.md", b"NEW");
+            rig.write("/folder/.attn/stage/stage-1", b"USER-SAVE");
+            if let Some(name) = renamed {
+                (rig.st)
+                    .user_rename(Path::new("/folder/g/p"), Path::new(name))
+                    .unwrap();
+            }
+            rig.recover().await.unwrap();
+            let tree = rig.st.tree(Path::new(FOLDER), &[".attn"]);
+            let is_save =
+                |item: &Item| matches!(item, Item::File { content, .. } if content == b"USER-SAVE");
+            let at: Vec<&String> = (tree.iter())
+                .filter(|(_, item)| is_save(item))
+                .map(|(path, _)| path)
+                .collect();
+            let copy = format!("{beside}/doc.sync-conflict-");
+            assert!(
+                matches!(at[..], [path] if path.starts_with(&copy)),
+                "{at:?} is not {copy}… (renamed: {renamed:?})"
+            );
+        });
+    }
+}
+
 /// A save that belongs in `doc.md` whose own folder cannot take it goes to the
 /// nearest one that can.
 #[test]

@@ -436,6 +436,13 @@ impl Store {
                                 f(conn, stop, rb)
                             })
                         });
+                        if res.is_err() {
+                            // As after a crash: nobody knows what the work left in the middle.
+                            poisoned.store(true, Ordering::Release);
+                            if let Some(conn) = state.conn.take() {
+                                disable_ckpt_on_close(&conn);
+                            }
+                        }
                         if let Some(tx) = reply_tx.lock().expect("reply lock").take() {
                             let _ = tx.send(res);
                         }
@@ -3483,7 +3490,37 @@ fn bump_meta_counter(conn: &Connection) -> Result<u64, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panics::{catch_in, panic_message};
     use tempfile::TempDir;
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "the test builds a runtime")]
+    async fn a_panic_in_the_middle_of_a_write_leaves_the_table_as_a_crash_does() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("panic.db");
+        let open = || {
+            Store::open(
+                &path,
+                DbBackend::Native,
+                Role::Home,
+                CancellationToken::new(),
+            )
+        };
+        let store = open().await.unwrap();
+        store.set_folder_id("before").await.unwrap();
+        let panics = store.exec(true, |conn, _, _| -> Result<(), StoreError> {
+            conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM meta;")
+                .unwrap();
+            panic!("a fault of ours")
+        });
+        let panic = catch_in(panics).await.expect_err("it panics");
+        assert_eq!(panic_message(&*panic), "a fault of ours");
+        let after = store.folder_id().await;
+        assert!(matches!(after, Err(StoreError::Poisoned)), "{after:?}");
+        drop(store);
+        let store = open().await.unwrap();
+        assert_eq!(store.folder_id().await.unwrap().as_deref(), Some("before"));
+    }
 
     #[test]
     fn native_open_connection_sets_effective_durability_pragmas() {

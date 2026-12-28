@@ -80,7 +80,9 @@ impl ByHand {
         let mut events = self.engine.events();
         loop {
             let status = self.engine.status(FOLDER, OTHER).expect("the folder");
-            if wanted(&status.errors) {
+            if status.state != SyncState::Opening
+                && wanted(&[status.errors, status.peer_errors].concat())
+            {
                 return;
             }
             events.changed().await.expect("the engine runs");
@@ -1374,7 +1376,7 @@ fn a_home_freezes_once_the_next_one_has_everything() {
         home.reports(busy(vec![full.clone()])).await;
         let is_told = |home: &ByHand| {
             let status = home.engine.status(FOLDER, OTHER).expect("the folder");
-            status.errors.contains(&full)
+            status.peer_errors.contains(&full)
         };
         let mut events = home.engine.events();
         while !is_told(&home) {

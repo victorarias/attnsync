@@ -3,6 +3,8 @@
 //!
 //! Only a private copy of the index is ever opened. The Go engine must have stopped.
 
+mod device;
+
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,8 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub use device::go_device_id;
+
 /// Where the Go engine kept what it knew about a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoIndex {
@@ -20,7 +24,7 @@ pub struct GoIndex {
     pub dir: PathBuf,
     /// The folder's id there.
     pub folder: String,
-    /// The Go engine's id of the home.
+    /// The Go engine's id of the home ([`go_device_id`]).
     pub home_device: String,
 }
 

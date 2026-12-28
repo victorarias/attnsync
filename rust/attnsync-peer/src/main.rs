@@ -390,7 +390,7 @@ impl Peer {
             SyncState::InSync => ("idle", 0),
         };
         let (of_files, of_folder): (Vec<_>, Vec<_>) =
-            now.errors.iter().partition(|e| e.path.is_some());
+            (now.errors.iter().chain(&now.peer_errors)).partition(|e| e.path.is_some());
         let of_files: Vec<Value> = of_files
             .iter()
             .map(|e| json!({"path": e.path.as_ref().map(RelPath::as_str), "error": e.what}))

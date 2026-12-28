@@ -31,13 +31,13 @@ use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
 use attnsync_store::Role;
-pub use attnsync_store::is_catching;
+pub use attnsync_store::{catch_in, is_catching, panic_message};
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub use attnsync_changeover::GoIndex;
+pub use attnsync_changeover::{GoIndex, go_device_id};
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
 use guarded::Guard;
@@ -136,7 +136,10 @@ pub enum SyncState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderState {
     pub state: SyncState,
+    /// What is wrong on this machine.
     pub errors: Vec<Problem>,
+    /// What the peer says is wrong on it.
+    pub peer_errors: Vec<Problem>,
     /// Why the index of the Go engine could not be read. The folder syncs all the same, but a
     /// file that only one machine changed while this one was off gets a conflict copy.
     pub go_index_unread: Option<String>,

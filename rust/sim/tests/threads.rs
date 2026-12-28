@@ -169,7 +169,7 @@ impl Machine {
     async fn reopen(&self) {
         let is_open = || {
             let status = self.engine.status(FOLDER, self.peer).expect("the folder");
-            !status.errors.iter().any(|e| e.path.is_none())
+            status.state != SyncState::Opening && !status.errors.iter().any(|e| e.path.is_none())
         };
         let mut events = self.engine.events();
         let (marker, away) = (self.root.join(".attn/marker"), self.root.join(".attn/away"));

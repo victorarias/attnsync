@@ -10,6 +10,7 @@ use std::task::Poll;
 
 thread_local! {
     static CATCHING: Cell<usize> = const { Cell::new(0) };
+    static CAUGHT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether the engine catches a panic of this thread. True in a panic hook that runs for one.
@@ -22,7 +23,15 @@ pub fn catch<T>(work: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
     CATCHING.with(|n| n.set(n.get() + 1));
     let done = catch_unwind(AssertUnwindSafe(work));
     CATCHING.with(|n| n.set(n.get() - 1));
+    if done.is_err() {
+        CAUGHT.with(|n| n.set(n.get() + 1));
+    }
     done
+}
+
+/// How many panics of this thread `catch` has caught. The simulation takes each for a failure.
+pub fn caught() -> usize {
+    CAUGHT.with(Cell::get)
 }
 
 /// `catch` for work that waits.

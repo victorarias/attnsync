@@ -341,7 +341,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 });
             }
             if let Some(open) = &open {
-                let state = self.state(next);
+                let mut state = self.state(next);
+                state.errors.append(&mut state.peer_errors);
                 if !state.errors.is_empty() {
                     return Err(FreezeRefused::Trouble(state.errors));
                 }
@@ -498,7 +499,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
 
     /// Needs no wait and no disk.
     pub fn state(&self, peer: &str) -> FolderState {
-        let mut errors = Vec::new();
+        let (mut errors, mut peer_errors) = (Vec::new(), Vec::new());
         let mut audits = Vec::new();
         let mut state = SyncState::Away;
         let open = self.opened();
@@ -546,7 +547,11 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 }
                 Some(Status::Busy { left, problems, .. }) => {
                     state = SyncState::Syncing { left: *left };
-                    errors.extend(problems.iter().cloned());
+                    if self.spec.role == RoleSpec::Home {
+                        peer_errors.extend(problems.iter().cloned());
+                    } else {
+                        errors.extend(problems.iter().cloned());
+                    }
                 }
                 None => {}
             }
@@ -555,6 +560,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         FolderState {
             state,
             errors,
+            peer_errors,
             go_index_unread: unread.clone(),
             audits,
         }

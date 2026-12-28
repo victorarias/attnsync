@@ -122,7 +122,7 @@ impl System for Real {
 
     fn errors(node: &Node, peer: MachineId) -> Vec<String> {
         let status = node.engine.status(FOLDER_ID, &name(peer));
-        let errors = status.map_or_else(Vec::new, |s| s.errors);
+        let errors = status.map_or_else(Vec::new, |s| [s.errors, s.peer_errors].concat());
         let text = |p: Problem| match p.path {
             Some(path) => format!("{}: {}", path.as_str(), p.what),
             None => p.what,

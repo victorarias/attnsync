@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant};
 use attnsync_kernel::fold_key;
+use attnsync_store::caught;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -545,13 +546,15 @@ pub fn block_on<F: Future>(seed: u64, fut: F) -> F::Output {
     let replay = crate::seeds::replay(seed);
     // The instant of the last poll, and the polls at it.
     let polls = std::sync::Mutex::new((None, 0_u64));
-    tokio::runtime::Builder::new_current_thread()
+    let caught = caught();
+    let done = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
         .rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_le_bytes()))
         // Otherwise a task that panics just ends, and the run may still pass.
         .unhandled_panic(tokio::runtime::UnhandledPanic::ShutdownRuntime)
         .on_before_task_poll(move |_| {
+            no_panic_since(caught);
             let at = tokio::time::Instant::now();
             let mut p = polls.lock().expect("poll count");
             if p.0 == Some(at) {
@@ -568,7 +571,14 @@ pub fn block_on<F: Future>(seed: u64, fut: F) -> F::Output {
         })
         .build()
         .expect("a current-thread runtime builds")
-        .block_on(fut)
+        .block_on(fut);
+    no_panic_since(caught);
+    done
+}
+
+/// The engine catches its panics and stops. A test could then wait for ever, or pass.
+fn no_panic_since(before: usize) {
+    assert!(caught() == before, "the engine panicked, see above");
 }
 
 struct Running<S: System> {

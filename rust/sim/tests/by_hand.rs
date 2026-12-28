@@ -1410,6 +1410,138 @@ fn a_home_freezes_once_the_next_one_has_everything() {
     });
 }
 
+/// The home's copy of a large file that a program writes to, more often than once a second.
+async fn keeps_writing(storage: Storage, clock: SimClock) {
+    let mut byte = 0_u8;
+    loop {
+        byte = byte.wrapping_add(1);
+        let log = Path::new("/notes/log");
+        let written = storage.user_write(log, &vec![byte; 17 << 20], false);
+        written.expect("a write");
+        clock
+            .sleep_until(clock.instant() + Duration::from_millis(800))
+            .await;
+    }
+}
+
+/// The folder waits up to a minute before it reads such a file, but not if somebody moves
+/// the home.
+#[test]
+fn a_home_freezes_while_a_large_file_is_written() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        home.say(&[hello(0)]).await;
+        let (engine, clock) = (home.engine.clone(), home.clock.clone());
+        let writes = keeps_writing(home.storage.clone(), clock.clone());
+        let freezes = async {
+            clock
+                .sleep_until(clock.instant() + Duration::from_secs(3))
+                .await;
+            let frozen = engine
+                .freeze(FOLDER, OTHER, &CancellationToken::new())
+                .await;
+            assert!(matches!(frozen, Some(Ok(_))));
+        };
+        // The outpost says that it has everything as soon as it hears of it.
+        let has_everything = async {
+            while let Some(frame) = home.hear().await {
+                if let Frame::Folder(_, Msg::At { counter }) = frame {
+                    home.reports(Status::Idle { at: counter }).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = writes => {}
+            () = has_everything => {}
+            () = freezes => {}
+            () = clock.sleep_until(clock.instant() + Duration::from_secs(8)) => {
+                panic!("it waits for the file");
+            }
+        }
+        home.stop().await;
+    });
+}
+
+/// An outpost has changed a large file that a program at the home writes to. The home refuses
+/// that at once and not when the file rests, and takes the outpost's note as at any time.
+#[test]
+fn a_change_to_a_large_file_that_is_written_is_refused_at_once() {
+    block_on(0, async {
+        let mut home = ByHand::new(RoleSpec::Home, 1 << 20).await;
+        let first = vec![0; 17 << 20];
+        let written = home
+            .storage
+            .user_write(Path::new("/notes/log"), &first, false);
+        written.expect("a write");
+        let time = home.clock.clone();
+        let pause = |ms| {
+            let clock = time.clone();
+            async move {
+                clock
+                    .sleep_until(clock.instant() + Duration::from_millis(ms))
+                    .await
+            }
+        };
+        pause(5_000).await;
+        let ours = b"written at the outpost";
+        let kind = |content: &[u8]| Kind::File {
+            hash: Hash(*blake3::hash(content).as_bytes()),
+            exec: false,
+        };
+        home.say(&[hello(0)]).await;
+        assert!(home.hears(is_welcome).await);
+        let writes = keeps_writing(home.storage.clone(), home.clock.clone());
+        let offers = async {
+            pause(3_000).await;
+            let size = ours.len() as u64;
+            let mut change = home.offer(0, 1, "log", kind(ours), size);
+            if let Frame::Folder(
+                _,
+                Msg::Offer {
+                    change: Change::Put { base, .. },
+                    ..
+                },
+            ) = &mut change
+            {
+                *base = Some(kind(&first));
+            }
+            let note = home.offer(0, 2, "note.md", kind(ours), size);
+            home.say(&[change, note]).await;
+            let offered = home.clock.instant();
+            let mut answers = std::collections::BTreeMap::new();
+            while answers.len() < 2 {
+                match home.hear().await.expect("the engine listens") {
+                    Frame::Folder(port, Msg::Get { id, piece, .. }) => {
+                        let piece = Msg::Piece {
+                            id,
+                            piece,
+                            hash: Hash(*blake3::hash(ours).as_bytes()),
+                            bytes: ours.to_vec(),
+                        };
+                        home.say(&[Frame::Folder(port.turned(), piece)]).await;
+                    }
+                    Frame::Folder(_, Msg::Answer { op, result, .. }) => {
+                        answers.insert(op.0, (result, home.clock.instant() - offered));
+                    }
+                    _ => {}
+                }
+            }
+            let (refused, after) = &answers[&1];
+            assert_eq!(*refused, Err(Refusal::Changed));
+            assert!(*after < Duration::from_secs(3), "refused after {after:?}");
+            let (taken, after) = &answers[&2];
+            assert_eq!(*taken, Ok(()));
+            assert!(*after < Duration::from_secs(1), "taken after {after:?}");
+        };
+        tokio::select! {
+            () = writes => {}
+            () = offers => {}
+        }
+        home.stop().await;
+    });
+}
+
 /// Each write of a freeze in turn is the last one before the machine goes down, or fails.
 /// Whoever asked cannot know whether the role has ended, and the table says it.
 #[test]

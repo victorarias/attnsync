@@ -39,11 +39,11 @@ use tokio_util::task::TaskTracker;
 use crate::scan::{is_in_scope, scope_key};
 use crate::{
     ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, NewFile,
-    ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
-    SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_conflict_copy,
-    apply_create, apply_create_dir, apply_creates, apply_delete, apply_delete_dir,
-    apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir, prune_folder_trash,
-    recover_intents, scan_full, scan_scoped, settle_pending,
+    RACY_WINDOW, ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent,
+    SwapContext, SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent,
+    apply_conflict_copy, apply_create, apply_create_dir, apply_creates, apply_delete,
+    apply_delete_dir, apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir,
+    prune_folder_trash, recover_intents, scan_full, scan_scoped, settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
@@ -76,6 +76,13 @@ const FEW_DELETES: usize = 10;
 /// large folder that moved, that much later. Until then the table is not current,
 /// and [`LocalFolder::wait_scan_current`] waits.
 const MASS_DELETE_DELAY: Duration = Duration::from_secs(20);
+
+/// How long the scans of what changed wait for the end of the writes to a large file, see
+/// [`Writing`]. A judgment, not a measurement: a file of 1 GiB that was copied here took
+/// 2.6 s, so most copies end long before, and it is the longest that a program that never
+/// stops writing keeps the folder from being current. After it, such a file is read after
+/// each write, as a small one is.
+const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// How many new files go to their paths together. A save of a person waits until they are
 /// there, and none of them has its row before that.
@@ -500,6 +507,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             status: status_tx,
             changed: Changed::default(),
             missing: Missing::default(),
+            writing: Writing::default(),
             scan_at: None,
             rescan_at: now,
             audit: None,
@@ -1147,6 +1155,51 @@ impl Missing {
     }
 }
 
+/// Large files that somebody is writing to, and since when. No scan of what changed reads
+/// one before nobody has written to it for [`RACY_WINDOW`]. The table is not current
+/// until then, but all else in it goes on.
+///
+/// The wait ends as soon as somebody waits for the file ([`Waiter`]), and after
+/// [`MAX_WAIT`]. It begins anew only after as long without a write:
+/// otherwise a log that is written every other second would keep the table from being
+/// current for half of the time, and the folder's home from moving.
+///
+/// What a person can see of it on the other machines: a file that is renamed less than 1 s
+/// after its last write is gone there for about 1 s longer before it comes under the new
+/// name. If somebody there changes the same file during the wait, that makes a conflict copy.
+/// And a log is up to a minute old there at first. During the wait those machines say that they
+/// are in sync, as they have all that this one could tell them of. This one says that it is not
+/// current.
+#[derive(Default)]
+struct Writing(BTreeMap<NfcPath, WrittenTo>);
+
+struct WrittenTo {
+    first: Instant,
+    last: Instant,
+}
+
+impl Writing {
+    /// Takes in what a scan saw.
+    fn note(&mut self, being_written: &[NfcPath], now: Instant) {
+        for path in being_written {
+            let new = WrittenTo {
+                first: now,
+                last: now,
+            };
+            self.0.entry(path.clone()).or_insert(new).last = now;
+        }
+    }
+
+    /// The files to read although somebody is writing to them. A new wait begins for one that
+    /// has rested for long.
+    fn waited_enough(&mut self, now: Instant) -> BTreeSet<NfcPath> {
+        self.0.retain(|_, file| file.last + MAX_WAIT > now);
+        let files = self.0.iter();
+        let long = files.filter(|(_, file)| file.first + MAX_WAIT <= now);
+        long.map(|(path, _)| path.clone()).collect()
+    }
+}
+
 /// A caller of [`LocalFolder::wait_scan_current`].
 struct Waiter {
     /// All it asks about, or everything.
@@ -1280,6 +1333,7 @@ struct Actor<D: Disk, C: Clock> {
     status: watch::Sender<FolderStatus>,
     changed: Changed,
     missing: Missing,
+    writing: Writing,
     /// When to scan what changed.
     scan_at: Option<Instant>,
     /// When to scan everything.
@@ -1555,6 +1609,13 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         is_audit: bool,
     ) -> Step {
         let paths: Vec<NfcPath> = scanned.paths.iter().cloned().collect();
+        let waited_enough = self.writing.waited_enough(self.clock.instant());
+        // Nobody waits any more for the answer to a call that was dropped.
+        self.waiting.retain(|w| !w.reply.is_closed());
+        let waited_for = self.waiting.iter().flat_map(|w| &w.needs.paths);
+        let read_now: BTreeSet<String> = (waited_enough.iter().chain(waited_for))
+            .map(|path| scope_key(path.as_str()))
+            .collect();
         let watch = self.ear.watch();
         let opts = ScanOptions {
             root: &self.place.root,
@@ -1570,7 +1631,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             if scanned.all {
                 scan_full(&self.disk, &self.clock, &self.store, &opts).await
             } else {
-                scan_scoped(&self.disk, &self.clock, &self.store, &opts, &paths).await
+                let (disk, clock, store) = (&self.disk, &self.clock, &self.store);
+                scan_scoped(disk, clock, store, &opts, &paths, &read_now).await
             }
         };
         let report = match stoppable(&self.place.stop, &self.table_stop, report).await {
@@ -1591,11 +1653,22 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             }
         }
         self.drain().await?;
+        let now = self.clock.instant();
+        self.writing.note(&report.being_written, now);
         for path in &report.unstable_paths {
-            self.mark(path.clone());
+            let rests_first =
+                report.being_written.contains(path) && !is_in_scope(&read_now, path.as_str());
+            // If somebody writes to it again, the watcher says so before that.
+            let delay = if rests_first {
+                RACY_WINDOW
+            } else {
+                WATCH_DELAY
+            };
+            self.changed.paths.insert(path.clone());
+            self.changes_wait(delay);
         }
         let scanned = scanned.reach();
-        self.missing.note(&scanned, &report, self.clock.instant());
+        self.missing.note(&scanned, &report, now);
         self.announce(&scanned, report);
         Ok(())
     }
@@ -1819,12 +1892,12 @@ impl<D: Disk, C: Clock> Actor<D, C> {
 
     fn mark(&mut self, path: NfcPath) {
         self.changed.paths.insert(path);
-        self.changes_wait();
+        self.changes_wait(WATCH_DELAY);
     }
 
     fn mark_all(&mut self) {
         self.changed.all = true;
-        self.changes_wait();
+        self.changes_wait(WATCH_DELAY);
         // Nobody can say any more what was reported.
         if self.audit.take().is_some() {
             self.set_unnoticed(None);
@@ -1833,10 +1906,9 @@ impl<D: Disk, C: Clock> Actor<D, C> {
 
     /// The delay counts from the first change, so a stream of them cannot hold
     /// the scan off.
-    fn changes_wait(&mut self) {
-        if self.scan_at.is_none() {
-            self.scan_at = Some(self.clock.instant() + WATCH_DELAY);
-        }
+    fn changes_wait(&mut self, delay: Duration) {
+        let at = self.clock.instant() + delay;
+        self.scan_at = Some(self.scan_at.map_or(at, |first| first.min(at)));
         not_current(&self.status);
     }
 }

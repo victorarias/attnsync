@@ -8,6 +8,7 @@
 
 mod machines;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -152,6 +153,84 @@ fn a_received_file_costs_few_syncs() {
         in_sync(&home, &outpost).await;
         let of_many = (outpost.storage.syncs() - before) as f64 / 600.0;
         assert!(of_many <= 1.4, "{of_many} syncs for each file of many");
+        stop([home, outpost]).await;
+    });
+}
+
+/// A program writes a large file for three seconds, as a copy or a download does. The home
+/// reads it once to know what it is and once to send it, and not after each write. Without
+/// the wait for its end it read 8 times the size instead of 2, and a save took up to 1.05 s
+/// instead of 0.18 s (2026-12-28). What the people on both machines save meanwhile is on the
+/// other one as soon as at any other time.
+#[test]
+fn a_large_file_is_read_once_it_is_written() {
+    block_on(1, async {
+        let [home, outpost] =
+            [("home", 1), ("outpost", 2)].map(|(name, seed)| Machine::start(name, seed, &FOLDERS));
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+
+        let clock = home.storage.clock();
+        // The longest that one of ten saves takes to the other machine.
+        let saves = async |round: u8| {
+            let mut longest = Duration::ZERO;
+            for i in 0..10 {
+                let (from, to) = [(&home, &outpost), (&outpost, &home)][i % 2];
+                let saved = clock.instant();
+                from.write("n/note.md", &[round, i as u8]);
+                to.until("the note arrives", || {
+                    to.holds("n/note.md", &[round, i as u8])
+                })
+                .await;
+                longest = longest.max(clock.instant() - saved);
+            }
+            longest
+        };
+        let usual = saves(0).await;
+
+        const SIZE: usize = 40 << 20;
+        // The second time long after the first, when a new wait begins.
+        for round in 1..=2 {
+            let content = vec![round; SIZE];
+            let before = home.storage.bytes_read();
+            let is_written = std::cell::Cell::new(false);
+            let write = async {
+                for part in 15..=30 {
+                    home.write("n/large", &content[..SIZE / 30 * part]);
+                    home.pause(200).await;
+                }
+                home.write("n/large", &content);
+                is_written.set(true);
+            };
+            let (longest, ()) = tokio::join!(
+                async {
+                    let longest = saves(round).await;
+                    assert!(
+                        !is_written.get(),
+                        "the saves took longer than the large file"
+                    );
+                    longest
+                },
+                write
+            );
+            assert!(
+                longest <= usual * 2,
+                "a save took {longest:?}, and {usual:?} before"
+            );
+            outpost
+                .until("the large file arrives", || {
+                    outpost.holds("n/large", &content)
+                })
+                .await;
+            let read = (home.storage.bytes_read() - before) as f64 / SIZE as f64;
+            assert!(
+                read < 2.01,
+                "the home read {read} times the size of the file"
+            );
+            home.storage.user_remove(Path::new("/n/large")).unwrap();
+            let rests = clock.instant() + Duration::from_secs(120);
+            clock.sleep_until(rests).await;
+        }
         stop([home, outpost]).await;
     });
 }

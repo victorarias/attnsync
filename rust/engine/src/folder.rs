@@ -334,7 +334,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                     None => FreezeRefused::Unknown("the folder has not opened yet".into()),
                 });
             }
-            if let Some(open) = open {
+            if let Some(open) = &open {
                 let state = self.state(next);
                 if !state.errors.is_empty() {
                     return Err(FreezeRefused::Trouble(state.errors));
@@ -344,7 +344,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                     return Err(trouble(why));
                 }
                 if state.state == SyncState::InSync {
-                    let frozen = self.try_freeze(&open, next).await;
+                    let frozen = self.try_freeze(open, next).await;
                     if let Some(frozen) =
                         frozen.map_err(|e| FreezeRefused::Unknown(e.to_string()))?
                     {
@@ -352,10 +352,21 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                     }
                 }
             }
+            // The folder reads a large file that somebody is writing to only once it rests, or
+            // once somebody asks.
+            let ask = async {
+                if let Some(open) = &open
+                    && self_state(&open.folder.status().borrow(), &mut Vec::new()).is_none()
+                {
+                    let _ = open.folder.wait_scan_current().await;
+                }
+                std::future::pending::<()>().await;
+            };
             // Whatever kept it from ending says so when it changes.
             tokio::select! {
                 () = ctx.cancelled() => {}
                 _ = events.changed() => {}
+                () = ask => {}
             }
         }
     }

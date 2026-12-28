@@ -47,6 +47,13 @@ use crate::{
 /// filesystems and coarse kernel timer ticks (standard racy-git 1 s margin).
 pub const RACY_WINDOW: Duration = Duration::from_secs(1);
 
+/// A larger file that somebody is writing to is not read until nobody has written to it
+/// for [`RACY_WINDOW`]. Otherwise each read of it is for nothing: for 1 GiB that was
+/// written in 2.6 s the scans read 6.1 GB, and took 5.5 s of CPU where one read takes
+/// 0.6 s (2026-12-28, ai-sandbox). One read of a file of this size takes 10 ms, so a
+/// smaller one gains little, and is with others as soon as it is saved.
+const LARGE: u64 = 16 << 20;
+
 /// Streaming BLAKE3 read chunk size, aligned to `RealDisk`'s measured
 /// `READ_CHUNK` (128 KiB, `rust/disk/src/real.rs`).
 const HASH_BUF_BYTES: usize = crate::real::READ_CHUNK;
@@ -131,7 +138,10 @@ pub struct ScanReport {
     /// existing DB row, if any, was preserved; callers should rescan before
     /// reporting "in sync").
     pub unstable_paths: Vec<NfcPath>,
-    /// Those of them for which the table has no row.
+    /// Large files that somebody wrote to less than [`RACY_WINDOW`] ago. Those that the
+    /// scan did not read because of that are in `unstable_paths` too.
+    pub being_written: Vec<NfcPath>,
+    /// Those of `unstable_paths` for which the table has no row.
     pub without_row: Vec<NfcPath>,
     /// Rows whose entry is gone and that are not in [`ScanOptions::deletes`].
     pub missing: Vec<NfcPath>,
@@ -210,7 +220,9 @@ pub async fn check_folder_health<D: Disk>(
     }
 }
 
-/// Scans the entire folder root against `store`.
+/// Scans the entire folder root against `store`. It reads large files that somebody is
+/// writing to as well: it can be the first scan, which must miss nothing that is there, or
+/// an audit, which must say what the watcher did not report.
 ///
 /// **Concurrency contract:** must never overlap with any swap/apply intent on
 /// `store` (enforced by [`Store::apply_scan_batch`] refusing while any intent
@@ -248,12 +260,16 @@ pub async fn scan_full<D: Disk, C: Clock>(
 /// parent directory for fold-key siblings (applying Linux NFD->NFC
 /// normalization, collision detection, and APFS case-rename stale-row cleanup
 /// symmetrically with [`scan_full`]).
+///
+/// It does not read a large file that somebody is writing to, unless it is in one of the
+/// scopes in `read_now`, see [`scope_key`].
 pub async fn scan_scoped<D: Disk, C: Clock>(
     disk: &D,
     clock: &C,
     store: &Store,
     opts: &ScanOptions<'_>,
     scopes: &[NfcPath],
+    read_now: &BTreeSet<String>,
 ) -> Result<ScanReport, ScanError> {
     check_cancel(opts.cancel)?;
     check_root(disk, opts).await?;
@@ -274,6 +290,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
             unstable_paths: Vec::new(),
+            being_written: Vec::new(),
             without_row: Vec::new(),
             missing: Vec::new(),
             added: Vec::new(),
@@ -333,6 +350,7 @@ pub async fn scan_scoped<D: Disk, C: Clock>(
     }
 
     let mut acc = ScanAcc::new(scan_start, existing);
+    acc.read_now = Some(read_now.clone());
     // Mark every context ancestor immediately so Pass 2 can NEVER delete one.
     for a in &context_ancestors {
         acc.present_on_disk.insert(a.clone());
@@ -461,7 +479,10 @@ struct ScanAcc {
     name_errors: Vec<NameError>,
     unreadable_paths: Vec<NfcPath>,
     unstable_paths: Vec<NfcPath>,
+    being_written: Vec<NfcPath>,
     without_row: Vec<NfcPath>,
+    /// Where large files are read although somebody is writing to them. None: everywhere.
+    read_now: Option<BTreeSet<String>>,
 }
 
 impl ScanAcc {
@@ -478,7 +499,18 @@ impl ScanAcc {
             name_errors: Vec::new(),
             unreadable_paths: Vec::new(),
             unstable_paths: Vec::new(),
+            being_written: Vec::new(),
             without_row: Vec::new(),
+            read_now: None,
+        }
+    }
+
+    /// The table keeps what it says of a live file that could not be read now. Callers
+    /// have to scan it again before they claim "in sync".
+    fn leave_unread(&mut self, path: &NfcPath) {
+        self.unstable_paths.push(path.clone());
+        if !self.existing.contains_key(path) {
+            self.without_row.push(path.clone());
         }
     }
 
@@ -847,6 +879,22 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                 return Ok(());
             }
 
+            // A write renews both times to the same moment. A move or a chmod of a finished
+            // file renews the ctime alone, and its mtime may be in the future (see
+            // [`RACY_WINDOW`]). The new name of a moved file has to be there before its old
+            // one goes.
+            let now = clock.now();
+            let is_new = |time| is_racy_ctime(time, acc.scan_start, now);
+            let is_written = is_new(meta.mtime) && meta.mtime <= meta.ctime;
+            if meta.len > LARGE && is_new(meta.ctime) && is_written {
+                acc.being_written.push(rel_nfc.clone());
+                let read_now = acc.read_now.as_ref();
+                if read_now.is_some_and(|now| !is_in_scope(now, rel_nfc.as_str())) {
+                    acc.leave_unread(rel_nfc);
+                    return Ok(());
+                }
+            }
+
             match hash_file_stable(disk, entry_abs, opts.cancel).await? {
                 HashOutcome::Hashed { hash, meta: m } => {
                     acc.hashed_files += 1;
@@ -873,15 +921,7 @@ async fn scan_single_entry<D: Disk, C: Clock>(
                 HashOutcome::Unreadable => {
                     acc.unreadable_paths.push(rel_nfc.clone());
                 }
-                HashOutcome::Unstable => {
-                    // Keep in `present_on_disk` so Pass 2 never deletes a live
-                    // file being actively written, and report it so callers
-                    // know to rescan before claiming "in sync".
-                    acc.unstable_paths.push(rel_nfc.clone());
-                    if !acc.existing.contains_key(rel_nfc) {
-                        acc.without_row.push(rel_nfc.clone());
-                    }
-                }
+                HashOutcome::Unstable => acc.leave_unread(rel_nfc),
             }
         }
     }
@@ -1203,6 +1243,7 @@ async fn commit_scan<D: Disk>(
             name_errors: acc.name_errors,
             unreadable_paths: acc.unreadable_paths,
             unstable_paths: acc.unstable_paths,
+            being_written: acc.being_written,
             without_row: acc.without_row,
             missing,
             added,
@@ -1242,6 +1283,7 @@ async fn commit_scan<D: Disk>(
         name_errors: acc.name_errors,
         unreadable_paths: acc.unreadable_paths,
         unstable_paths: acc.unstable_paths,
+        being_written: acc.being_written,
         without_row: acc.without_row,
         missing,
         added,

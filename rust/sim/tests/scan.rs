@@ -68,7 +68,7 @@ async fn scan_scoped<D: Disk, C: Clock>(
         deletes: &every_row(store).await,
         ..*opts
     };
-    attnsync_disk::scan_scoped(disk, clock, store, &opts, scopes).await
+    attnsync_disk::scan_scoped(disk, clock, store, &opts, scopes, &BTreeSet::new()).await
 }
 
 #[test]

@@ -3851,3 +3851,205 @@ fn a_file_with_the_name_of_a_folder_just_moved_ends_the_folder() {
         m.all_tasks_end().await;
     });
 }
+
+/// Waits for a current table without asking for it, as asking changes what is read.
+async fn is_current(folder: &Folder) {
+    let mut status = folder.status();
+    for wanted in [false, true] {
+        let is_so = |s: &FolderStatus| matches!(s, FolderStatus::Running { current, .. } if *current == wanted);
+        status.wait_for(is_so).await.unwrap();
+    }
+}
+
+/// The longest time without a current table in `during`.
+async fn longest_not_current(m: &Machine, folder: &Folder, during: Duration) -> Duration {
+    let mut status = folder.status();
+    let ends = m.clock.instant() + during;
+    let (mut longest, mut since) = (Duration::ZERO, None);
+    loop {
+        let is_current = matches!(
+            &*status.borrow_and_update(),
+            FolderStatus::Running { current: true, .. }
+        );
+        let now = m.clock.instant();
+        let began = *since.get_or_insert(now);
+        longest = longest.max(now - began);
+        if is_current {
+            since = None;
+        }
+        tokio::select! {
+            changed = status.changed() => changed.unwrap(),
+            () = m.clock.sleep_until(ends) => return longest.max(since.map_or(Duration::ZERO, |at| ends - at)),
+        }
+    }
+}
+
+/// A large file that a program writes to all day, as a log is. It keeps the folder from being
+/// current, and so the home from moving, for a minute at most. After that the table has a
+/// version of it again and again.
+#[test]
+fn a_large_file_that_never_rests_holds_the_folder_up_only_once() {
+    // A read of the file fits between two writes, as on a real disk. Any latency is rounded up
+    // to 1 ms for each of its 136 pieces.
+    let cfg = StorageConfig {
+        max_latency_us: 0,
+        ..StorageConfig::default()
+    };
+    for every_ms in [200, 1_500] {
+        block_on(60, async {
+            let m = Machine::new(&cfg, 60);
+            let folder = m.open().await;
+            folder.wait_scan_current().await.unwrap();
+            let write = async {
+                let mut byte = 0_u8;
+                loop {
+                    byte = byte.wrapping_add(1);
+                    m.write("log", &vec![byte; 17 << 20]);
+                    m.sleep(Duration::from_millis(every_ms)).await;
+                }
+            };
+            let look = async {
+                m.sleep(Duration::from_secs(62)).await;
+                let first = table(&folder).await.unwrap()["log"].clone();
+                let longest = longest_not_current(&m, &folder, Duration::from_secs(60)).await;
+                assert!(
+                    longest < Duration::from_millis(500),
+                    "a write every {every_ms} ms: not current for {longest:?}"
+                );
+                assert_ne!(table(&folder).await.unwrap()["log"], first);
+            };
+            tokio::select! {
+                () = write => {}
+                () = look => {}
+            }
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// Whoever waits for a large file has it read at once. Once nobody waits any more, the folder
+/// again reads it only when it rests.
+#[test]
+fn a_dropped_wait_does_not_keep_a_large_file_read() {
+    block_on(64, async {
+        let m = Machine::new(&StorageConfig::default(), 64);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        // It is written faster than it can be read here, so no wait ends.
+        let write = async {
+            for i in 0..100 {
+                m.write("large", &vec![i; 17 << 20]);
+                m.sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let give_up = async {
+            m.sleep(Duration::from_secs(1)).await;
+            assert!(m.st.bytes_read() < 1 << 20);
+            tokio::select! {
+                _ = folder.wait_scan_current() => panic!("the file rests"),
+                () = m.sleep(Duration::from_secs(1)) => {}
+            }
+            // What it reads now, it still reads to the end.
+            m.sleep(Duration::from_secs(1)).await;
+            let read = m.st.bytes_read();
+            assert!(read > 17 << 20);
+            m.sleep(Duration::from_secs(5)).await;
+            assert!(m.st.bytes_read() - read < 1 << 20);
+        };
+        tokio::join!(write, give_up);
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// The clock was wrong when the file was written, and somebody has put it right.
+#[test]
+fn a_large_file_from_the_future_is_in_the_table_after_a_minute() {
+    block_on(61, async {
+        let m = Machine::new(&StorageConfig::default(), 61);
+        let folder = m.open().await;
+        folder.wait_scan_current().await.unwrap();
+        let asked = m.clock.instant();
+        m.write("a", &vec![1; 17 << 20]);
+        m.clock.jump(-3_600_000);
+        is_current(&folder).await;
+        let took = m.clock.instant() - asked;
+        assert!(took < Duration::from_secs(62), "{took:?}");
+        assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
+/// Nobody is writing to a large file that is moved. If its old name were gone before the new
+/// one is there, the other machines would delete it, and then have to be sent it again. A
+/// camera or another machine may have given it a time in the future.
+#[test]
+fn a_large_file_that_is_moved_is_never_gone() {
+    for from_the_future in [false, true] {
+        block_on(62, async {
+            let m = Machine::new(&StorageConfig::default(), 62);
+            m.write("a", &vec![1; 17 << 20]);
+            if from_the_future {
+                let time = m.clock.now() + Duration::from_secs(3_600);
+                m.st.user_set_mtime(&Path::new(FOLDER).join("a"), time)
+                    .unwrap();
+            }
+            let folder = m.open().await;
+            m.sleep(Duration::from_secs(5)).await;
+            m.rename("a", "b");
+            let mut status = folder.status();
+            loop {
+                status.changed().await.unwrap();
+                let rows = table(&folder).await.unwrap();
+                assert!(
+                    rows.contains_key("a") || rows.contains_key("b"),
+                    "from the future: {from_the_future}"
+                );
+                if rows == kinds(&m.tree()) {
+                    break;
+                }
+            }
+            folder.close().await.unwrap();
+            m.all_tasks_end().await;
+        });
+    }
+}
+
+/// A write that leaves the size as it was, by a program that then sets the old time again.
+#[test]
+fn a_write_that_shows_only_in_the_ctime_is_found() {
+    for (size, asks) in [
+        (100, true),
+        (100, false),
+        (17 << 20, true),
+        (17 << 20, false),
+    ] {
+        for after_ms in [0, 50, 150, 500, 1_100, 3_000] {
+            block_on(63, async {
+                let m = Machine::new(&StorageConfig::default(), 63);
+                let folder = m.open().await;
+                folder.wait_scan_current().await.unwrap();
+                m.write("a", &vec![1; size]);
+                let time = m.clock.now();
+                m.sleep(Duration::from_millis(after_ms)).await;
+                m.write("a", &vec![2; size]);
+                let at = Path::new(FOLDER).join("a");
+                m.st.user_set_mtime(&at, time).unwrap();
+                if asks {
+                    folder.wait_scan_current().await.unwrap();
+                } else {
+                    is_current(&folder).await;
+                }
+                assert_eq!(
+                    table(&folder).await.unwrap(),
+                    kinds(&m.tree()),
+                    "{size} bytes, {after_ms} ms after the write before it, asks: {asks}"
+                );
+                folder.close().await.unwrap();
+                m.all_tasks_end().await;
+            });
+        }
+    }
+}

@@ -202,6 +202,7 @@ struct State {
     trace: Fnv,
     /// How often a file or a folder was synced.
     syncs: u64,
+    bytes_read: u64,
     fired: Fired,
     init_seq: u64,
 }
@@ -1517,6 +1518,7 @@ impl Storage {
             watches: Vec::new(),
             trace: Fnv::default(),
             syncs: 0,
+            bytes_read: 0,
             fired: Fired::default(),
             init_seq: 0,
         };
@@ -1696,6 +1698,11 @@ impl Storage {
     /// How often a file or a folder was synced on this machine.
     pub fn syncs(&self) -> u64 {
         self.lock().syncs
+    }
+
+    /// How much the engine has read from the files on this machine.
+    pub fn bytes_read(&self) -> u64 {
+        self.lock().bytes_read
     }
 
     /// The memory that the content of the files takes. A test that measures the engine's
@@ -2312,7 +2319,9 @@ impl DiskFile for MemFile {
                     .unwrap_or(usize::MAX)
                     .min(data.len());
                 let end = start.saturating_add(len).min(data.len());
-                Ok(data[start..end].to_vec())
+                let bytes = data[start..end].to_vec();
+                st.bytes_read += bytes.len() as u64;
+                Ok(bytes)
             })
             .await
     }

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use rustix::buffer::spare_capacity;
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType as NixFileType, Mode, OFlags, RenameFlags, Stat, Timespec,
@@ -561,17 +562,16 @@ fn meta_sync(fd: &OwnedFd) -> io::Result<Meta> {
 
 /// Up to `len` bytes from `offset`, fewer only at the end of the file.
 fn read_sync(fd: &OwnedFd, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
-    let mut filled = 0;
-    while filled < len {
-        match nix_io::pread(fd, &mut buf[filled..], offset + filled as u64) {
+    let mut buf = Vec::with_capacity(len);
+    while buf.len() < len {
+        let at = offset + buf.len() as u64;
+        match nix_io::pread(fd, spare_capacity(&mut buf), at) {
             Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(nix_io::Errno::INTR) => continue,
+            Ok(_) | Err(nix_io::Errno::INTR) => {}
             Err(e) => return Err(map_errno(e)),
         }
     }
-    buf.truncate(filled);
+    buf.truncate(len);
     Ok(buf)
 }
 

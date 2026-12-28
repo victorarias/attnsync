@@ -138,18 +138,20 @@ impl Handling {
         }
     }
 
-    /// Machine `m` went from `before` to `after`, by an engine or a person.
+    /// Machine `m` went from `before` to `after`, by an engine or a person. If the power went,
+    /// `at_loss` is what it held just before. What is gone since then the power loss undid.
     pub fn saw(
         &mut self,
         m: MachineId,
         before: &Tree,
         after: &Tree,
         by_person: bool,
+        at_loss: Option<&Tree>,
         ledger: &Ledger,
     ) -> Option<(Kind, String)> {
         let (had, holds) = (values(before), values(after));
         let came = self.stopping[m].unwrap_or_else(now);
-        for v in had.difference(&holds) {
+        for v in had.difference(&values(at_loss.unwrap_or(after))) {
             if by_person {
                 self.taken[m].remove(v);
             } else {

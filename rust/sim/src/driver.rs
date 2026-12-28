@@ -1294,7 +1294,8 @@ impl<'p, S: System> Sim<'p, S> {
         self.ledger.goes_back(&before, &after, &others);
         self.ledger.times(&self.times(m), &before, &after);
         self.history.saw(m, &before, &after);
-        self.handling.saw(m, &before, &after, true, &self.ledger);
+        self.handling
+            .saw(m, &before, &after, true, None, &self.ledger);
         self.changes.saw(m, after, true);
         self.acted_at = now();
     }
@@ -1542,7 +1543,8 @@ impl<'p, S: System> Sim<'p, S> {
         self.history.saw(m, &before, &after);
         let unnoted = self.handling.unnoted(m, &before, &after);
         self.excuse(&unnoted);
-        self.handling.saw(m, &before, &after, true, &self.ledger);
+        self.handling
+            .saw(m, &before, &after, true, None, &self.ledger);
         self.changes.saw(m, after, true);
         self.excuse_what_is_forgotten(Some(self.step));
         self.acted_at = now();
@@ -1678,7 +1680,11 @@ impl<'p, S: System> Sim<'p, S> {
     /// What no machine leaves out, and the rest.
     fn trees(&self, id: MachineId) -> (Tree, Tree) {
         let storage = &self.slots[id].storage;
-        let all = storage.tree(Path::new(FOLDER), &[ENGINE_DIR]);
+        self.not_ignored(storage.tree(Path::new(FOLDER), &[ENGINE_DIR]))
+    }
+
+    /// What no machine leaves out, and the rest.
+    fn not_ignored(&self, all: Tree) -> (Tree, Tree) {
         all.into_iter()
             .partition(|(path, _)| !self.is_ignored(path))
     }
@@ -1731,12 +1737,15 @@ impl<'p, S: System> Sim<'p, S> {
         if self.read_at[m] != Some(changes) {
             self.read_at[m] = Some(changes);
             let tree = self.tree(m);
+            let at_loss = self.slots[m].storage.take_before_loss();
+            let at_loss = at_loss.map(|all| self.not_ignored(all).0);
             let before = self.changes.tree(m);
             let arrived = &values(&tree) - &values(before);
             if self.plan.everyone && tree != *before {
                 self.history.saw(m, before, &tree);
                 self.ledger.engine(before, &tree);
-                let found = self.handling.saw(m, before, &tree, false, &self.ledger);
+                let found =
+                    (self.handling).saw(m, before, &tree, false, at_loss.as_ref(), &self.ledger);
                 if let Some((kind, detail)) = found {
                     self.fail(kind, detail);
                 }

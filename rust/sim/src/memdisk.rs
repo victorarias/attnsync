@@ -193,6 +193,8 @@ struct State {
     /// How often something changed in this folder, but not in the one inside it.
     counted: Option<(PathBuf, PathBuf)>,
     changes: u64,
+    /// What the counted folder held when the power went.
+    before_loss: Option<Tree>,
     /// Watches hear of nothing now.
     is_mute: bool,
     /// How long after a change its report comes, if a barrier can overtake it.
@@ -827,11 +829,59 @@ impl State {
         found
     }
 
+    fn tree(&self, root: &Path, skip: &[&str]) -> Tree {
+        let mut tree = Tree::new();
+        self.walk(root, skip, |path, inode| {
+            let item = match &inode.body {
+                Body::File { data, .. } => Item::File {
+                    content: data.clone(),
+                    exec: inode.attr.exec(),
+                },
+                Body::Dir { .. } => Item::Dir,
+                Body::Symlink(t) => Item::Symlink(t.clone()),
+            };
+            tree.insert(path, item);
+        });
+        tree
+    }
+
+    fn walk(&self, root: &Path, skip: &[&str], mut visit: impl FnMut(String, &Inode)) {
+        let Ok((fs, ino)) = self.resolve(root) else {
+            return;
+        };
+        let f = &self.fss[fs];
+        let mut stack = vec![(String::new(), ino)];
+        while let Some((prefix, dir)) = stack.pop() {
+            let Ok(entries) = f.entries(dir) else {
+                continue;
+            };
+            for (name, child) in entries.values() {
+                if prefix.is_empty() && skip.contains(&name.as_str()) {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let inode = f.inode(*child);
+                if matches!(inode.body, Body::Dir { .. }) {
+                    stack.push((rel.clone(), *child));
+                }
+                visit(rel, inode);
+            }
+        }
+    }
+
     fn die(&mut self, lose_unsynced: bool) {
         self.death = Some(Death { lose_unsynced });
         self.life.end();
         self.changes += 1;
         if lose_unsynced {
+            self.before_loss = self.counted.as_ref().map(|(folder, not)| {
+                let not = not.file_name().and_then(|name| name.to_str());
+                self.tree(folder, not.as_slice())
+            });
             for fs in &mut self.fss {
                 fs.lose_unsynced();
             }
@@ -1457,6 +1507,7 @@ impl Storage {
             listener: None,
             counted: None,
             changes: 0,
+            before_loss: None,
             is_mute: false,
             late_report: None,
             watch_capacity: cfg.watch_capacity,
@@ -1587,6 +1638,11 @@ impl Storage {
         let mut st = self.lock();
         st.listener = Some(listener);
         st.counted = Some((folder, not));
+    }
+
+    /// What that folder held just before the last power loss, if nobody has asked yet.
+    pub(crate) fn take_before_loss(&self) -> Option<Tree> {
+        self.lock().before_loss.take()
     }
 
     /// No watch hears of what `act` does. Real systems lose news too: of a write through a
@@ -1825,25 +1881,13 @@ impl Storage {
 
     /// What a folder holds now, skipping the named entries at its top.
     pub fn tree(&self, root: &Path, skip: &[&str]) -> Tree {
-        let mut tree = Tree::new();
-        self.walk(root, skip, |path, inode| {
-            let item = match &inode.body {
-                Body::File { data, .. } => Item::File {
-                    content: data.clone(),
-                    exec: inode.attr.exec(),
-                },
-                Body::Dir { .. } => Item::Dir,
-                Body::Symlink(t) => Item::Symlink(t.clone()),
-            };
-            tree.insert(path, item);
-        });
-        tree
+        self.lock().tree(root, skip)
     }
 
     /// Whether a power loss now would take something from the files in a folder.
     pub fn has_unsynced(&self, root: &Path) -> bool {
         let mut unsynced = false;
-        self.walk(root, &[], |_, inode| {
+        self.lock().walk(root, &[], |_, inode| {
             if let Body::File { data, durable } = &inode.body {
                 unsynced |= data != durable;
             }
@@ -1854,41 +1898,12 @@ impl Storage {
     /// When each file in a folder was changed.
     pub fn times(&self, root: &Path) -> BTreeMap<String, SystemTime> {
         let mut times = BTreeMap::new();
-        self.walk(root, &[], |path, inode| {
+        self.lock().walk(root, &[], |path, inode| {
             if matches!(inode.body, Body::File { .. }) {
                 times.insert(path, inode.attr.mtime);
             }
         });
         times
-    }
-
-    fn walk(&self, root: &Path, skip: &[&str], mut visit: impl FnMut(String, &Inode)) {
-        let st = self.lock();
-        let Ok((fs, ino)) = st.resolve(root) else {
-            return;
-        };
-        let f = &st.fss[fs];
-        let mut stack = vec![(String::new(), ino)];
-        while let Some((prefix, dir)) = stack.pop() {
-            let Ok(entries) = f.entries(dir) else {
-                continue;
-            };
-            for (name, child) in entries.values() {
-                if prefix.is_empty() && skip.contains(&name.as_str()) {
-                    continue;
-                }
-                let rel = if prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                let inode = f.inode(*child);
-                if matches!(inode.body, Body::Dir { .. }) {
-                    stack.push((rel.clone(), *child));
-                }
-                visit(rel, inode);
-            }
-        }
     }
 }
 

@@ -133,6 +133,10 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
+    fn is_opening(&self) -> bool {
+        matches!(&*self.open.borrow(), Opened::NotYet)
+    }
+
     fn set_open(&self, open: Opened<D, C>) {
         self.open.send_replace(open);
         self.changed();
@@ -272,7 +276,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 return e.to_string();
             }
             if status.changed().await.is_err() {
-                return "its task ended".into();
+                panic!("the task of folder {} ended without a reason", self.spec.id);
             }
         }
     }
@@ -503,6 +507,10 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 audits.extend(unnoticed(&status));
                 self_state(&status, &mut errors)
             }
+            Err(_) if self.is_opening() => {
+                state = SyncState::Opening;
+                None
+            }
             Err(why) => {
                 errors.push(problem(None, why));
                 None
@@ -521,7 +529,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             found_at,
             what: AuditFound::Differs,
         }));
-        if let Some(peer) = self.lock_peers().get(peer)
+        if state != SyncState::Opening
+            && let Some(peer) = self.lock_peers().get(peer)
             && peer.heard.silence(&self.clock) < self.deadline
         {
             state = SyncState::Syncing { left: 0 };

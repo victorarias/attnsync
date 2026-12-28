@@ -12,6 +12,7 @@ mod conn;
 mod convert;
 mod folder;
 mod go_era;
+mod guarded;
 mod home;
 mod ignores;
 mod moves;
@@ -38,6 +39,7 @@ use tokio_util::task::TaskTracker;
 pub use attnsync_changeover::GoIndex;
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
+use guarded::Guard;
 pub use moves::{ClosedFolder, Frozen, MoveError};
 pub use runtime::runtime;
 
@@ -117,6 +119,9 @@ pub enum RoleSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncState {
+    /// The folder here has not opened for the first time yet. That is no error: before it
+    /// opens, the whole folder is read.
+    Opening,
     /// No connection to the peer.
     Away,
     Syncing {
@@ -205,6 +210,7 @@ struct Shared<D: Disk, C: Clock> {
     seats: Mutex<BTreeMap<String, Arc<Seat>>>,
     events: watch::Sender<u64>,
     tracker: TaskTracker,
+    guard: Guard,
 }
 
 pub struct Engine<D: Disk, C: Clock>(Arc<Shared<D, C>>);
@@ -216,7 +222,8 @@ impl<D: Disk, C: Clock> Clone for Engine<D, C> {
 }
 
 impl<D: Disk, C: Clock> Engine<D, C> {
-    /// Starts to open the folders. Every task goes on `tracker` and ends with `ctx`.
+    /// Starts to open the folders. Every task goes on `tracker` and ends with `ctx`, or once
+    /// one of them has panicked ([`Self::failed`]).
     pub fn open(
         cfg: &EngineConfig,
         folders: Vec<FolderSpec>,
@@ -226,6 +233,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
         ctx: &CancellationToken,
     ) -> Self {
         let events = watch::Sender::new(0);
+        let guard = Guard::new(ctx.child_token(), events.clone());
         let open = |spec: FolderSpec| {
             let config = FolderConfig {
                 root: spec.root.clone(),
@@ -246,7 +254,10 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             let (scratch, events) = (cfg.scratch(&id), events.clone());
             let folder = Folder::new(spec, config, scratch, disk, clock, events, TIMING.deadline);
             let folder = Arc::new(folder);
-            tracker.spawn(folder.clone().keep_open(tracker.clone(), ctx.clone()));
+            let keeps_open = folder
+                .clone()
+                .keep_open(tracker.clone(), guard.ctx().clone());
+            tracker.spawn(guard.clone().watch(keeps_open));
             (id, folder)
         };
         let folders = folders.into_iter().map(open).collect();
@@ -256,7 +267,14 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             seats: Mutex::default(),
             events,
             tracker: tracker.clone(),
+            guard,
         }))
+    }
+
+    /// The panic that has stopped this engine. None while it runs, and if `ctx` ended it. What
+    /// is on the disk and in the tables is as after a crash: open another engine.
+    pub fn failed(&self) -> Option<String> {
+        self.0.guard.failure()
     }
 
     /// Changes whenever a status may have.
@@ -322,7 +340,11 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             seats.entry(peer.to_owned()).or_default().claim(ctx)
         };
         let (engine, peer) = (self.clone(), peer.to_owned());
-        async move { engine.carry(&peer, link, turn).await }
+        async move {
+            let guard = engine.0.guard.clone();
+            let carried = guard.watch(engine.carry(&peer, link, turn)).await;
+            carried.unwrap_or(Ended::Cancelled)
+        }
     }
 
     async fn carry<L: Link>(&self, peer: &str, link: L, turn: Turn) -> Ended {
@@ -336,17 +358,17 @@ impl<D: Disk, C: Clock> Engine<D, C> {
         let (out, outgoing) = outbox();
         let conn = Arc::new(Conn::new(peer.to_owned(), out, ctx.clone()));
         let heard = Heard::now(&shared.clock);
-        let mut sessions: Vec<JoinHandle<()>> = Vec::new();
+        let mut sessions: Vec<JoinHandle<Option<()>>> = Vec::new();
         for folder in shared.folders.values() {
             if folder.spec.role == RoleSpec::OutpostOf(peer.to_owned()) {
                 let (folder, conn) = (folder.clone(), conn.clone());
                 let calls =
                     outpost::keep_calling(folder, conn, shared.clock.clone(), heard.clone());
                 let held = held.clone();
-                sessions.push(shared.tracker.spawn(async move {
+                sessions.push(shared.tracker.spawn(shared.guard.clone().watch(async move {
                     let _held = held;
                     calls.await;
-                }));
+                })));
             }
         }
         let on_frame = |frame| match frame {
@@ -356,7 +378,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             }
             frame => conn.take(frame),
         };
-        let ended = run(
+        let runs = run(
             link,
             &shared.clock,
             TIMING,
@@ -364,8 +386,12 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             outgoing,
             on_frame,
             &ctx,
-        )
-        .await;
+        );
+        let ended = tokio::select! {
+            biased;
+            ended = runs => ended,
+            () = shared.guard.ctx().cancelled() => Ended::Cancelled,
+        };
         ctx.cancel();
         for session in sessions {
             let _ = session.await;
@@ -384,7 +410,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
         port: Port,
         hello: Hello,
         held: Arc<OwnedMutexGuard<()>>,
-    ) -> Result<JoinHandle<()>, String> {
+    ) -> Result<JoinHandle<Option<()>>, String> {
         let inbox = Arc::new(home::Inbox::default());
         let gets = Arc::default();
         let open_port = conn.open_port(
@@ -416,13 +442,13 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             };
             open_port.close(end).await;
         };
-        Ok(self.0.tracker.spawn(async move {
+        Ok(self.0.tracker.spawn(self.0.guard.clone().watch(async move {
             let _held = held;
             tokio::select! {
                 biased;
                 () = ctx.cancelled() => {}
                 () = serve => {}
             }
-        }))
+        })))
     }
 }

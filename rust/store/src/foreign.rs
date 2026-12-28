@@ -1,5 +1,6 @@
 //! Reads a database that is not ours: the index of the Go engine.
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
@@ -35,15 +36,19 @@ pub async fn read_copy<T: Send + 'static>(
                 .name("attnsync-go-index".into())
                 .spawn(move || {
                     let _on_tracker = on_tracker;
-                    let conn = Connection::open_with_flags(&path, FLAGS);
-                    let done = conn.and_then(|mut conn| {
-                        conn.progress_handler(1_000, Some(move || cancel.is_cancelled()))?;
-                        check_and_read(&conn, read)
-                    });
-                    let _ = tx.send(done.map_err(map_sqlite_err));
+                    let done = catch_unwind(AssertUnwindSafe(|| {
+                        let conn = Connection::open_with_flags(&path, FLAGS);
+                        conn.and_then(|mut conn| {
+                            conn.progress_handler(1_000, Some(move || cancel.is_cancelled()))?;
+                            check_and_read(&conn, read)
+                        })
+                    }));
+                    let _ = tx.send(done);
                 });
             started.map_err(StoreError::Io)?;
-            rx.await.map_err(|_| StoreError::Closed)?
+            let done = rx.await.map_err(|_| StoreError::Closed)?;
+            done.unwrap_or_else(|panic| resume_unwind(panic))
+                .map_err(map_sqlite_err)
         }
         DbBackend::Vfs(vfs) => {
             vfs.delay().await;

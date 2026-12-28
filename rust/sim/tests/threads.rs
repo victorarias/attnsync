@@ -10,9 +10,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
-use attnsync_clock::{Random, RealClock};
+use attnsync_clock::{Clock, Instant, Random, RealClock};
 use attnsync_disk::RealDisk;
 use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState};
 use attnsync_kernel::MachineTag;
@@ -43,6 +45,36 @@ async fn next<T>(what: &str, sign: impl Future<Output = T>) -> T {
     sign
 }
 
+/// Panics whenever somebody looks at it, once it is broken.
+#[derive(Clone, Default)]
+struct FragileClock {
+    is_broken: Arc<AtomicBool>,
+}
+
+const BROKEN: &str = "the clock of this test is broken";
+
+impl FragileClock {
+    fn look(&self) -> RealClock {
+        assert!(!self.is_broken.load(Ordering::SeqCst), "{BROKEN}");
+        RealClock
+    }
+}
+
+impl Clock for FragileClock {
+    fn now(&self) -> SystemTime {
+        self.look().now()
+    }
+
+    fn instant(&self) -> Instant {
+        self.look().instant()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> impl Future<Output = ()> + Send {
+        let clock = self.look();
+        async move { clock.sleep_until(deadline).await }
+    }
+}
+
 struct Stream(DuplexStream);
 
 impl Link for Stream {
@@ -57,7 +89,8 @@ impl Link for Stream {
 struct Machine {
     root: PathBuf,
     peer: &'static str,
-    engine: Engine<RealDisk, RealClock>,
+    engine: Engine<RealDisk, FragileClock>,
+    clock: FragileClock,
     _dir: TempDir,
 }
 
@@ -90,12 +123,14 @@ impl Machine {
             role,
             go: None,
         };
-        let disk = RealDisk::new();
-        let engine = Engine::open(&cfg, vec![folder], &disk, RealClock, &two.tracker, &two.ctx);
+        let (disk, clock) = (RealDisk::new(), FragileClock::default());
+        let (tracker, ctx) = (&two.tracker, &two.ctx);
+        let engine = Engine::open(&cfg, vec![folder], &disk, clock.clone(), tracker, ctx);
         Self {
             root,
             peer,
             engine,
+            clock,
             _dir: dir,
         }
     }
@@ -290,6 +325,38 @@ fn connections_and_folders_can_come_and_go() {
                 "{word} is gone"
             );
         }
+        two.stop().await;
+    });
+}
+
+/// A panic in the engine is a fault of ours. The machine that has it stops as a whole, says why,
+/// and leaves no task. It does not go on looking as if it were in sync.
+#[test]
+fn a_panic_stops_the_engine_and_is_told() {
+    with_threads(async {
+        let two = Tasks::default();
+        let machines = [HOME, OUTPOST].map(|name| Machine::new(&two, name, |_| {}));
+        let [home, outpost] = &machines;
+        let connections = two.connect(home, outpost, &two.ctx);
+        in_sync(home, outpost).await;
+        assert_eq!(outpost.engine.failed(), None);
+
+        let mut events = outpost.engine.events();
+        outpost.clock.is_broken.store(true, Ordering::SeqCst);
+        outpost.write("new.md", "somebody saves a file");
+        let why = loop {
+            if let Some(why) = outpost.engine.failed() {
+                break why;
+            }
+            let event = next("the engine tells of its panic", events.changed()).await;
+            event.expect("the engine is there");
+        };
+        assert!(why.starts_with("it panicked: "), "{why}");
+        for ended in connections {
+            next("the connection ends", ended).await.expect("no panic");
+        }
+        assert!(!outpost.is_in_sync());
+        assert_eq!(home.engine.failed(), None);
         two.stop().await;
     });
 }

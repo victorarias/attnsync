@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsString, c_int};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -419,21 +420,24 @@ impl Store {
                 ..
             } => {
                 let sender = tx.as_ref().ok_or(StoreError::Closed)?;
-                let (reply_tx, mut reply_rx) = oneshot::channel::<Result<T, StoreError>>();
+                let (reply_tx, mut reply_rx) =
+                    oneshot::channel::<std::thread::Result<Result<T, StoreError>>>();
                 let reply_tx = Arc::new(Mutex::new(Some(reply_tx)));
                 let reply_abort = reply_tx.clone();
                 let cmd = NativeCmd::Exec {
                     job: Box::new(move |state, poisoned, stop| {
-                        let res = run_on_conn(state, poisoned, mutating, None, |conn, rb| {
-                            f(conn, stop, rb)
-                        });
+                        let res = catch_unwind(AssertUnwindSafe(|| {
+                            run_on_conn(state, poisoned, mutating, None, |conn, rb| {
+                                f(conn, stop, rb)
+                            })
+                        }));
                         if let Some(tx) = reply_tx.lock().expect("reply lock").take() {
                             let _ = tx.send(res);
                         }
                     }),
                     on_abort: Box::new(move |err| {
                         if let Some(tx) = reply_abort.lock().expect("reply lock").take() {
-                            let _ = tx.send(Err(err));
+                            let _ = tx.send(Ok(Err(err)));
                         }
                     }),
                 };
@@ -446,9 +450,9 @@ impl Store {
                         }
                     }
                 }
-                tokio::select! {
+                let done = tokio::select! {
                     biased;
-                    res = &mut reply_rx => res.map_err(|_| StoreError::Closed)?,
+                    res = &mut reply_rx => res,
                     () = self.cancel.cancelled() => {
                         // Signal `sqlite3_interrupt` at most once so concurrent
                         // waiters cannot interrupt an in-flight `ROLLBACK`.
@@ -458,9 +462,12 @@ impl Store {
                         // Return the worker's actual outcome: if the write had
                         // already committed before `cancel`, return `Ok(val)`
                         // rather than discarding the committed result.
-                        reply_rx.await.map_err(|_| StoreError::Closed)?
+                        reply_rx.await
                     }
-                }
+                };
+                // Who waits for the work panics in place of the thread.
+                done.map_err(|_| StoreError::Closed)?
+                    .unwrap_or_else(|panic| resume_unwind(panic))
             }
             StoreInner::Vfs(cell) => {
                 let vfs = {

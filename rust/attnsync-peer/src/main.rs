@@ -384,6 +384,7 @@ impl Peer {
         let now = self.engine.status(folder, &self.other);
         let now = now.ok_or("no such folder")?;
         let (state, left) = match now.state {
+            SyncState::Opening => ("opening", 0),
             SyncState::Away => ("away", 0),
             SyncState::Syncing { left } => ("syncing", left),
             SyncState::InSync => ("idle", 0),

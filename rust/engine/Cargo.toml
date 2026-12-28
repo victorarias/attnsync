@@ -19,5 +19,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

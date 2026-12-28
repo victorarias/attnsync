@@ -688,6 +688,77 @@ fn a_scan_waits_for_the_apply_even_when_its_caller_gave_up() {
     });
 }
 
+/// Holds the first new file up, before it goes to its path.
+#[derive(Default)]
+struct HoldFirst(Hold, AtomicBool);
+
+impl SwapHook for HoldFirst {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if point == CrashPoint::BeforeCreateRename && !self.1.swap(true, Ordering::Relaxed) {
+                self.0.reached.notify_one();
+                self.0.go_on.notified().await;
+            }
+        })
+    }
+}
+
+/// New files that wait one behind the other go to their paths together. None of them passes a
+/// change of another kind, and one whose caller gave up while it waited does not come.
+#[test]
+fn new_files_that_wait_together_keep_their_place() {
+    block_on(7, async {
+        let m = Machine::new(&StorageConfig::default(), 7);
+        m.write("x.md", b"old");
+        let hold = Arc::new(HoldFirst::default());
+        let folder = m.open_with(m.st.disk(), Some(hold.clone())).await.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        let create = |name: &str, content: &[u8]| {
+            folder.apply_create(path(name), bytes(content, &m.clock), ApplyMeta::default())
+        };
+        let mut gave_up = Box::pin(create("gave-up.md", b"new"));
+        let first = create("first.md", b"new");
+        let others = async {
+            hold.0.reached.notified().await;
+            // Each sends its job as soon as it is polled, so they wait in this order.
+            tokio::select! {
+                biased;
+                _ = &mut gave_up => panic!("it did not wait"),
+                () = std::future::ready(()) => {}
+            }
+            let all = async {
+                tokio::join!(
+                    biased;
+                    create("a.md", b"new"),
+                    create("b.md", b"new"),
+                    folder.apply_delete(path("x.md"), file_kind(b"old"), ApplyMeta::default()),
+                    create("x.md", b"new"),
+                    async {
+                        drop(gave_up);
+                        hold.0.go_on.notify_one();
+                    },
+                )
+            };
+            let (a, b, delete, x, ()) = all.await;
+            [a, b, delete, x]
+        };
+        let (first, others) = tokio::join!(first, others);
+        for (i, done) in std::iter::once(first).chain(others).enumerate() {
+            let done = done.unwrap();
+            assert!(matches!(done, SwapOutcome::Applied { .. }), "{i}: {done:?}");
+        }
+        let expected =
+            ["a.md", "b.md", "first.md", "x.md"].map(|name| (name.into(), file_kind(b"new")));
+        assert_eq!(
+            table(&folder).await.unwrap(),
+            BTreeMap::from(expected.clone())
+        );
+        assert_eq!(kinds(&m.tree()), BTreeMap::from(expected));
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
+}
+
 /// Once the disk holds the peer's change, the table behind it is old, and nobody
 /// may read from the status that the two agree.
 #[test]

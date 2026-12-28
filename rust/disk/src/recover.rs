@@ -1,4 +1,4 @@
-//! Startup recovery: settle the pending intent, then empty the stage.
+//! Startup recovery: settle the pending intents, then empty the stage.
 
 use std::io;
 
@@ -18,7 +18,7 @@ pub struct RecoveryReport {
     pub orphans_removed: usize,
 }
 
-/// Settles the intent a failed apply left behind. The folder calls it before
+/// Settles the intents that a failed apply left behind. The folder calls it before
 /// its next scan or apply. It leaves the rest of the stage alone, because
 /// downloads may be staging there.
 pub async fn settle_pending<D: Disk, C: Clock>(
@@ -35,7 +35,9 @@ pub async fn settle_pending<D: Disk, C: Clock>(
         ctx,
     };
     let mut report = RecoveryReport::default();
-    for intent in store.list_intents().await? {
+    let intents = store.list_intents().await?;
+    env.drop_second_names(&intents).await?;
+    for intent in intents {
         if env.settle(&intent, Change::Unknown).await?.completed {
             report.intents_completed += 1;
         } else {

@@ -785,169 +785,21 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub async fn insert_intent(&self, intent: NewIntent) -> Result<i64, StoreError> {
+        Ok(self.insert_intents(vec![intent]).await?[0])
+    }
+
+    /// Notes all of `intents` or none, and only if no other is open. They may not depend on
+    /// each other. Returns their ids.
+    pub async fn insert_intents(&self, intents: Vec<NewIntent>) -> Result<Vec<i64>, StoreError> {
         self.check_ready()?;
-        let is_rename = intent.op == IntentOp::Rename;
-        if intent.op.moves() != intent.to_path.is_some() {
-            return Err(StoreError::InvalidArgument(
-                "an intent has a to_path if it moves an entry, and only then".into(),
-            ));
-        }
-        if intent.op.moves() && !intent.stage_path.is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "an intent that moves an entry has no stage_path".into(),
-            ));
-        }
-        if intent.op == IntentOp::ConflictCopy && intent.original.is_none() {
-            return Err(StoreError::InvalidArgument(
-                "a conflict copy needs its original".into(),
-            ));
-        }
-        if let Some(ref to) = intent.to_path
-            && (&intent.path == to
-                || to.starts_with_dir(&intent.path)
-                || intent.path.starts_with_dir(to))
-        {
-            return Err(StoreError::InvalidArgument(format!(
-                "invalid rename intent prefix {} -> {to}",
-                intent.path
-            )));
-        }
-        if let Some(ref stamp) = intent.agreed_stamp
-            && stamp.term.is_empty()
-        {
-            return Err(StoreError::InvalidArgument(
-                "agreed_term must not be empty".into(),
-            ));
-        }
-        if let Some(ref af) = intent.agreed_from {
-            if !is_rename || intent.agreed_stamp.is_none() {
-                return Err(StoreError::InvalidArgument(
-                    "agreed_from is only valid on a Rename intent with agreed_stamp".into(),
-                ));
-            }
-            if let Some(ref to) = intent.to_path
-                && af != to
-                && (to.starts_with_dir(af) || af.starts_with_dir(to))
-            {
-                return Err(StoreError::InvalidArgument(format!(
-                    "overlapping agreed_from prefix {af} -> {to}"
-                )));
-            }
-        }
-        let acc_op_id = intent
-            .accepted
-            .as_ref()
-            .map(|(_, id)| u64_to_ordered_i64(*id, "accepted_op_id"))
-            .transpose()?;
-        let agreed_counter_i64 = intent
-            .agreed_stamp
-            .as_ref()
-            .map(|s| u64_to_ordered_i64(s.counter, "agreed_counter"))
-            .transpose()?;
-
+        intents.iter().try_for_each(check_intent)?;
         self.exec(true, move |conn, stop, rb| {
-            let (exp_kind, exp_hash, exp_target, exp_exec) = match intent.expected.as_ref() {
-                Some(k) => {
-                    let (ki, h, t, e) = split_entry(k);
-                    (Some(ki), h, t, Some(e))
-                }
-                None => (None, None, None, None),
-            };
-            let (new_size, new_mtime_sec, new_mtime_nsec) = match intent.written {
-                Some(written) => {
-                    let (sec, nsec) = system_time_to_parts(written.mtime, "new_mtime")?;
-                    let size = u64_to_ordered_i64(written.size, "new_size")?;
-                    (Some(size), Some(sec), Some(nsec))
-                }
-                None => (None, None, None),
-            };
-            let (new_kind, new_hash, new_target, new_exec) = match intent.new_entry.as_ref() {
-                Some(k) => {
-                    let (ki, h, t, e) = split_entry(k);
-                    (Some(ki), h, t, Some(e))
-                }
-                None => (None, None, None, None),
-            };
-            let agreed_from = intent.agreed_from.as_ref().map(NfcPath::as_str);
-            let agreed_term = intent.agreed_stamp.as_ref().map(|s| s.term.as_str());
-            let acc_outpost = intent.accepted.as_ref().map(|(o, _)| o.as_str());
-            let to_path = intent.to_path.as_ref().map(NfcPath::as_str);
-            let original = intent.original.as_ref().map(NfcPath::as_str);
-
             with_write_tx(conn, stop, rb, |tx| {
-                if let Some(term) = agreed_term {
-                    let cur_term: String = tx
-                        .query_row("SELECT agreed_term FROM meta WHERE id = 1", [], |r| r.get(0))
-                        .map_err(map_sqlite_err)?;
-                    if term != cur_term {
-                        return Err(StoreError::InvalidArgument(format!(
-                            "agreed_term mismatch on intent: got {term:?}, current is {cur_term:?} (call switch_agreed_term first)"
-                        )));
-                    }
-                    // Checked now, because the disk changes before the commit that
-                    // writes the row.
-                    match intent.op {
-                        IntentOp::Replace | IntentOp::Create => {
-                            check_agreed_folder(tx, &intent.path)?;
-                        }
-                        IntentOp::Rename => {
-                            let from = intent.agreed_from.as_ref().unwrap_or(&intent.path);
-                            if let Some(to) = &intent.to_path
-                                && has_agreed_row(tx, from)?
-                            {
-                                check_agreed_folder(tx, to)?;
-                            }
-                        }
-                        IntentOp::Delete | IntentOp::ConflictCopy => {}
-                    }
-                }
                 check_no_pending_intents(tx, "insert intent")?;
-                tx.execute(
-                    "INSERT INTO intents (
-                        op, path, to_path, stage_path, stage_inode, parent_was_ro, target_was_ro,
-                        expected_kind, expected_hash, expected_target, expected_exec,
-                        new_kind, new_hash, new_target, new_exec,
-                        agreed_from, agreed_term, agreed_counter,
-                        accepted_outpost, accepted_op_id, bump_counter, original,
-                        new_size, new_mtime_sec, new_mtime_nsec
-                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                        ?8, ?9, ?10, ?11,
-                        ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18,
-                        ?19, ?20, ?21, ?22,
-                        ?23, ?24, ?25
-                     )",
-                    params![
-                        intent.op.as_str(),
-                        intent.path.as_str(),
-                        to_path,
-                        intent.stage_path,
-                        intent.stage_inode as i64,
-                        i64::from(intent.parent_was_ro),
-                        i64::from(intent.target_was_ro),
-                        exp_kind,
-                        exp_hash,
-                        exp_target,
-                        exp_exec,
-                        new_kind,
-                        new_hash,
-                        new_target,
-                        new_exec,
-                        agreed_from,
-                        agreed_term,
-                        agreed_counter_i64,
-                        acc_outpost,
-                        acc_op_id,
-                        i64::from(intent.bump_counter),
-                        original,
-                        new_size,
-                        new_mtime_sec,
-                        new_mtime_nsec,
-                    ],
-                )
-                .map_err(map_sqlite_err)?;
-                Ok(tx.last_insert_rowid())
+                intents
+                    .iter()
+                    .map(|intent| insert_intent(tx, intent))
+                    .collect()
             })
         })
         .await
@@ -987,93 +839,32 @@ impl Store {
         id: i64,
         completion: IntentCompletion,
     ) -> Result<u64, StoreError> {
+        Ok(self.complete_intents(vec![(id, completion)]).await?[0])
+    }
+
+    /// [`Self::complete_intent`] for several, all or none. Returns the counter after each.
+    pub async fn complete_intents(
+        &self,
+        completions: Vec<(i64, IntentCompletion)>,
+    ) -> Result<Vec<u64>, StoreError> {
         self.check_ready()?;
-        check_no_batch_overlap(
-            completion.path_upserts.iter().map(|r| &r.path),
-            &completion.path_deletes,
-            "paths",
-        )?;
-        check_no_batch_overlap(
-            completion.agreed_upserts.iter().map(|r| &r.path),
-            &completion.agreed_deletes,
-            "agreed",
-        )?;
+        for (_, completion) in &completions {
+            check_no_batch_overlap(
+                completion.path_upserts.iter().map(|r| &r.path),
+                &completion.path_deletes,
+                "paths",
+            )?;
+            check_no_batch_overlap(
+                completion.agreed_upserts.iter().map(|r| &r.path),
+                &completion.agreed_deletes,
+                "agreed",
+            )?;
+        }
         self.exec(true, move |conn, stop, rb| {
             with_write_tx(conn, stop, rb, |tx| {
-                let intent = read_intent_by_id(tx, id)?;
-                if intent.op.moves() {
-                    return Err(StoreError::InvalidArgument(format!(
-                        "intent {id} moves an entry; use complete_rename_intent"
-                    )));
-                }
-                if intent.agreed_stamp.is_none()
-                    && (!completion.agreed_upserts.is_empty()
-                        || !completion.agreed_deletes.is_empty())
-                {
-                    return Err(StoreError::InvalidArgument(format!(
-                        "intent {id} has no agreed_stamp; cannot mutate agreed"
-                    )));
-                }
-                tx.execute("DELETE FROM intents WHERE id = ?1", [id])
-                    .map_err(map_sqlite_err)?;
-
-                // What is no folder any more has nothing below it. Rows still there
-                // are of entries that a scan has missed and not yet deleted.
-                let no_folder = completion.path_upserts.iter();
-                let no_folder = no_folder
-                    .filter(|row| row.kind != EntryKind::Folder)
-                    .map(|row| &row.path)
-                    .chain(&completion.path_deletes);
-                let mut also_changed = 0;
-                for p in no_folder {
-                    stop.check()?;
-                    let (first, end) = (format!("{p}/"), format!("{p}0"));
-                    also_changed += tx
-                        .execute(
-                            "DELETE FROM paths WHERE path >= ?1 AND path < ?2",
-                            [first, end],
-                        )
-                        .map_err(map_sqlite_err)?;
-                }
-                for p in &completion.path_deletes {
-                    stop.check()?;
-                    tx.execute("DELETE FROM paths WHERE path = ?1", [p.as_str()])
-                        .map_err(map_sqlite_err)?;
-                }
-                if !completion.path_upserts.is_empty() {
-                    let mut up_stmt = prepare_upsert_path(tx)?;
-                    for row in &completion.path_upserts {
-                        stop.check()?;
-                        exec_upsert_path(&mut up_stmt, row)?;
-                    }
-                    // What was just written has a folder. No scan may have seen
-                    // that yet, if someone has only now made it.
-                    for row in &completion.path_upserts {
-                        also_changed += add_folders_above(tx, &mut up_stmt, &row.path)?;
-                    }
-                }
-                if let Some(ref stamp) = intent.agreed_stamp {
-                    let counter_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
-                    apply_agreed_stamp(tx, stamp, counter_i64)?;
-                    let (upserts, deletes) =
-                        (&completion.agreed_upserts, &completion.agreed_deletes);
-                    write_agreed(tx, stop, upserts, deletes)?;
-                }
-                if let Some((outpost, op_id)) = intent.accepted {
-                    let accepted_op = AcceptedOp {
-                        outpost,
-                        op_id,
-                        path: intent.path,
-                        kind: intent.new_entry,
-                    };
-                    upsert_accepted(tx, &accepted_op, completion.accepted_keep_last)?;
-                }
-                stop.check()?;
-                if intent.bump_counter || also_changed > 0 {
-                    bump_meta_counter(tx)
-                } else {
-                    read_counter(tx)
-                }
+                let each = completions.into_iter();
+                each.map(|(id, completion)| complete_intent(tx, stop, id, &completion))
+                    .collect()
             })
         })
         .await
@@ -2765,6 +2556,255 @@ fn check_no_batch_overlap<'a>(
         }
     }
     Ok(())
+}
+
+/// What can be said of an intent without the table.
+fn check_intent(intent: &NewIntent) -> Result<(), StoreError> {
+    let is_rename = intent.op == IntentOp::Rename;
+    if intent.op.moves() != intent.to_path.is_some() {
+        return Err(StoreError::InvalidArgument(
+            "an intent has a to_path if it moves an entry, and only then".into(),
+        ));
+    }
+    if intent.op.moves() && !intent.stage_path.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "an intent that moves an entry has no stage_path".into(),
+        ));
+    }
+    if intent.op == IntentOp::ConflictCopy && intent.original.is_none() {
+        return Err(StoreError::InvalidArgument(
+            "a conflict copy needs its original".into(),
+        ));
+    }
+    if let Some(ref to) = intent.to_path
+        && (&intent.path == to
+            || to.starts_with_dir(&intent.path)
+            || intent.path.starts_with_dir(to))
+    {
+        return Err(StoreError::InvalidArgument(format!(
+            "invalid rename intent prefix {} -> {to}",
+            intent.path
+        )));
+    }
+    if let Some(ref stamp) = intent.agreed_stamp
+        && stamp.term.is_empty()
+    {
+        return Err(StoreError::InvalidArgument(
+            "agreed_term must not be empty".into(),
+        ));
+    }
+    if let Some(ref af) = intent.agreed_from {
+        if !is_rename || intent.agreed_stamp.is_none() {
+            return Err(StoreError::InvalidArgument(
+                "agreed_from is only valid on a Rename intent with agreed_stamp".into(),
+            ));
+        }
+        if let Some(ref to) = intent.to_path
+            && af != to
+            && (to.starts_with_dir(af) || af.starts_with_dir(to))
+        {
+            return Err(StoreError::InvalidArgument(format!(
+                "overlapping agreed_from prefix {af} -> {to}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn insert_intent(tx: &Transaction<'_>, intent: &NewIntent) -> Result<i64, StoreError> {
+    let acc_op_id = intent
+        .accepted
+        .as_ref()
+        .map(|(_, id)| u64_to_ordered_i64(*id, "accepted_op_id"))
+        .transpose()?;
+    let agreed_counter_i64 = intent
+        .agreed_stamp
+        .as_ref()
+        .map(|s| u64_to_ordered_i64(s.counter, "agreed_counter"))
+        .transpose()?;
+
+    let (exp_kind, exp_hash, exp_target, exp_exec) = match intent.expected.as_ref() {
+        Some(k) => {
+            let (ki, h, t, e) = split_entry(k);
+            (Some(ki), h, t, Some(e))
+        }
+        None => (None, None, None, None),
+    };
+    let (new_size, new_mtime_sec, new_mtime_nsec) = match intent.written {
+        Some(written) => {
+            let (sec, nsec) = system_time_to_parts(written.mtime, "new_mtime")?;
+            let size = u64_to_ordered_i64(written.size, "new_size")?;
+            (Some(size), Some(sec), Some(nsec))
+        }
+        None => (None, None, None),
+    };
+    let (new_kind, new_hash, new_target, new_exec) = match intent.new_entry.as_ref() {
+        Some(k) => {
+            let (ki, h, t, e) = split_entry(k);
+            (Some(ki), h, t, Some(e))
+        }
+        None => (None, None, None, None),
+    };
+    let agreed_from = intent.agreed_from.as_ref().map(NfcPath::as_str);
+    let agreed_term = intent.agreed_stamp.as_ref().map(|s| s.term.as_str());
+    let acc_outpost = intent.accepted.as_ref().map(|(o, _)| o.as_str());
+    let to_path = intent.to_path.as_ref().map(NfcPath::as_str);
+    let original = intent.original.as_ref().map(NfcPath::as_str);
+
+    if let Some(term) = agreed_term {
+        let cur_term: String = tx
+            .query_row("SELECT agreed_term FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(map_sqlite_err)?;
+        if term != cur_term {
+            return Err(StoreError::InvalidArgument(format!(
+                "agreed_term mismatch on intent: got {term:?}, current is {cur_term:?} (call switch_agreed_term first)"
+            )));
+        }
+        // Checked now, because the disk changes before the commit that
+        // writes the row.
+        match intent.op {
+            IntentOp::Replace | IntentOp::Create => {
+                check_agreed_folder(tx, &intent.path)?;
+            }
+            IntentOp::Rename => {
+                let from = intent.agreed_from.as_ref().unwrap_or(&intent.path);
+                if let Some(to) = &intent.to_path
+                    && has_agreed_row(tx, from)?
+                {
+                    check_agreed_folder(tx, to)?;
+                }
+            }
+            IntentOp::Delete | IntentOp::ConflictCopy => {}
+        }
+    }
+    tx.execute(
+        "INSERT INTO intents (
+            op, path, to_path, stage_path, stage_inode, parent_was_ro, target_was_ro,
+            expected_kind, expected_hash, expected_target, expected_exec,
+            new_kind, new_hash, new_target, new_exec,
+            agreed_from, agreed_term, agreed_counter,
+            accepted_outpost, accepted_op_id, bump_counter, original,
+            new_size, new_mtime_sec, new_mtime_nsec
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25
+        )",
+        params![
+            intent.op.as_str(),
+            intent.path.as_str(),
+            to_path,
+            intent.stage_path,
+            intent.stage_inode as i64,
+            i64::from(intent.parent_was_ro),
+            i64::from(intent.target_was_ro),
+            exp_kind,
+            exp_hash,
+            exp_target,
+            exp_exec,
+            new_kind,
+            new_hash,
+            new_target,
+            new_exec,
+            agreed_from,
+            agreed_term,
+            agreed_counter_i64,
+            acc_outpost,
+            acc_op_id,
+            i64::from(intent.bump_counter),
+            original,
+            new_size,
+            new_mtime_sec,
+            new_mtime_nsec,
+        ],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn complete_intent(
+    tx: &Transaction<'_>,
+    stop: &StopCheck<'_>,
+    id: i64,
+    completion: &IntentCompletion,
+) -> Result<u64, StoreError> {
+    let intent = read_intent_by_id(tx, id)?;
+    if intent.op.moves() {
+        return Err(StoreError::InvalidArgument(format!(
+            "intent {id} moves an entry; use complete_rename_intent"
+        )));
+    }
+    if intent.agreed_stamp.is_none()
+        && (!completion.agreed_upserts.is_empty() || !completion.agreed_deletes.is_empty())
+    {
+        return Err(StoreError::InvalidArgument(format!(
+            "intent {id} has no agreed_stamp; cannot mutate agreed"
+        )));
+    }
+    tx.execute("DELETE FROM intents WHERE id = ?1", [id])
+        .map_err(map_sqlite_err)?;
+
+    // What is no folder any more has nothing below it. Rows still there
+    // are of entries that a scan has missed and not yet deleted.
+    let no_folder = completion.path_upserts.iter();
+    let no_folder = no_folder
+        .filter(|row| row.kind != EntryKind::Folder)
+        .map(|row| &row.path)
+        .chain(&completion.path_deletes);
+    let mut also_changed = 0;
+    for p in no_folder {
+        stop.check()?;
+        let (first, end) = (format!("{p}/"), format!("{p}0"));
+        also_changed += tx
+            .execute(
+                "DELETE FROM paths WHERE path >= ?1 AND path < ?2",
+                [first, end],
+            )
+            .map_err(map_sqlite_err)?;
+    }
+    for p in &completion.path_deletes {
+        stop.check()?;
+        tx.execute("DELETE FROM paths WHERE path = ?1", [p.as_str()])
+            .map_err(map_sqlite_err)?;
+    }
+    if !completion.path_upserts.is_empty() {
+        let mut up_stmt = prepare_upsert_path(tx)?;
+        for row in &completion.path_upserts {
+            stop.check()?;
+            exec_upsert_path(&mut up_stmt, row)?;
+        }
+        // What was just written has a folder. No scan may have seen
+        // that yet, if someone has only now made it.
+        for row in &completion.path_upserts {
+            also_changed += add_folders_above(tx, &mut up_stmt, &row.path)?;
+        }
+    }
+    if let Some(ref stamp) = intent.agreed_stamp {
+        let counter_i64 = u64_to_ordered_i64(stamp.counter, "agreed_counter")?;
+        apply_agreed_stamp(tx, stamp, counter_i64)?;
+        let (upserts, deletes) = (&completion.agreed_upserts, &completion.agreed_deletes);
+        write_agreed(tx, stop, upserts, deletes)?;
+    }
+    if let Some((outpost, op_id)) = intent.accepted {
+        let accepted_op = AcceptedOp {
+            outpost,
+            op_id,
+            path: intent.path,
+            kind: intent.new_entry,
+        };
+        upsert_accepted(tx, &accepted_op, completion.accepted_keep_last)?;
+    }
+    stop.check()?;
+    if intent.bump_counter || also_changed > 0 {
+        bump_meta_counter(tx)
+    } else {
+        read_counter(tx)
+    }
 }
 
 fn check_no_pending_intents(conn: &Connection, action: &str) -> Result<(), StoreError> {

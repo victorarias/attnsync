@@ -20,7 +20,7 @@
 //!   place, and ext4 reuses numbers.
 //! - After a crash an op is accepted only if the target shows that it happened.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -79,7 +79,7 @@ pub(crate) struct Settled {
 }
 
 /// Where the content that was in the stage went.
-enum Displaced {
+pub(crate) enum Displaced {
     /// To the trash, or there was none.
     Expected,
     /// To a conflict copy, with its row if it could be read.
@@ -112,11 +112,8 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         if staged {
             self.sync_folder(self.ctx.stage_dir).await?;
             let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
-            let dropped = parent_usable && self.drop_stage_name(&stage_abs, &target_abs).await?;
-            // Only a power loss leaves a second name or brings one back, and it ends the
-            // engine. Whoever knows how the call ended has none to look for.
-            if !dropped && matches!(change, Change::Unknown) {
-                self.drop_stage_name_if_moved(&stage_abs).await?;
+            if parent_usable {
+                self.drop_stage_name(&stage_abs, &target_abs).await?;
             }
         }
         match intent.op {
@@ -310,6 +307,33 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         displaced: Displaced,
         refusal: SwapOutcome,
     ) -> Result<Settled, SwapError> {
+        let arrived = self.arrived(intent, &change, parent_usable, &displaced);
+        let Some((completion, row)) = arrived.await? else {
+            return self.clear(intent, change.refusal(refusal)).await;
+        };
+        let counter = self.commit(intent, completion).await?;
+        Ok(Settled {
+            completed: true,
+            outcome: match displaced {
+                Displaced::Conflict(conflict_row) => SwapOutcome::ReplacedWithConflict {
+                    counter,
+                    row,
+                    conflict_row,
+                },
+                Displaced::Expected => SwapOutcome::Applied { counter, row },
+            },
+        })
+    }
+
+    /// What completes a replace or create, and the row of the new entry if it is still there.
+    /// None if the change was not made.
+    pub(crate) async fn arrived(
+        &self,
+        intent: &Intent,
+        change: &Change,
+        parent_usable: bool,
+        displaced: &Displaced,
+    ) -> Result<Option<(IntentCompletion, Option<PathRow>)>, SwapError> {
         let new_entry = intent.new_entry.as_ref().ok_or_else(|| {
             SwapError::InvalidArgument(format!("intent {} has no new entry", intent.id))
         })?;
@@ -351,10 +375,10 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             }
         };
         if !happened {
-            return self.clear(intent, change.refusal(refusal)).await;
+            return Ok(None);
         }
 
-        let conflict_row = match &displaced {
+        let conflict_row = match displaced {
             Displaced::Conflict(row) => row.clone(),
             Displaced::Expected => None,
         };
@@ -365,37 +389,20 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             let row = racy_synthetic_row(&intent.path, new_entry.clone(), intent.written);
             with_original(row, original)
         });
-        let counter = self
-            .commit(
-                intent,
-                IntentCompletion {
-                    path_upserts: std::iter::once(recorded)
-                        .chain(conflict_row.clone())
-                        .collect(),
-                    path_deletes: Vec::new(),
-                    agreed_upserts: match intent.agreed_stamp {
-                        Some(_) => vec![AgreedRow {
-                            path: intent.path.clone(),
-                            kind: new_entry.clone(),
-                        }],
-                        None => Vec::new(),
-                    },
-                    agreed_deletes: Vec::new(),
-                    accepted_keep_last: self.ctx.accepted_keep_last,
-                },
-            )
-            .await?;
-        Ok(Settled {
-            completed: true,
-            outcome: match displaced {
-                Displaced::Conflict(_) => SwapOutcome::ReplacedWithConflict {
-                    counter,
-                    row,
-                    conflict_row,
-                },
-                Displaced::Expected => SwapOutcome::Applied { counter, row },
+        let completion = IntentCompletion {
+            path_upserts: std::iter::once(recorded).chain(conflict_row).collect(),
+            path_deletes: Vec::new(),
+            agreed_upserts: match intent.agreed_stamp {
+                Some(_) => vec![AgreedRow {
+                    path: intent.path.clone(),
+                    kind: new_entry.clone(),
+                }],
+                None => Vec::new(),
             },
-        })
+            agreed_deletes: Vec::new(),
+            accepted_keep_last: self.ctx.accepted_keep_last,
+        };
+        Ok(Some((completion, row)))
     }
 
     async fn finish_delete(&self, intent: &Intent) -> Result<Settled, SwapError> {
@@ -761,36 +768,75 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         Ok(true)
     }
 
-    /// The same if a person has moved the file, or a folder above it, while the engine was
-    /// down: the other name can be anywhere in the folder. What the op was is settled as if
-    /// the stage had been empty, so a power loss after this changes nothing.
-    async fn drop_stage_name_if_moved(&self, stage_abs: &Path) -> Result<(), SwapError> {
-        if let Some(other_abs) = self.other_name(stage_abs).await? {
-            self.drop_stage_name(stage_abs, &other_abs).await?;
+    /// [`Self::drop_stage_name`] for all files that a crash left in the stage, before the first
+    /// of `intents` is settled. The other name can be anywhere in the folder, if a person has
+    /// moved the file, or a folder above it, while the engine was down. What the op was is
+    /// settled as if the stage had been empty, so a power loss after this changes nothing.
+    ///
+    /// Only a power loss leaves a second name or brings one back, and it ends the engine. So
+    /// whoever knows how the call ended has none to look for.
+    pub(crate) async fn drop_second_names(&self, intents: &[Intent]) -> Result<(), SwapError> {
+        let mut staged = Vec::new();
+        let mut has_left = false;
+        for intent in intents.iter().filter(|i| !i.stage_path.is_empty()) {
+            let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+            if self.exists(&stage_abs).await? {
+                staged.push((stage_abs, &intent.path));
+            } else {
+                has_left = true;
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        // The source of each rename first, as in [`Self::settle`].
+        if has_left {
+            self.sync_folder(self.ctx.stage_dir).await?;
+        }
+        let mut usable = Vec::new();
+        for (_, path) in &staged {
+            let parent_abs = parent_of_target(self.ctx.root, path);
+            usable.push(self.sync_folder(&parent_abs).await?);
+        }
+        self.sync_folder(self.ctx.stage_dir).await?;
+        let mut left = BTreeMap::new();
+        for ((stage_abs, path), parent_usable) in staged.into_iter().zip(usable) {
+            let target_abs = join_rel_to_root(self.ctx.root, path);
+            if parent_usable && self.drop_stage_name(&stage_abs, &target_abs).await? {
+                continue;
+            }
+            match self.disk.lstat(&stage_abs).await {
+                Ok(meta) => drop(left.insert((meta.device, meta.inode), stage_abs)),
+                Err(e) if is_passed_over(&e) => {}
+                Err(e) => return Err(SwapError::Io(e)),
+            }
+        }
+        if !left.is_empty() {
+            for (id, other_abs) in self.other_names(&left).await? {
+                self.drop_stage_name(&left[&id], &other_abs).await?;
+            }
         }
         Ok(())
     }
 
-    /// Where else in the folder the file in the stage is, also below an ignored path. It
-    /// makes the names in every folder durable: the one that the file came from can be
+    /// Where else in the folder the files in the stage are, also below an ignored path. It
+    /// makes the names in every folder durable: the one that a file came from can be
     /// anywhere too, and would have it back after a power loss. A folder that cannot be
     /// read is passed over.
     ///
-    /// Receipt: 1.7 to 2.7 s for 39,000 files in 1,560 folders on btrfs. A folder has one
-    /// note at a time, so this runs once after an engine died in an apply, and the scan
-    /// that follows reads all of the folder anyway.
-    async fn other_name(&self, stage_abs: &Path) -> Result<Option<PathBuf>, SwapError> {
-        let staged = match self.disk.lstat(stage_abs).await {
-            Ok(meta) => (meta.device, meta.inode),
-            Err(e) if is_passed_over(&e) => return Ok(None),
-            Err(e) => return Err(SwapError::Io(e)),
-        };
+    /// Receipt: 1.7 to 2.7 s for 39,000 files in 1,560 folders on btrfs. It is one walk for
+    /// all files of a batch, after an engine died in it, and the scan that follows reads all
+    /// of the folder anyway.
+    async fn other_names(
+        &self,
+        staged: &BTreeMap<(u64, u64), PathBuf>,
+    ) -> Result<BTreeMap<(u64, u64), PathBuf>, SwapError> {
         // The stage and the folder's own trash. By its number, because a disk that does not
         // tell case apart can spell it in another way.
         let ours = self.disk.lstat(&self.ctx.root.join(".attn")).await?;
         let ours = (ours.device, ours.inode);
         let mut left = vec![self.ctx.root.to_path_buf()];
-        let mut found = None;
+        let mut found = BTreeMap::new();
         while let Some(dir_abs) = left.pop() {
             if !self.sync_folder(&dir_abs).await? {
                 continue;
@@ -810,11 +856,11 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
                 let id = (meta.device, meta.inode);
                 if meta.file_type == FileType::Dir {
                     // No rename leaves the filesystem.
-                    if id != ours && id.0 == staged.0 {
+                    if id != ours && id.0 == ours.0 {
                         left.push(abs);
                     }
-                } else if id == staged {
-                    found = Some(abs);
+                } else if staged.contains_key(&id) {
+                    found.insert(id, abs);
                 }
             }
         }
@@ -857,7 +903,7 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
 
     /// Makes a folder's names durable. False if it is gone, is not a folder,
     /// or cannot be opened.
-    async fn sync_folder(&self, abs: &Path) -> Result<bool, SwapError> {
+    pub(crate) async fn sync_folder(&self, abs: &Path) -> Result<bool, SwapError> {
         if self.reachable_folder(abs).await?.is_none() {
             return Ok(false);
         }

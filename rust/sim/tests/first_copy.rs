@@ -183,10 +183,10 @@ fn a_file_costs_the_same_among_many() {
         });
         ALLOCATED.get() - before
     };
-    let [few, more, many] = [200, 400, 800].map(copy);
-    let (among_few, among_many) = ((more - few) / 200, (many - more) / 400);
-    // 1,311 and 1,300 (2026-12-28). With a comparison after each file it was 1,657 and 2,101.
-    println!("{among_few} allocations for each file up to 400 files, {among_many} up to 800");
+    let [few, more, many] = [400, 800, 1_600].map(copy);
+    let (among_few, among_many) = ((more - few) / 400, (many - more) / 800);
+    // 721 and 723 (2026-12-28). With a comparison after each file it is 1,545 and 2,241.
+    println!("{among_few} allocations for each file up to 800 files, {among_many} up to 1,600");
     assert!(
         among_many as f64 <= 1.1 * among_few as f64,
         "{among_few}, {among_many}"

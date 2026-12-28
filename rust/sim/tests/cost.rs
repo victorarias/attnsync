@@ -112,30 +112,46 @@ fn an_idle_machine_arms_no_other_timer() {
     });
 }
 
-/// How often the outpost syncs its disk for each small file of a first copy. Each sync waits
-/// for the disk, and the folder does one change at a time, so this decides how long a first
-/// copy takes. Two are in the stage (the file and its folder), two for the folders that the file
-/// leaves and enters, and two for the table (the intent and the row). The rest is the table's
-/// checkpoints: 6.06 in all (2026-12-27).
+/// How often the outpost syncs its disk for each small file that it receives. Each sync waits
+/// for the disk, and the folder does one thing at a time, so this decides how long a first copy
+/// takes.
+///
+/// One is of the file in the stage. The other five are for the stage before the intent, for the
+/// folders that the file leaves and enters, and for the table (the intent and the row). Files
+/// that go to their paths together share those five. The rest is the table's checkpoints. A file
+/// that comes alone costs 6.04 in all, and one of many 1.34 (2026-12-28).
 #[test]
 fn a_received_file_costs_few_syncs() {
     block_on(1, async {
-        let syncs = async |files: usize| {
+        let connected = async || {
             let home = Machine::start("home", 1, &FOLDERS);
             let outpost = Machine::start("outpost", 2, &FOLDERS);
-            for i in 0..files {
-                home.write(&format!("n/{i}.md"), format!("note {i}").as_bytes());
-            }
-            home.pause(1_000).await;
-            let before = outpost.storage.syncs();
             join(&home, &outpost);
             in_sync(&home, &outpost).await;
-            let syncs = outpost.storage.syncs() - before;
-            stop([home, outpost]).await;
-            syncs
+            (home, outpost)
         };
-        // The difference leaves out what a connection costs.
-        let each = (syncs(600).await - syncs(200).await) as f64 / 400.0;
-        assert!(each <= 6.1, "{each} syncs for each file");
+        let write = |home: &Machine, i: usize| {
+            home.write(&format!("n/{i}.md"), format!("note {i}").as_bytes());
+        };
+
+        let (home, outpost) = connected().await;
+        let before = outpost.storage.syncs();
+        for i in 0..100 {
+            write(&home, i);
+            home.pause(1_000).await;
+            in_sync(&home, &outpost).await;
+        }
+        let alone = (outpost.storage.syncs() - before) as f64 / 100.0;
+        assert!(alone <= 6.1, "{alone} syncs for each file that comes alone");
+
+        let before = outpost.storage.syncs();
+        for i in 100..700 {
+            write(&home, i);
+        }
+        home.pause(1_000).await;
+        in_sync(&home, &outpost).await;
+        let of_many = (outpost.storage.syncs() - before) as f64 / 600.0;
+        assert!(of_many <= 1.4, "{of_many} syncs for each file of many");
+        stop([home, outpost]).await;
     });
 }

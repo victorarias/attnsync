@@ -1,9 +1,10 @@
 //! One synced folder on this machine.
 //!
 //! A single task owns the table, the watcher and every change to the folder.
-//! Callers hand it jobs and it runs them one at a time, so a scan and an apply
-//! never overlap, and a caller that gives up does not leave a disk change
-//! running beside the next one. Only staging runs outside the task.
+//! Callers hand it jobs and it runs them one at a time, or together if they are
+//! new files, so a scan and an apply never overlap, and a caller that gives up
+//! does not leave a disk change running beside the next one. Only staging runs
+//! outside the task.
 //!
 //! The task scans when the watcher reports a change, after every apply, and
 //! once an hour. It hears of a change also while it does something else
@@ -14,7 +15,7 @@
 //! ([`Missing`]): the entry may be about to come back, and a delete reaches
 //! every other machine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -37,12 +38,12 @@ use tokio_util::task::TaskTracker;
 
 use crate::scan::{is_in_scope, scope_key};
 use crate::{
-    ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, ScanError,
-    ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext, SwapError,
-    SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_conflict_copy, apply_create,
-    apply_create_dir, apply_delete, apply_delete_dir, apply_rename_case, apply_replace,
-    check_folder_health, fallback_trash_dir, prune_folder_trash, recover_intents, scan_full,
-    scan_scoped, settle_pending,
+    ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, NewFile,
+    ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent, SwapContext,
+    SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, apply_conflict_copy,
+    apply_create, apply_create_dir, apply_creates, apply_delete, apply_delete_dir,
+    apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir, prune_folder_trash,
+    recover_intents, scan_full, scan_scoped, settle_pending,
 };
 
 /// How often the whole folder is scanned without being told of a change. It
@@ -75,6 +76,23 @@ const FEW_DELETES: usize = 10;
 /// large folder that moved, that much later. Until then the table is not current,
 /// and [`LocalFolder::wait_scan_current`] waits.
 const MASS_DELETE_DELAY: Duration = Duration::from_secs(20);
+
+/// How many new files go to their paths together. A save of a person waits until they are
+/// there, and none of them has its row before that.
+///
+/// So this also says how many files a crash can leave without their row. If a person changes
+/// one before the next start, recovery knows it by its number. But if they save over it by
+/// rename, delete it or move it, recovery says that it never came: the save can become a
+/// conflict copy, and what was deleted or moved comes to its old path again. The simulation
+/// excuses that for `NOTED` (200 ms, `handling.rs`), so a green run is no proof that it does
+/// not happen.
+///
+/// Receipt (2026-12-28, btrfs, a first copy of 46,000 small files, beside another program that
+/// syncs all the time): 99 of 100 batches took 44 ms at most, and a save was at the other
+/// machine after 1.7 s at most. With 32 it waited as long, for 5% less CPU. The longest batch
+/// took 190 to 1,300 ms in nearly every run, whatever the size, when the disk did not answer.
+/// With one file at a time it was 430 and 690 ms.
+const MAX_TOGETHER: usize = 16;
 
 /// Accepted changes remembered for each outpost, so that one whose answer got
 /// lost can ask again. It bounds how many changes an outpost may have sent
@@ -284,7 +302,14 @@ impl Place {
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-type Job<D, C> = Box<dyn for<'a> FnOnce(&'a mut Actor<D, C>) -> BoxFuture<'a, Step> + Send>;
+type Call<D, C> = Box<dyn for<'a> FnOnce(&'a mut Actor<D, C>) -> BoxFuture<'a, Step> + Send>;
+type Reply<T = SwapOutcome> = oneshot::Sender<Result<T, SwapError>>;
+
+enum Job<D: Disk, C: Clock> {
+    /// Those that wait one behind the other go to their paths together.
+    Create(Box<(NewFile, Reply)>),
+    Call(Call<D, C>),
+}
 
 /// What a turn of the task means for the folder: it goes on, or stops.
 type Step = Result<(), Stop>;
@@ -453,9 +478,8 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             trash_error: None,
             unnoticed: None,
         });
-        // Every caller waits for its own answer, so a queue would only hide how
-        // many are waiting.
-        let (jobs, jobs_rx) = mpsc::channel(1);
+        // More callers than this wait until their job has a place, and then for its answer.
+        let (jobs, jobs_rx) = mpsc::channel(MAX_TOGETHER);
         let now = clock.instant();
         let ear = Ear {
             place: place.clone(),
@@ -539,8 +563,8 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
 
     async fn wait_scan(&self, path: Option<NfcPath>) -> Result<ScanCurrent, FolderError> {
         let (tx, rx) = oneshot::channel();
-        self.send(Box::new(move |a| Box::pin(a.wait_current(path, tx))))
-            .await?;
+        let call: Call<D, C> = Box::new(move |a| Box::pin(a.wait_current(path, tx)));
+        self.send(Job::Call(call)).await?;
         match rx.await {
             Ok(now_current) => Ok(now_current),
             Err(_) => Err(self.stopped().await),
@@ -593,12 +617,14 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         content: StagedContent,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
-        self.apply([path.clone()], move |a, ctx| {
-            Box::pin(async move {
-                apply_create(&a.disk, &a.clock, &a.store, &ctx, path, content, meta).await
-            })
-        })
-        .await
+        let (tx, rx) = oneshot::channel();
+        let file = NewFile {
+            path,
+            content,
+            meta,
+        };
+        self.send(Job::Create(Box::new((file, tx)))).await?;
+        self.answer(rx).await
     }
 
     pub async fn apply_create_dir(
@@ -784,8 +810,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             + Send
             + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        self.send(Box::new(move |a| {
+        self.ask(move |a, tx| {
             Box::pin(async move {
                 a.ready().await?;
                 let place = a.place.clone();
@@ -798,9 +823,33 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 a.unsettled = done.is_err();
                 a.answer(tx, done)
             })
-        }))
-        .await?;
-        match rx.await {
+        })
+        .await
+    }
+
+    /// Runs `call` in its turn, if somebody still waits for the answer then. Whoever gave up
+    /// may want something else by now.
+    async fn ask<T, F>(&self, call: F) -> Result<T, FolderError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Actor<D, C>, Reply<T>) -> BoxFuture<'a, Step> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let call: Call<D, C> = Box::new(move |a| {
+            if tx.is_closed() {
+                return Box::pin(std::future::ready(Ok(())));
+            }
+            call(a, tx)
+        });
+        self.send(Job::Call(call)).await?;
+        self.answer(rx).await
+    }
+
+    async fn answer<T>(
+        &self,
+        reply: oneshot::Receiver<Result<T, SwapError>>,
+    ) -> Result<T, FolderError> {
+        match reply.await {
             Ok(done) => Ok(done?),
             Err(_) => Err(self.stopped().await),
         }
@@ -815,8 +864,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         agreed: Vec<AgreedRow>,
         proof: Vec<u8>,
     ) -> Result<Option<Frozen>, FolderError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(Box::new(move |a| {
+        self.ask(move |a, tx| {
             Box::pin(async move {
                 a.ready().await?;
                 let done = a.store.freeze(at, agreed, proof).await;
@@ -828,12 +876,8 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 }
                 Ok(())
             })
-        }))
-        .await?;
-        match rx.await {
-            Ok(done) => Ok(done?),
-            Err(_) => Err(self.stopped().await),
-        }
+        })
+        .await
     }
 
     async fn with_store<T, F>(&self, call: F) -> Result<T, FolderError>
@@ -841,19 +885,14 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a Store) -> BoxFuture<'a, Result<T, StoreError>> + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        self.send(Box::new(move |a| {
+        self.ask(move |a, tx| {
             Box::pin(async move {
                 a.ready().await?;
                 let done = call(&a.store).await.map_err(SwapError::Store);
                 a.answer(tx, done)
             })
-        }))
-        .await?;
-        match rx.await {
-            Ok(done) => Ok(done?),
-            Err(_) => Err(self.stopped().await),
-        }
+        })
+        .await
     }
 
     async fn send(&self, job: Job<D, C>) -> Result<(), FolderError> {
@@ -1207,6 +1246,16 @@ impl<W: Watch> Ear<W> {
     }
 }
 
+async fn next_job<D: Disk, C: Clock>(
+    held: &mut Option<Job<D, C>>,
+    jobs: &mut mpsc::Receiver<Job<D, C>>,
+) -> Option<Job<D, C>> {
+    match held.take() {
+        Some(job) => Some(job),
+        None => jobs.recv().await,
+    }
+}
+
 fn not_current(status: &watch::Sender<FolderStatus>) {
     status.send_if_modified(|status| match status {
         FolderStatus::Running { current, .. } => std::mem::replace(current, false),
@@ -1269,6 +1318,8 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         while ended.is_ok() && !place.stop.is_cancelled() && !self.has_scanned() {
             ended = self.scan().await;
         }
+        // The job behind the last new files.
+        let mut held = None;
         while ended.is_ok() && !place.stop.is_cancelled() {
             let audit_ends = self.audit.as_ref().map(|audit| audit.ends_at);
             let wake = [self.scan_at, self.missing.due_at(), audit_ends]
@@ -1278,8 +1329,23 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             // Not biased: a stream of jobs must not keep scans from running.
             ended = tokio::select! {
                 () = place.stop.cancelled() => break,
-                job = jobs.recv() => match job {
-                    Some(job) => job(&mut self).await,
+                job = next_job(&mut held, &mut jobs) => match job {
+                    Some(Job::Call(call)) => call(&mut self).await,
+                    Some(Job::Create(first)) => {
+                        let mut files = vec![*first];
+                        while files.len() < MAX_TOGETHER
+                            && let Ok(job) = jobs.try_recv()
+                        {
+                            match job {
+                                Job::Create(file) => files.push(*file),
+                                Job::Call(_) => {
+                                    held = Some(job);
+                                    break;
+                                }
+                            }
+                        }
+                        self.create(files).await
+                    }
                     None => break,
                 },
                 () = self.ear.arrived.notified() => self.take_news(),
@@ -1304,6 +1370,31 @@ impl<D: Disk, C: Clock> Actor<D, C> {
             },
         });
         ended
+    }
+
+    /// Puts new files at their paths.
+    async fn create(&mut self, files: Vec<(NewFile, Reply)>) -> Step {
+        let mut waiting = files;
+        while !waiting.is_empty() {
+            self.ready().await?;
+            // The others have no caller any more, who may want something else by now.
+            let wanted = waiting.into_iter().filter(|(_, reply)| !reply.is_closed());
+            let (mut files, mut replies): (VecDeque<_>, VecDeque<_>) = wanted.unzip();
+            // Before the change, as in [`LocalFolder::apply`].
+            for file in &files {
+                self.mark(file.path.clone());
+            }
+            let place = self.place.clone();
+            let (disk, clock, store) = (&self.disk, &self.clock, &self.store);
+            let done = apply_creates(disk, clock, store, &place.swap_context(), &mut files).await;
+            self.unsettled = done.iter().any(Result::is_err);
+            let answers: Vec<Step> = (replies.drain(..done.len()).zip(done))
+                .map(|(reply, done)| self.answer(reply, done))
+                .collect();
+            answers.into_iter().collect::<Step>()?;
+            waiting = files.into_iter().zip(replies).collect();
+        }
+        Ok(())
     }
 
     fn has_scanned(&self) -> bool {

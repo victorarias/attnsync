@@ -179,7 +179,6 @@ impl<D: Disk> StageWriter<D> {
         self.disk.set_mtime(&self.guard.abs, mtime).await?;
         f.sync().await?;
         drop(f);
-        self.disk.sync_dir(&self.stage_dir).await?;
         Ok(StagedFile {
             name: self.name,
             guard: self.guard,
@@ -326,12 +325,7 @@ pub(crate) async fn prepare_stage<D: Disk>(
             check_free_space(disk, stage_dir, 0).await?;
             let (stage_name, stage_abs) = find_free_stage_name(disk, stage_dir, alloc).await?;
             disk.make_dir(&stage_abs).await?;
-            let meta = match async {
-                disk.sync_dir(stage_dir).await?;
-                disk.lstat(&stage_abs).await
-            }
-            .await
-            {
+            let meta = match disk.lstat(&stage_abs).await {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = disk.remove_empty_dir(&stage_abs).await;
@@ -354,12 +348,7 @@ pub(crate) async fn prepare_stage<D: Disk>(
             check_free_space(disk, stage_dir, target.len() as u64).await?;
             let (stage_name, stage_abs) = find_free_stage_name(disk, stage_dir, alloc).await?;
             disk.make_symlink(Path::new(&target), &stage_abs).await?;
-            let meta = match async {
-                disk.sync_dir(stage_dir).await?;
-                disk.lstat(&stage_abs).await
-            }
-            .await
-            {
+            let meta = match disk.lstat(&stage_abs).await {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = disk.remove_file(&stage_abs).await;

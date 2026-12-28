@@ -2,24 +2,26 @@
 //! accepted only if it happened, what the user wrote stays in the folder, and
 //! no state of the trash directory keeps a folder from opening.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use attnsync_clock::Clock;
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, IgnoreRule, RecoveryReport,
+    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, IgnoreRule, NewFile, RecoveryReport,
     StageAllocator, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_create,
-    apply_delete, apply_delete_dir, apply_replace, fallback_trash_dir, recover_intents,
+    apply_creates, apply_delete, apply_delete_dir, apply_replace, fallback_trash_dir,
+    recover_intents,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_sim::{Fault, FaultKind, Item, MemDisk, Storage, StorageConfig, block_on};
 use attnsync_store::{
-    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, IntentOp, NewIntent,
-    NfcPath, Role, Store,
+    AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, Hash, Intent, IntentOp,
+    NewIntent, NfcPath, Role, Store,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -820,73 +822,549 @@ fn a_read_only_root_takes_the_conflict_copy_and_stays_read_only() {
     });
 }
 
+/// New files that go to their paths together.
+const TOGETHER: [&str; 4] = ["a.md", "d/b.md", "d/c.md", "e.md"];
+
+type Answers = Vec<Result<SwapOutcome, SwapError>>;
+
+/// Each file holds its own path, and the table notes its number once it is recorded.
+fn new_files(paths: &[&str]) -> Vec<NewFile> {
+    let file = |(i, path): (usize, &&str)| NewFile {
+        path: NfcPath::parse(*path).unwrap(),
+        content: StagedContent::Bytes {
+            bytes: path.as_bytes().to_vec(),
+            hash: Hash(*blake3::hash(path.as_bytes()).as_bytes()),
+            exec: false,
+            mtime: std::time::UNIX_EPOCH,
+        },
+        meta: ApplyMeta {
+            accepted: Some(("outpost-1".into(), i as u64 + 1)),
+            bump_counter: true,
+            ..ApplyMeta::default()
+        },
+    };
+    paths.iter().enumerate().map(file).collect()
+}
+
+impl Rig {
+    async fn create_together(&self, files: Vec<NewFile>, hook: Option<&dyn SwapHook>) -> Answers {
+        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+        let alloc = StageAllocator::new(1);
+        let ctx = self.context(&parts, &alloc, hook);
+        let mut files = files.into();
+        let clock = self.st.clock();
+        let answers = apply_creates(&self.disk, &clock, &self.store, &ctx, &mut files).await;
+        assert!(files.is_empty(), "they did not go together");
+        answers
+    }
+
+    /// Whether the file is at its path. The table says the same.
+    async fn has_arrived(&self, i: usize, path: &str, at: &str) -> bool {
+        let tree = self.st.tree(Path::new(FOLDER), &[".attn"]);
+        let is_there = matches!(
+            tree.get(path),
+            Some(Item::File { content, .. }) if content == path.as_bytes()
+        );
+        let number = [i as u64 + 1];
+        let accepted = self.store.list_accepted("outpost-1", &number).await;
+        let is_noted = !accepted.unwrap().is_empty();
+        assert_eq!(is_there, is_noted, "{path}, {at}");
+        is_there
+    }
+}
+
+/// The engine or the machine dies at each write of a batch once. Each file is then at its path
+/// and in the table, or in neither, whatever became of the others, and a file that was said to
+/// be there is there. The power goes once more while the next engine recovers.
+#[test]
+fn a_batch_of_new_files_can_end_at_any_write() {
+    let kinds = [false, true].map(|lose_unsynced| {
+        [
+            FaultKind::CrashBefore { lose_unsynced },
+            FaultKind::CrashAfter { lose_unsynced },
+        ]
+    });
+    let (mut in_part, mut both) = (0, 0);
+    for (n, kind) in kinds.into_iter().flatten().enumerate() {
+        for is_beside in [false, true] {
+            for after in 0.. {
+                let seed = 30_000 + 1_000 * n as u64 + after;
+                let has_died = block_on(seed, async {
+                    let at = format!("{kind:?} after {after}, beside: {is_beside}");
+                    let rig = Rig::new(&StorageConfig::default(), seed).await;
+                    rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+                    // Other programs make it durable that the files are in the stage, and then
+                    // that the first of them is in the folder too.
+                    let renamed = CrashPoint::AfterCreateRenameBeforeComplete;
+                    let beside = Both(
+                        SyncAt::new(&rig.st, CrashPoint::BeforeCreateRename, 1, STAGE),
+                        SyncAt::new(&rig.st, renamed, 1, FOLDER),
+                    );
+                    let hook = is_beside.then_some(&beside as &dyn SwapHook);
+                    rig.st.arm(Fault {
+                        after,
+                        kind,
+                        under: None,
+                    });
+                    let answers = rig.create_together(new_files(&TOGETHER), hook).await;
+                    let has_died = rig.st.death().is_some();
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    both = both.max(rig.st.files_with_two_names().len());
+                    rig.st.arm(Fault {
+                        after: (after + n as u64) % 12,
+                        kind: FaultKind::CrashAfter {
+                            lose_unsynced: true,
+                        },
+                        under: None,
+                    });
+                    let _ = rig.recover().await;
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    rig.recover().await.unwrap();
+
+                    assert!(rig.store.list_intents().await.unwrap().is_empty(), "{at}");
+                    assert_eq!(rig.st.files_with_two_names(), vec![], "{at}");
+                    assert!(rig.st.tree(Path::new(STAGE), &[]).is_empty(), "{at}");
+                    let mut there = 0;
+                    for (i, path) in TOGETHER.into_iter().enumerate() {
+                        let is_there = rig.has_arrived(i, path, &at).await;
+                        there += usize::from(is_there);
+                        assert!(is_there || answers[i].is_err(), "{path} is gone, {at}");
+                    }
+                    in_part += usize::from(there > 0 && there < TOGETHER.len());
+                    has_died
+                });
+                if !has_died {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(in_part > 0, "no run ended with some of the files");
+    assert!(both > 0, "no run left a file under both names");
+}
+
+/// Does something at the last of a number of calls for one point.
+struct AtCall<F> {
+    point: CrashPoint,
+    left: AtomicUsize,
+    act: F,
+}
+
+impl<F: Fn() + Send + Sync> AtCall<F> {
+    fn new(point: CrashPoint, call: usize, act: F) -> Self {
+        let left = AtomicUsize::new(call);
+        Self { point, left, act }
+    }
+}
+
+impl<F: Fn() + Send + Sync + 'static> SwapHook for AtCall<F> {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == self.point && self.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+            (self.act)();
+        }
+        Box::pin(async {})
+    }
+}
+
+/// What stops one file of a batch does not stop the others.
+#[test]
+fn one_file_of_a_batch_does_not_stop_the_others() {
+    let is_applied = |answer: &Result<_, _>| matches!(answer, Ok(SwapOutcome::Applied { .. }));
+    let applied = |answers: &Answers| answers.iter().map(is_applied).collect::<Vec<_>>();
+    let start = async |seed| {
+        let rig = Rig::new(&StorageConfig::default(), seed).await;
+        rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+        rig
+    };
+    let fails_under = |st: &Storage, path: &str| {
+        st.arm(Fault {
+            after: 0,
+            kind: FaultKind::Fail,
+            under: Some(path.into()),
+        });
+    };
+    let renamed = CrashPoint::AfterCreateRenameBeforeComplete;
+
+    // A person saves a file at one of the paths, just before the first file goes to its own.
+    block_on(20_600, async {
+        let rig = start(20_600).await;
+        let st = rig.st.clone();
+        let save = AtCall::new(CrashPoint::BeforeCreateRename, 1, move || {
+            let path = Path::new("/folder/d/b.md");
+            st.user_write(path, b"A PERSON'S", false).unwrap();
+        });
+        let answers = rig.create_together(new_files(&TOGETHER), Some(&save)).await;
+        assert_eq!(applied(&answers), [true, false, true, true]);
+        assert!(matches!(answers[1], Ok(SwapOutcome::AlreadyExists)));
+        assert!(rig.holds(Path::new(FOLDER), b"A PERSON'S"));
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+        for (i, path) in TOGETHER.into_iter().enumerate() {
+            assert_eq!(rig.has_arrived(i, path, "a save").await, i != 1);
+        }
+    });
+
+    // The table refuses the note of one of them.
+    block_on(20_601, async {
+        let rig = start(20_601).await;
+        let mut files = new_files(&TOGETHER);
+        files[2].meta.agreed = Some(AgreedStamp {
+            term: String::new(),
+            counter: 1,
+        });
+        let answers = rig.create_together(files, None).await;
+        assert_eq!(applied(&answers), [true, true, false, true]);
+        for (i, path) in TOGETHER.into_iter().enumerate() {
+            assert_eq!(rig.has_arrived(i, path, "a refused note").await, i != 2);
+        }
+    });
+
+    // The disk fails to sync one folder. Its files are noted until it can.
+    block_on(20_602, async {
+        let rig = start(20_602).await;
+        fails_under(&rig.st, "/folder/d");
+        let answers = rig.create_together(new_files(&TOGETHER), None).await;
+        assert_eq!(applied(&answers), [true, false, false, true]);
+        assert_eq!(rig.store.list_intents().await.unwrap().len(), 2);
+        rig.recover().await.unwrap();
+        for (i, path) in TOGETHER.into_iter().enumerate() {
+            assert!(rig.has_arrived(i, path, "a folder that fails").await);
+        }
+    });
+
+    // The disk fails to sync the stage, where all of them came from.
+    block_on(20_603, async {
+        let rig = start(20_603).await;
+        let st = rig.st.clone();
+        let fail = AtCall::new(renamed, TOGETHER.len(), move || fails_under(&st, STAGE));
+        let answers = rig.create_together(new_files(&TOGETHER), Some(&fail)).await;
+        assert_eq!(applied(&answers), [false; 4]);
+        assert_eq!(rig.store.list_intents().await.unwrap().len(), 4);
+        rig.recover().await.unwrap();
+        for (i, path) in TOGETHER.into_iter().enumerate() {
+            assert!(rig.has_arrived(i, path, "a stage that fails").await);
+        }
+    });
+
+    // A person moves a folder away once the files are in it. Nothing waits for it.
+    block_on(20_604, async {
+        let rig = start(20_604).await;
+        let st = rig.st.clone();
+        let away = AtCall::new(renamed, TOGETHER.len(), move || {
+            let (from, to) = (Path::new("/folder/d"), Path::new("/folder/away"));
+            st.user_rename(from, to).unwrap();
+        });
+        let answers = rig.create_together(new_files(&TOGETHER), Some(&away)).await;
+        assert_eq!(applied(&answers), [true; 4]);
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+        assert!(rig.holds(Path::new(FOLDER), b"d/b.md"));
+    });
+}
+
+/// The power leaves the files of a batch under both names, and a person moves them before the
+/// engine is back. It looks through the folder once for all of them.
+#[test]
+fn recovery_looks_for_all_files_of_a_batch_at_once() {
+    const FOLDERS: u64 = 200;
+    let names: Vec<String> = (0..8).map(|i| format!("{i}.md")).collect();
+    let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut most = 0;
+    for seed in 20_700..20_710 {
+        block_on(seed, async {
+            let rig = Rig::new(&StorageConfig::default(), seed).await;
+            for i in 0..FOLDERS {
+                let folder = format!("/folder/other/{i}");
+                rig.st.user_mkdir(Path::new(&folder)).unwrap();
+            }
+            let power = |st: &Storage, lose_unsynced| {
+                st.arm(Fault {
+                    after: 0,
+                    kind: FaultKind::CrashBefore { lose_unsynced },
+                    under: None,
+                });
+            };
+            // The names in the stage are durable, and the engine dies after the last rename.
+            let beside = SyncAt::new(&rig.st, CrashPoint::BeforeCreateRename, 1, STAGE);
+            let st = rig.st.clone();
+            let renamed = CrashPoint::AfterCreateRenameBeforeComplete;
+            let die = AtCall::new(renamed, paths.len(), move || power(&st, false));
+            let hook = Both(beside, die);
+            let answers = rig.create_together(new_files(&paths), Some(&hook)).await;
+            assert!(answers.iter().all(Result::is_err));
+            // Another program syncs the folder that they went to, and the power goes.
+            let disk = rig.st.restart();
+            disk.sync_dir(Path::new(FOLDER)).await.unwrap();
+            power(&rig.st, true);
+            let _ = disk.make_dir(Path::new("/probe")).await;
+            rig.st.disarm();
+            let rig = rig.restart().await;
+            let both = rig.st.files_with_two_names().len();
+            most = most.max(both);
+            for path in &paths {
+                let (from, to) = (format!("/folder/{path}"), format!("/folder/other/{path}"));
+                rig.st
+                    .user_rename(Path::new(&from), Path::new(&to))
+                    .unwrap();
+            }
+            let before = rig.st.syncs();
+            rig.recover().await.unwrap();
+            let syncs = rig.st.syncs() - before;
+            assert!(syncs < 2 * FOLDERS, "{syncs} syncs for {both} files");
+            assert_eq!(rig.st.files_with_two_names(), vec![]);
+            for path in &paths {
+                assert!(rig.holds(Path::new("/folder/other"), path.as_bytes()));
+            }
+        });
+    }
+    assert!(most > 3, "at most {most} files were under both names");
+}
+
+/// Another program syncs a folder at one of the calls for a point.
+struct SyncAt {
+    st: Storage,
+    point: CrashPoint,
+    left: AtomicUsize,
+    dir: &'static str,
+}
+
+impl SyncAt {
+    fn new(st: &Storage, point: CrashPoint, call: usize, dir: &'static str) -> Self {
+        Self {
+            st: st.clone(),
+            point,
+            left: AtomicUsize::new(call),
+            dir,
+        }
+    }
+}
+
+impl SwapHook for SyncAt {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if point == self.point && self.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                // The machine may be dead by then.
+                let _ = self.st.disk().sync_dir(Path::new(self.dir)).await;
+            }
+        })
+    }
+}
+
+struct Both<A, B>(A, B);
+
+impl<A: SwapHook, B: SwapHook> SwapHook for Both<A, B> {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.0.on_point(point).await;
+            self.1.on_point(point).await;
+        })
+    }
+}
+
+/// How files come to their paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Create,
+    Replace,
+    Together,
+}
+
+const WAYS: [Way; 3] = [Way::Create, Way::Replace, Way::Together];
+/// Comes in each way, and is in the middle of those that come together.
+const ONE: &str = "d/b.md";
+
+type Noted = BTreeMap<String, u64>;
+
+impl Way {
+    fn paths(self) -> &'static [&'static str] {
+        match self {
+            Way::Create | Way::Replace => &[ONE],
+            Way::Together => &TOGETHER,
+        }
+    }
+}
+
+impl Rig {
+    /// The files of `way` come, each with its own path as its content, and `fault` hits.
+    async fn bring(&self, way: Way, fault: Fault) -> Answers {
+        self.st.user_mkdir(Path::new("/folder/d")).unwrap();
+        if way == Way::Replace {
+            self.write("/folder/d/b.md", b"OLD");
+        }
+        self.st.arm(fault);
+        let mut files = new_files(way.paths());
+        let answers = if way == Way::Replace {
+            let NewFile {
+                path,
+                content,
+                meta,
+            } = files.remove(0);
+            let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+            let alloc = StageAllocator::new(1);
+            let ctx = self.context(&parts, &alloc, None);
+            let (disk, clock, store) = (&self.disk, self.st.clock(), &self.store);
+            let old = file_kind(b"OLD");
+            vec![apply_replace(disk, &clock, store, &ctx, path, old, content, meta).await]
+        } else {
+            self.create_together(files, None).await
+        };
+        self.st.disarm();
+        answers
+    }
+
+    /// The engine or the machine dies at a write while the files of `way` come. Returns the
+    /// next engine before it recovers, and the numbers that are noted, by path. `None` if there
+    /// are not so many writes.
+    async fn die_at(self, way: Way, after: u64, kind: FaultKind) -> Option<(Self, Noted)> {
+        let fault = Fault {
+            after,
+            kind,
+            under: None,
+        };
+        let _ = self.bring(way, fault).await;
+        self.st.death()?;
+        let rig = self.restart().await;
+        let intents = rig.store.list_intents().await.unwrap();
+        let number = |intent: &Intent| (intent.path.as_str().to_owned(), intent.stage_inode);
+        Some((rig, intents.iter().map(number).collect()))
+    }
+
+    async fn recover_all(&self, way: Way) -> bool {
+        self.recover().await.unwrap();
+        assert!(self.store.list_intents().await.unwrap().is_empty());
+        for (i, path) in way.paths().iter().enumerate() {
+            if *path != ONE {
+                self.has_arrived(i, path, "beside another").await;
+            }
+        }
+        let i = way.paths().iter().position(|path| *path == ONE).unwrap();
+        let accepted = self.store.list_accepted("outpost-1", &[i as u64 + 1]).await;
+        !accepted.unwrap().is_empty()
+    }
+
+    /// The files in the folder, but for the others that come with [`ONE`].
+    fn beside_the_others(&self) -> Vec<(String, Item)> {
+        let tree = self.st.tree(Path::new(FOLDER), &[".attn"]);
+        let is_other = |path: &str| path != ONE && TOGETHER.contains(&path);
+        tree.into_iter()
+            .filter(|(path, item)| !is_other(path) && !matches!(item, Item::Dir))
+            .collect()
+    }
+}
+
 /// The engine dies after a file went to its path. Before it is back, a person edits the file
 /// where it is, or only makes it executable. The file came, and the edit is one of it: no
 /// other machine has a version against which it would have to be a conflict.
 #[test]
 fn an_edit_before_recovery_is_an_edit_of_the_file_that_came() {
-    let doc = Path::new("/folder/doc.md");
-    let mut edited = [0; 2];
-    for (op, lose_unsynced, only_mode, after) in [IntentOp::Create, IntentOp::Replace]
-        .into_iter()
-        .flat_map(|op| [false, true].map(|lost| (op, lost)))
-        .flat_map(|(op, lost)| [false, true].map(|mode| (op, lost, mode)))
-        .flat_map(|(op, lost, mode)| (0..14).map(move |after| (op, lost, mode, after)))
-    {
-        block_on(20_600, async {
-            let rig = Rig::new(&StorageConfig::default(), 20_600).await;
-            let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
-            let alloc = StageAllocator::new(1);
-            let ctx = rig.context(&parts, &alloc, None);
-            let path = NfcPath::parse("doc.md").unwrap();
-            let new = StagedContent::Bytes {
-                bytes: b"NEW".to_vec(),
-                hash: Hash(*blake3::hash(b"NEW").as_bytes()),
-                exec: false,
-                mtime: std::time::UNIX_EPOCH,
-            };
-            let meta = ApplyMeta {
-                accepted: Some(("outpost-1".into(), 55)),
-                bump_counter: true,
-                ..ApplyMeta::default()
-            };
-            if op == IntentOp::Replace {
-                rig.write("/folder/doc.md", b"OLD");
+    let one = Path::new("/folder/d/b.md");
+    for way in WAYS {
+        for lose_unsynced in [false, true] {
+            for only_mode in [false, true] {
+                let mut edited = 0;
+                for after in 0.. {
+                    let has_died = block_on(20_600, async {
+                        let rig = Rig::new(&StorageConfig::default(), 20_600).await;
+                        let kind = FaultKind::CrashAfter { lose_unsynced };
+                        let Some((rig, noted)) = rig.die_at(way, after, kind).await else {
+                            return false;
+                        };
+                        let there = rig.st.disk().lstat(one).await.ok().map(|m| m.inode);
+                        if !noted.contains_key(ONE) || noted.get(ONE).copied() != there {
+                            return true;
+                        }
+                        let kept = if only_mode {
+                            rig.st.user_set_mode(one, 0o755).unwrap();
+                            ONE.as_bytes()
+                        } else {
+                            rig.st.user_write(one, b"MINE", false).unwrap();
+                            b"MINE"
+                        };
+                        edited += 1;
+                        let left = rig.beside_the_others();
+                        assert!(rig.recover_all(way).await, "{way:?}: it did not come");
+                        assert!(rig.holds(Path::new(FOLDER), kept));
+                        assert_eq!(rig.beside_the_others(), left, "{way:?}: not where it was");
+                        true
+                    });
+                    if !has_died {
+                        break;
+                    }
+                }
+                assert!(edited > 0, "{way:?}: nothing was there to edit");
             }
-            rig.st.arm(Fault {
-                after,
-                kind: FaultKind::CrashAfter { lose_unsynced },
-                under: None,
-            });
-            let (disk, clock) = (&rig.disk, rig.st.clock());
-            let _ = if op == IntentOp::Create {
-                apply_create(disk, &clock, &rig.store, &ctx, path, new, meta).await
-            } else {
-                let old = file_kind(b"OLD");
-                apply_replace(disk, &clock, &rig.store, &ctx, path, old, new, meta).await
-            };
-            rig.st.disarm();
-            let rig = rig.restart().await;
-            let intents = rig.store.list_intents().await.unwrap();
-            let Ok(there) = rig.st.disk().lstat(doc).await else {
-                return;
-            };
-            if !matches!(&intents[..], [intent] if intent.stage_inode == there.inode) {
-                return;
-            }
-            if only_mode {
-                rig.st.user_set_mode(doc, 0o755).unwrap();
-            } else {
-                rig.st.user_write(doc, b"MINE", false).unwrap();
-            }
-            edited[usize::from(only_mode)] += 1;
-            rig.recover().await.unwrap();
-            assert!(rig.store.list_intents().await.unwrap().is_empty());
-            let accepted = rig.store.list_accepted("outpost-1", &[55]).await.unwrap();
-            assert_eq!(accepted.len(), 1, "{op:?}: the file did not come");
-            let kept: &[u8] = if only_mode { b"NEW" } else { b"MINE" };
-            assert!(rig.holds(Path::new(FOLDER), kept));
-        });
+        }
     }
-    assert!(edited.iter().all(|&n| n > 0), "{edited:?}");
+}
+
+/// The power goes before a file that is noted is at its path, and a person makes another file
+/// there before the engine is back. It never has the number that is noted, also on a disk that
+/// gives a free number away at once, and it is not an edit of the file that did not come.
+#[test]
+fn a_new_file_never_has_the_number_of_a_noted_one() {
+    let one = Path::new("/folder/d/b.md");
+    for way in WAYS {
+        let mut made = 0;
+        for after in 0.. {
+            let has_died = block_on(20_700, async {
+                let cfg = StorageConfig {
+                    reuse_inodes: true,
+                    ..StorageConfig::default()
+                };
+                let rig = Rig::new(&cfg, 20_700).await;
+                let kind = FaultKind::CrashAfter {
+                    lose_unsynced: true,
+                };
+                let Some((rig, noted)) = rig.die_at(way, after, kind).await else {
+                    return false;
+                };
+                let there = rig.st.disk().lstat(one).await.ok().map(|m| m.inode);
+                if !noted.contains_key(ONE) || noted.get(ONE).copied() == there {
+                    return true;
+                }
+                rig.st.user_write(one, b"MINE", true).unwrap();
+                let mine = rig.st.disk().lstat(one).await.unwrap().inode;
+                let is_new = !noted.values().any(|number| *number == mine);
+                assert!(is_new, "{way:?} after {after}: a noted number");
+                made += 1;
+                let left = rig.beside_the_others();
+                assert!(!rig.recover_all(way).await, "{way:?}: it came");
+                assert!(rig.holds(Path::new(FOLDER), b"MINE"));
+                assert_eq!(rig.beside_the_others(), left, "{way:?}: not where it was");
+                true
+            });
+            if !has_died {
+                break;
+            }
+        }
+        assert!(made > 0, "{way:?}: no file was noted and not there");
+    }
+}
+
+/// The last thing before the note is a sync of the stage. If it fails, nothing is noted, no
+/// file is at its path, and none stays in the stage.
+#[test]
+fn a_stage_that_cannot_be_synced_stops_files_before_their_note() {
+    for way in WAYS {
+        let mut last = None;
+        for after in 0..40 {
+            block_on(20_800, async {
+                let rig = Rig::new(&StorageConfig::default(), 20_800).await;
+                let fault = Fault {
+                    after,
+                    kind: FaultKind::Fail,
+                    under: Some(STAGE.into()),
+                };
+                let answers = rig.bring(way, fault).await;
+                let is_noted = !rig.store.list_intents().await.unwrap().is_empty();
+                if answers.iter().all(Result::is_err) && !is_noted {
+                    for path in way.paths() {
+                        assert!(!rig.holds(Path::new(FOLDER), path.as_bytes()), "{way:?}");
+                    }
+                    last = Some(rig.st.tree(Path::new(STAGE), &[]).is_empty());
+                }
+            });
+        }
+        assert_eq!(last, Some(true), "{way:?}: a file stayed in the stage");
+    }
 }

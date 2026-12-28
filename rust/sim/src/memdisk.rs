@@ -2309,8 +2309,8 @@ impl Drop for MemFile {
     }
 }
 
-impl DiskFile for MemFile {
-    async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+impl MemFile {
+    async fn read_at_once(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let (fs, ino) = (self.fs, self.ino);
         self.disk
             .read(|st| {
@@ -2324,6 +2324,20 @@ impl DiskFile for MemFile {
                 Ok(bytes)
             })
             .await
+    }
+}
+
+impl DiskFile for MemFile {
+    /// Others can write in the middle of a large read, as on a real disk.
+    async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        const AT_ONCE: usize = 64 << 10;
+        let first = if len > AT_ONCE { len / 2 } else { len };
+        let mut bytes = self.read_at_once(offset, first).await?;
+        if first < len && bytes.len() == first {
+            let rest = self.read_at_once(offset + first as u64, len - first);
+            bytes.extend(rest.await?);
+        }
+        Ok(bytes)
     }
 
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {

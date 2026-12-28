@@ -22,8 +22,8 @@ use std::time::{Duration, SystemTime};
 use attnsync_sim::{corpus_seeds, seeds};
 use pair::{Engine, HOME, OUTPOST, Pair, SIDES};
 use people::{
-    Act, Changes, How, Node, Run, Seen, Tree, When, act_on_disk, act_on_tree, bytes, leaves,
-    original, read_both, read_tree, what_differs,
+    Act, Changes, GoLost, How, Node, Run, Seen, Tree, When, act_on_disk, act_on_tree, bytes,
+    leaves, original, read_both, read_tree, what_differs,
 };
 
 /// Prints how to run the seed again, if the run panics.
@@ -47,7 +47,8 @@ const GROUPS: usize = 30;
 /// The machines are apart in every other one.
 const ROUNDS: usize = 5;
 
-fn run(seed: u64) {
+/// Returns whether Go lost a version. The seed ends there.
+fn run(seed: u64) -> bool {
     let _replay = Replay(seed);
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let pairs = [(Engine::Go, "go"), (Engine::Attnsync, "attnsync")]
@@ -56,6 +57,7 @@ fn run(seed: u64) {
     let groups: Vec<String> = (0..GROUPS).map(|n| format!("g{n:02}")).collect();
     // Go knows an edit by size and time, so each round has times of its own.
     let start = SystemTime::now() - Duration::from_secs(100_000);
+    let mut has_lost = false;
     for round in 0..ROUNDS {
         let time = start + Duration::from_secs(1_000 * round as u64);
         let when = if round % 2 == 1 {
@@ -63,7 +65,14 @@ fn run(seed: u64) {
         } else {
             When::Connected
         };
-        run.round(&groups, when, time);
+        if let Err(GoLost(story)) = run.round(&groups, when, time) {
+            println!("Go lost a version, see s-mf868n, {story}");
+            has_lost = true;
+            for mut go in (run.pairs).extract_if(.., |pair| pair.engine() == Engine::Go) {
+                go.stop();
+            }
+            break;
+        }
     }
     run.check_all();
     for pair in &mut run.pairs {
@@ -73,20 +82,24 @@ fn run(seed: u64) {
         "seed {seed:#018x}: {} acts, {} conflicts",
         run.acts, run.had_conflicts
     );
+    has_lost
 }
 
 #[test]
 #[ignore = "a seed takes half a minute, so CI runs it by name (scripts/rust-checks.sh)"]
 fn both_engines_end_with_the_same() {
+    /// Receipt (2026-12-28): 3 of the 69 seeds that CI had played since 2fd7d04bb. A job plays 7.
+    const MOST_LOST: usize = 2;
+
     let is_replay = std::env::var("ATTNSYNC_SIM_SEED").is_ok();
     let kept = if is_replay {
         Vec::new()
     } else {
         corpus_seeds("differential")
     };
-    for seed in kept.into_iter().chain(seeds(1)) {
-        run(seed);
-    }
+    let all = kept.into_iter().chain(seeds(1));
+    let lost = all.filter(|seed| run(*seed)).count();
+    assert!(lost <= MOST_LOST, "Go lost a version in {lost} seeds");
 }
 
 /// A case in which the two engines end with different files. `~` stands for the tag of a

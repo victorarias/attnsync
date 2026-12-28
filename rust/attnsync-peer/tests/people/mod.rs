@@ -422,7 +422,42 @@ impl Ending {
         }
         self
     }
+
+    /// Whether all that `tree` has must be there, under whatever name, and all that is missing
+    /// is new since `before`.
+    fn only_lacks_new(&self, tree: &Tree, before: &Tree) -> bool {
+        let plain = self.plain.iter();
+        let mut missing: Vec<(String, &Node)> =
+            plain.map(|(path, node)| (path.clone(), node)).collect();
+        for (name, nodes) in &self.of_conflicts {
+            missing.extend(
+                nodes
+                    .iter()
+                    .map(|(below, node)| (format!("{name}{below}"), node)),
+            );
+        }
+        let (at_its_name, elsewhere): (Vec<_>, Vec<_>) = leaves(tree)
+            .into_iter()
+            .partition(|(path, node)| missing.contains(&(path.clone(), node)));
+        for (path, node) in at_its_name.iter().chain(&elsewhere) {
+            let same = missing
+                .iter()
+                .position(|missing| *missing == (path.clone(), node));
+            let same = same.or_else(|| missing.iter().position(|(_, missing)| *missing == node));
+            let Some(same) = same else {
+                return false;
+            };
+            missing.remove(same);
+        }
+        let is_new = |(path, node): &(String, &Node)| before.get(path) != Some(*node);
+        !missing.is_empty() && missing.iter().all(is_new)
+    }
 }
+
+/// Go has all that it should have but for a version that one of the two people had just made.
+/// It does so now and then, and nobody repairs it (seed s-mf868n). The story is in it.
+#[derive(Debug)]
+pub struct GoLost(pub String);
 
 /// What `tree` has at `name` and below it.
 pub fn version(tree: &Tree, name: &str) -> Version {
@@ -796,11 +831,12 @@ impl Run {
         }
     }
 
-    /// Lets people work in each of `groups`, which are folders, and then all come to rest.
-    pub fn round(&mut self, groups: &[String], when: When, time: SystemTime) {
+    /// Lets people work in each of `groups`, which are folders, and then all come to rest. After
+    /// an error this engine is as it must be, and Go's folders are of no more use.
+    pub fn round(&mut self, groups: &[String], when: When, time: SystemTime) -> Result<(), GoLost> {
         let turns = self.draw(groups, when);
         let newer = self.rng.index(2);
-        self.play(&turns, when, time, newer);
+        self.play(&turns, when, time, newer)
     }
 
     fn draw(&mut self, groups: &[String], when: When) -> Vec<Turn> {
@@ -859,7 +895,13 @@ impl Run {
     }
 
     /// People do what `turns` say, and then all come to rest.
-    fn play(&mut self, turns: &[Turn], when: When, time: SystemTime, newer: usize) {
+    fn play(
+        &mut self,
+        turns: &[Turn],
+        when: When,
+        time: SystemTime,
+        newer: usize,
+    ) -> Result<(), GoLost> {
         let mut seen = [Seen::default(), Seen::default()];
         let mut names = Vec::new();
         for turn in turns {
@@ -895,15 +937,18 @@ impl Run {
             }
             pair.rest(|pair| not_the_same(pair, seen.iter().flat_map(|seen| &seen.others)));
         }
+        let mut result = Ok(());
         for turn in turns {
             let all = self.pairs.iter();
             let all = all.map(|pair| (pair.engine(), read_both(pair, &turn.group)));
             let all: Vec<(Engine, Tree)> = all.collect();
-            self.compare(turn, &all, &names);
+            // The other groups are looked at too.
+            result = result.and(self.compare(turn, &all, &names));
             self.now
                 .retain(|path, _| !is_at_or_under(path, &turn.group));
             self.now.extend(self.ours(all));
         }
+        result
     }
 
     /// Of our own engine if it runs, or else of the only one.
@@ -1038,7 +1083,12 @@ impl Run {
         go.map(|pair| pair.go_knows(group)).collect()
     }
 
-    fn compare(&self, turn: &Turn, all: &[(Engine, Tree)], names: &[(String, Node)]) {
+    fn compare(
+        &self,
+        turn: &Turn,
+        all: &[(Engine, Tree)],
+        names: &[(String, Node)],
+    ) -> Result<(), GoLost> {
         let of_group = |path: &String| is_at_or_under(path, &turn.group);
         let expected = Ending {
             plain: part(&self.expected.plain, &turn.group),
@@ -1057,22 +1107,18 @@ impl Run {
             )
         };
         let of = |tree| result(tree, &self.conflicts);
-        for (engine, tree) in all {
+        let (ours, go): (Vec<_>, Vec<_>) = all
+            .iter()
+            .partition(|(engine, _)| *engine == Engine::Attnsync);
+        // This engine comes first, so that it is judged also where Go is not as it should be.
+        for (_, ours) in &ours {
             // An empty folder may stay or go, if the other side did something in it. But both
             // engines must do the same, see below.
             assert!(
-                of(tree).without_folders() == expected,
-                "{engine:?} has other files, {}\n{}",
-                story(),
-                self.go_knows(&turn.group)
+                of(ours).without_folders() == expected,
+                "attnsync has other files, {}",
+                story()
             );
-        }
-        for two in all.windows(2) {
-            let is_same = of(&two[0].1) == of(&two[1].1);
-            assert!(is_same, "the folders differ, {}", story());
-        }
-        let ours = all.iter().filter(|(engine, _)| *engine == Engine::Attnsync);
-        for (_, ours) in ours {
             for (path, node) in names.iter().filter(|(path, _)| of_group(path)) {
                 assert!(
                     ours.get(path) == Some(node),
@@ -1081,5 +1127,20 @@ impl Run {
                 );
             }
         }
+        for (_, go) in &go {
+            if of(go).without_folders() == expected {
+                continue;
+            }
+            let story = format!("{}\n{}", story(), self.go_knows(&turn.group));
+            if expected.only_lacks_new(go, &turn.before) {
+                return Err(GoLost(story));
+            }
+            panic!("Go has other files, {story}");
+        }
+        for two in all.windows(2) {
+            let is_same = of(&two[0].1) == of(&two[1].1);
+            assert!(is_same, "the folders differ, {}", story());
+        }
+        Ok(())
     }
 }

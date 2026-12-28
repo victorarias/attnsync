@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use attnsync_sim::seeds;
 use pair::{Engine, HOME, OUTPOST, Pair, SIDES};
-use people::{Node, Run, Tree, When, is_under, read_both, read_tree};
+use people::{GoLost, Node, Run, Tree, When, is_under, read_both, read_tree};
 use serde_json::json;
 
 /// Like `pair::TRIPWIRE`. The first sync of 14 GB took up to 556 s.
@@ -132,7 +132,8 @@ fn after_go(seed: u64, dir: &Path, index: &Path, now: Tree) {
         &groups,
         When::AfterGo,
         SystemTime::now() - Duration::from_secs(10_000),
-    );
+    )
+    .expect("only this engine runs");
     run.check_all();
     println!(
         "changeover: {} acts, {} conflicts, equal after {:.0} s",
@@ -187,7 +188,9 @@ fn shadow() {
         } else {
             When::Connected
         };
-        run.round(&groups, when, time);
+        if let Err(GoLost(story)) = run.round(&groups, when, time) {
+            panic!("Go has other files, {story}");
+        }
     }
     run.check_all();
     println!(

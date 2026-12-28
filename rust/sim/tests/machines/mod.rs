@@ -113,7 +113,12 @@ impl<C: Clock> Machine<C> {
 
     /// In simulated time, so a slow computer changes nothing.
     pub async fn until(&self, what: &str, is_so: impl Fn() -> bool) {
-        let deadline = self.clock.instant() + 2 * TIMING.deadline;
+        self.until_in(2 * TIMING.deadline, what, is_so).await;
+    }
+
+    /// For what takes longer than [`Self::until`] waits.
+    pub async fn until_in(&self, limit: Duration, what: &str, is_so: impl Fn() -> bool) {
+        let deadline = self.clock.instant() + limit;
         while !is_so() {
             assert!(self.clock.instant() < deadline, "not in time: {what}");
             self.pause(10).await;

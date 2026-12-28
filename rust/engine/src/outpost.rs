@@ -386,6 +386,13 @@ impl From<FolderError> for Failure {
     }
 }
 
+/// On which machine an action changes something.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Here,
+    Home,
+}
+
 struct UnderWay {
     action: Action,
     /// Ends it while it only waits for a file.
@@ -448,8 +455,11 @@ struct Work<'a, D: Disk, C: Clock> {
     /// first of it again.
     put_off: usize,
     retry_at: Option<Instant>,
-    /// What the plan says where something else is under way.
+    /// What the plan says where something else is under way, or what waits because of `held`.
     blocked: usize,
+    /// The contents of the files that the plan deletes only later, because a file that is still
+    /// to come is made out of them.
+    held: BTreeSet<(Side, Hash)>,
     under_way: BTreeMap<u64, UnderWay>,
     /// Each path that one of them is about.
     busy: BTreeMap<RelPath, u64>,
@@ -487,6 +497,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             put_off: 0,
             retry_at: None,
             blocked: 0,
+            held: BTreeSet::new(),
             under_way: BTreeMap::new(),
             busy: BTreeMap::new(),
             offers: BTreeMap::new(),
@@ -613,7 +624,8 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
     /// 22 and 24 comparisons in two runs instead of 443, and 233 and 240 s of CPU instead of 377.
     ///
     /// Anything else can have a next step that no plan has yet: what is in a new folder, the
-    /// folder that is empty now, the conflict copy that the home has to get.
+    /// folder that is empty now, the conflict copy that the home has to get, the delete that
+    /// waited for this file.
     fn finished(&mut self, id: u64, done: Result<Applied, Failure>) -> Result<(), End> {
         let UnderWay { action, cancel, .. } = self.forget(id);
         let is_file = matches!(&action, Action::Fetch { kind, .. } if *kind != Kind::Folder);
@@ -622,7 +634,10 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         // this, what the home deleted would stay here until nothing waits. The simulation has one
         // thread and does not get there.
         let is_wanted = !cancel.is_cancelled();
-        let plan_holds = is_file && as_planned && is_wanted && !self.waiting.is_empty();
+        let frees_a_delete = matches!(&action, Action::Fetch { kind: Kind::File { hash, .. }, .. }
+            if self.held.contains(&(Side::Here, *hash)));
+        let plan_holds =
+            is_file && as_planned && is_wanted && !self.waiting.is_empty() && !frees_a_delete;
         if plan_holds {
             if let Action::Fetch {
                 path,
@@ -735,6 +750,8 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         self.put_off = 0;
         self.retry_at = None;
         self.blocked = 0;
+        self.held.clear();
+        let needed = self.needed(&plan.actions, &own);
         for action in plan.actions {
             let busy = self.busy_at(&paths_of(&action));
             if !busy.is_empty() {
@@ -745,6 +762,9 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
                         under_way.cancel.cancel();
                     }
                 }
+                self.blocked += 1;
+            } else if let Some(content) = deleted(&action).filter(|c| needed.contains(c)) {
+                self.held.insert(content);
                 self.blocked += 1;
             } else if let Action::RecordAgreed { path, kind } = action {
                 let path = nfc_path(&path).map_err(End::Broken)?;
@@ -774,6 +794,68 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         }
         self.compared = Some((own, at));
         Ok(began)
+    }
+
+    /// The contents that `plan` deletes on a machine while files with them are still to come
+    /// there. A moved file is a new one and a delete, and the new one is made out of the old.
+    ///
+    /// A file that failed once needs none, or the delete would wait for as long as it fails. What
+    /// is in a new folder counts already, though the plan has it only once the folder is there.
+    ///
+    /// Nor is a delete needed for a content that another file keeps there, or that is empty. So
+    /// with many equal files to come, the first one frees the delete, and not each one brings a
+    /// comparison. The price: a moved file that has an equal one can be gone until its turn.
+    fn needed(&self, plan: &[Action], own: &View) -> BTreeSet<(Side, Hash)> {
+        let deleted: BTreeSet<_> = plan.iter().filter_map(deleted).collect();
+        if deleted.is_empty() {
+            return deleted;
+        }
+        let mut needed = BTreeSet::new();
+        // What the plan takes away or replaces.
+        let mut goes = BTreeSet::new();
+        for action in plan {
+            match action {
+                Action::Fetch { path, .. } | Action::RemoveLocal { path, .. } => {
+                    goes.insert((Side::Here, path));
+                }
+                Action::Offer { path, .. } => {
+                    goes.insert((Side::Home, path));
+                }
+                _ => {}
+            }
+            if self.failed.contains_key(path_of(action)) {
+                continue;
+            }
+            match action {
+                Action::Fetch { path, .. } | Action::ConflictCopy { from: path, .. } => {
+                    let new = at_or_below(&self.home, path).map(|(_, entry)| &entry.kind);
+                    needed.extend(new.filter_map(content).map(|hash| (Side::Here, hash)));
+                }
+                Action::Offer {
+                    path, new: Some(_), ..
+                } => {
+                    let new = at_or_below(&own.rows, path).map(|(_, row)| &row.kind);
+                    needed.extend(new.filter_map(content).map(|hash| (Side::Home, hash)));
+                }
+                _ => {}
+            }
+        }
+        needed.retain(|content| deleted.contains(content));
+        let empty = Hash(*blake3::hash(b"").as_bytes());
+        needed.retain(|(_, hash)| *hash != empty);
+        if needed.is_empty() {
+            return needed;
+        }
+        let here = (own.rows.iter()).map(|(path, row)| (Side::Here, path, &row.kind));
+        let there = (self.home.iter()).map(|(path, entry)| (Side::Home, path, &entry.kind));
+        for (side, path, kind) in here.chain(there) {
+            if let Some(hash) = content(kind)
+                && !goes.contains(&(side, path))
+            {
+                needed.remove(&(side, hash));
+            }
+        }
+        needed
     }
 
     /// The own side, the home's and what they agreed on. What one side ignores is in
@@ -1193,6 +1275,40 @@ fn paths_of(action: &Action) -> Vec<&RelPath> {
         _ => {}
     }
     paths
+}
+
+fn content(kind: &Kind) -> Option<Hash> {
+    match kind {
+        Kind::File { hash, .. } => Some(*hash),
+        _ => None,
+    }
+}
+
+/// The content of the file that the action deletes, and where.
+fn deleted(action: &Action) -> Option<(Side, Hash)> {
+    match action {
+        Action::RemoveLocal { expected, .. } => Some((Side::Here, content(expected)?)),
+        Action::Offer {
+            new: None,
+            base: Some(old),
+            ..
+        } => Some((Side::Home, content(old)?)),
+        _ => None,
+    }
+}
+
+fn at_or_below<'b, T>(
+    all: &'b BTreeMap<RelPath, T>,
+    path: &'b RelPath,
+) -> impl Iterator<Item = (&'b RelPath, &'b T)> {
+    let same_start = all
+        .range(path..)
+        .take_while(|(p, _)| p.as_str().starts_with(path.as_str()));
+    // `a-b` stands between `a` and `a/b`.
+    same_start.filter(|(p, _)| {
+        let rest = &p.as_str()[path.as_str().len()..];
+        rest.is_empty() || rest.starts_with('/')
+    })
 }
 
 /// Whether what the action fetches is here already: it ended while the table was read. The plan

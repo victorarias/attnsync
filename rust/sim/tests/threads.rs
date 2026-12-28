@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant, Random, RealClock};
 use attnsync_disk::RealDisk;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState};
+use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, is_catching};
 use attnsync_kernel::MachineTag;
 use attnsync_link::{Ended, Link};
 use tempfile::TempDir;
@@ -55,7 +55,8 @@ const BROKEN: &str = "the clock of this test is broken";
 
 impl FragileClock {
     fn look(&self) -> RealClock {
-        assert!(!self.is_broken.load(Ordering::SeqCst), "{BROKEN}");
+        let is_broken = self.is_broken.load(Ordering::SeqCst);
+        assert!(!is_broken, "{BROKEN}, caught: {}", is_catching());
         RealClock
     }
 }
@@ -351,7 +352,7 @@ fn a_panic_stops_the_engine_and_is_told() {
             let event = next("the engine tells of its panic", events.changed()).await;
             event.expect("the engine is there");
         };
-        assert!(why.starts_with("it panicked: "), "{why}");
+        assert_eq!(why, format!("it panicked: {BROKEN}, caught: true"));
         for ended in connections {
             next("the connection ends", ended).await.expect("no panic");
         }

@@ -2,6 +2,7 @@
 //! what is known about it is here to be asked.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -276,7 +277,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 return e.to_string();
             }
             if status.changed().await.is_err() {
-                panic!("the task of folder {} ended without a reason", self.spec.id);
+                let why = open.folder.panicked().unwrap_or("a folder's task is gone");
+                resume_unwind(Box::new(why.to_owned()));
             }
         }
     }

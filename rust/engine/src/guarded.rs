@@ -2,10 +2,9 @@
 //! would end in silence, and the folder would look as it did before for ever.
 
 use std::any::Any;
-use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use futures_util::FutureExt;
+use attnsync_store::{catch_in, panic_message};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +37,7 @@ impl Guard {
 
     /// None if `work` panicked. Nobody uses what it held after that.
     pub async fn watch<T>(self, work: impl Future<Output = T>) -> Option<T> {
-        match AssertUnwindSafe(work).catch_unwind().await {
+        match catch_in(work).await {
             Ok(done) => Some(done),
             Err(panic) => {
                 self.failed(&*panic);
@@ -48,9 +47,7 @@ impl Guard {
     }
 
     fn failed(&self, panic: &(dyn Any + Send)) {
-        let said = panic.downcast_ref::<String>().map(String::as_str);
-        let said = said.or_else(|| panic.downcast_ref::<&str>().copied());
-        let why = format!("it panicked: {}", said.unwrap_or("without a message"));
+        let why = format!("it panicked: {}", panic_message(panic));
         let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
         failure.get_or_insert(why);
         drop(failure);

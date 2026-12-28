@@ -22,14 +22,14 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::MachineTag;
 use attnsync_store::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Frozen,
-    NfcPath, NotedOffer, PathRow, Role, Store, StoreError,
+    NfcPath, NotedOffer, PathRow, Role, Store, StoreError, catch_in, panic_message,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -363,6 +363,7 @@ pub struct LocalFolder<D: Disk, C: Clock> {
     place: Arc<Place>,
     jobs: mpsc::Sender<Job<D, C>>,
     status: watch::Receiver<FolderStatus>,
+    panicked: Arc<OnceLock<String>>,
     task: JoinHandle<Step>,
     stop: DropGuard,
 }
@@ -514,13 +515,25 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             unsettled: false,
             waiting: Vec::new(),
         };
-        let task = tracker.spawn(actor.run(jobs_rx));
+        let panicked = Arc::new(OnceLock::new());
+        let (panics, told) = (panicked.clone(), actor.status.clone());
+        let task = tracker.spawn(async move {
+            let done = catch_in(actor.run(jobs_rx)).await;
+            done.unwrap_or_else(|panic| {
+                let why = panic_message(&*panic).to_owned();
+                // Before the last sender of the status goes: whoever sees that asks why.
+                let _ = panics.set(why.clone());
+                drop(told);
+                Err(Stop::Failed(format!("it panicked: {why}")))
+            })
+        });
         Ok(Self {
             disk,
             clock,
             place,
             jobs,
             status,
+            panicked,
             task,
             stop: stop.drop_guard(),
         })
@@ -528,6 +541,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
 
     pub fn status(&self) -> watch::Receiver<FolderStatus> {
         self.status.clone()
+    }
+
+    /// What the panic said that ended the folder's task. Then `status` has no sender any more.
+    pub fn panicked(&self) -> Option<&str> {
+        self.panicked.get().map(String::as_str)
     }
 
     pub fn fs_behavior(&self) -> FsBehavior {
@@ -918,7 +936,10 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             .await;
         FolderError::Stopped(match stopped.as_deref() {
             Ok(FolderStatus::Stopped { reason }) => reason.clone(),
-            _ => "its task ended without a reason".into(),
+            _ => match self.panicked() {
+                Some(why) => format!("it panicked: {why}"),
+                None => "its task ended without a reason".into(),
+            },
         })
     }
 }

@@ -1,6 +1,6 @@
 //! Reads a database that is not ours: the index of the Go engine.
 
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::resume_unwind;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::panics::catch;
 use crate::store::map_sqlite_err;
 use crate::types::StoreError;
 use crate::vfs::{ActiveVfsGuard, DbBackend, VFS_NAME, VfsSlot};
@@ -36,13 +37,13 @@ pub async fn read_copy<T: Send + 'static>(
                 .name("attnsync-go-index".into())
                 .spawn(move || {
                     let _on_tracker = on_tracker;
-                    let done = catch_unwind(AssertUnwindSafe(|| {
+                    let done = catch(|| {
                         let conn = Connection::open_with_flags(&path, FLAGS);
                         conn.and_then(|mut conn| {
                             conn.progress_handler(1_000, Some(move || cancel.is_cancelled()))?;
                             check_and_read(&conn, read)
                         })
-                    }));
+                    });
                     let _ = tx.send(done);
                 });
             started.map_err(StoreError::Io)?;

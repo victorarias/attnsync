@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsString, c_int};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::panics::catch;
 use crate::schema::{CURRENT_SCHEMA_VERSION, init_schema_v1, verify_existing_schema};
 use crate::types::{
     AcceptedOp, AgreedBatch, AgreedRow, AgreedStamp, AgreedTermMode, EntryKind, FolderMeta, Frozen,
@@ -221,64 +222,68 @@ impl Store {
             .spawn(move || {
                 // Dropped last, after the connection.
                 let _on_tracker = on_tracker;
-                let rolling_back = Arc::new(AtomicBool::new(false));
-                let mut state = match open_connection(&db_path, None, initial_role, rolling_back) {
-                    Ok(mut st) => {
-                        let conn = st.conn.as_mut().expect("opened connection");
-                        let cancel_prog = cancel_thread.clone();
-                        let shutdown_prog = shutdown_thread.clone();
-                        let closing_prog = closing_thread.clone();
-                        let rb_prog = st.rolling_back.clone();
-                        if let Err(e) = conn.progress_handler(
-                            100,
-                            Some(move || {
-                                !closing_prog.load(Ordering::Acquire)
-                                    && !rb_prog.load(Ordering::Acquire)
-                                    && (shutdown_prog.load(Ordering::Acquire)
-                                        || cancel_prog.is_cancelled())
-                            }),
-                        ) {
-                            disable_ckpt_on_close(conn);
-                            drop(st.conn.take());
-                            let _ = ready_tx.send(Err(map_sqlite_err(e)));
-                            return;
-                        }
-                        let ih = conn.get_interrupt_handle();
-                        let _ = ready_tx.send(Ok(ih));
-                        st
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let stop = StopCheck {
-                    cancel: &cancel_thread,
-                    shutdown: &shutdown_thread,
-                };
-                while let Some(cmd) = rx.blocking_recv() {
-                    match cmd {
-                        NativeCmd::Exec { job, on_abort } => {
-                            if let Err(err) = stop.check() {
-                                on_abort(err);
-                                continue;
+                // Whoever waits for this thread then hears that the table is closed.
+                let _ = catch(move || {
+                    let rolling_back = Arc::new(AtomicBool::new(false));
+                    let mut state =
+                        match open_connection(&db_path, None, initial_role, rolling_back) {
+                            Ok(mut st) => {
+                                let conn = st.conn.as_mut().expect("opened connection");
+                                let cancel_prog = cancel_thread.clone();
+                                let shutdown_prog = shutdown_thread.clone();
+                                let closing_prog = closing_thread.clone();
+                                let rb_prog = st.rolling_back.clone();
+                                if let Err(e) = conn.progress_handler(
+                                    100,
+                                    Some(move || {
+                                        !closing_prog.load(Ordering::Acquire)
+                                            && !rb_prog.load(Ordering::Acquire)
+                                            && (shutdown_prog.load(Ordering::Acquire)
+                                                || cancel_prog.is_cancelled())
+                                    }),
+                                ) {
+                                    disable_ckpt_on_close(conn);
+                                    drop(st.conn.take());
+                                    let _ = ready_tx.send(Err(map_sqlite_err(e)));
+                                    return;
+                                }
+                                let ih = conn.get_interrupt_handle();
+                                let _ = ready_tx.send(Ok(ih));
+                                st
                             }
-                            job(&mut state, &poisoned_thread, &stop);
-                        }
-                        NativeCmd::Close { reply } => {
-                            closing_thread.store(true, Ordering::Release);
-                            let res = close_conn(&mut state, &poisoned_thread, None);
-                            let _ = reply.send(res);
-                            break;
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                    let stop = StopCheck {
+                        cancel: &cancel_thread,
+                        shutdown: &shutdown_thread,
+                    };
+                    while let Some(cmd) = rx.blocking_recv() {
+                        match cmd {
+                            NativeCmd::Exec { job, on_abort } => {
+                                if let Err(err) = stop.check() {
+                                    on_abort(err);
+                                    continue;
+                                }
+                                job(&mut state, &poisoned_thread, &stop);
+                            }
+                            NativeCmd::Close { reply } => {
+                                closing_thread.store(true, Ordering::Release);
+                                let res = close_conn(&mut state, &poisoned_thread, None);
+                                let _ = reply.send(res);
+                                break;
+                            }
                         }
                     }
-                }
-                // Unclosed drops never run a silent checkpoint; committed data
-                // is already durable in `-wal`.
-                if let Some(c) = state.conn.take() {
-                    disable_ckpt_on_close(&c);
-                    drop(c);
-                }
+                    // Unclosed drops never run a silent checkpoint; committed data
+                    // is already durable in `-wal`.
+                    if let Some(c) = state.conn.take() {
+                        disable_ckpt_on_close(&c);
+                        drop(c);
+                    }
+                });
             })
             .map_err(StoreError::Io)?;
 
@@ -426,11 +431,11 @@ impl Store {
                 let reply_abort = reply_tx.clone();
                 let cmd = NativeCmd::Exec {
                     job: Box::new(move |state, poisoned, stop| {
-                        let res = catch_unwind(AssertUnwindSafe(|| {
+                        let res = catch(|| {
                             run_on_conn(state, poisoned, mutating, None, |conn, rb| {
                                 f(conn, stop, rb)
                             })
-                        }));
+                        });
                         if let Some(tx) = reply_tx.lock().expect("reply lock").take() {
                             let _ = tx.send(res);
                         }

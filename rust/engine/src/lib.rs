@@ -31,6 +31,7 @@ use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
 use attnsync_store::Role;
+pub use attnsync_store::is_catching;
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

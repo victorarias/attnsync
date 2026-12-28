@@ -9,12 +9,14 @@
 //! power-loss faults.
 
 mod foreign;
+mod panics;
 mod schema;
 mod store;
 mod types;
 mod vfs;
 
 pub use foreign::read_copy;
+pub use panics::{catch, catch_in, is_catching, panic_message};
 pub use schema::CURRENT_SCHEMA_VERSION;
 pub use store::Store;
 pub use types::{

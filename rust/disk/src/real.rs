@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::resume_unwind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -20,6 +20,8 @@ use rustix::fs::{
 };
 use rustix::io as nix_io;
 use tokio::sync::{Notify, Semaphore, oneshot};
+
+use attnsync_store::catch;
 
 use crate::{
     DirEntry, Disk, DiskFile, FileType, FsBehavior, Meta, Part, Space, Watch, WatchEvent,
@@ -117,7 +119,7 @@ impl Pool {
         let (reply_tx, reply_rx) = oneshot::channel();
         let job: Job = Box::new(move || {
             let _permit = permit;
-            let _ = reply_tx.send(catch_unwind(AssertUnwindSafe(f)));
+            let _ = reply_tx.send(catch(f));
         });
         let tx = self.tx.as_ref().expect("pool alive while referenced");
         // Capacity is guaranteed by `permit`, so `try_send` never blocks the
@@ -1498,10 +1500,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "to see the panic of a task")]
     async fn a_panic_on_the_pool_comes_to_whoever_waits() {
         let pool = Arc::new(Pool::new(1));
         let fails = pool.clone();
-        #[expect(clippy::disallowed_methods, reason = "to see the panic of a task")]
         let task = tokio::spawn(async move {
             let job = || -> io::Result<()> { panic!("a fault of ours") };
             fails.run(job).await

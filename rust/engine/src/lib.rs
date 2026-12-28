@@ -17,6 +17,7 @@ mod ignores;
 mod moves;
 mod open;
 mod outpost;
+mod runtime;
 mod transfer;
 
 use std::collections::BTreeMap;
@@ -38,6 +39,7 @@ pub use attnsync_changeover::GoIndex;
 use conn::{Conn, Inbox, InboxOf, Seat, Turn};
 use folder::Folder;
 pub use moves::{ClosedFolder, Frozen, MoveError};
+pub use runtime::runtime;
 
 /// When a connection counts as dead. A judgment, not a measurement: three pings in a row
 /// have to get lost, and a person who looks after a minute sees the truth.

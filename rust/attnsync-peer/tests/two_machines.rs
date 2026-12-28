@@ -573,31 +573,26 @@ fn a_machine_at_rest_has_few_threads() {
             std::fs::write(folder(HOME, NOTES).join(format!("{i}.md")), "a note").unwrap();
         }
     });
-    let processors = std::thread::available_parallelism().unwrap().get();
     for (side, machine) in SIDES.iter().zip(&pair.machines) {
         let threads = std::fs::read_dir(format!("/proc/{}/task", machine.child.id())).unwrap();
         let mut own: Vec<String> = threads
             .map(|thread| std::fs::read_to_string(thread.unwrap().path().join("comm")).unwrap())
             .collect();
         own.sort();
-        let of_runtime = own
-            .extract_if(.., |name| name == "tokio-rt-worker\n")
-            .count();
         // Linux cuts a name after 15 bytes. Each folder has one for its table and a watcher.
         let expected = [
             "attnsync-disk-0\n",
             "attnsync-disk-1\n",
             "attnsync-peer\n",
+            "attnsync-stdin\n",
             "attnsync-store\n",
             "attnsync-store\n",
             "notify-rs inoti\n",
             "notify-rs inoti\n",
+            "tokio-rt-worker\n",
+            "tokio-rt-worker\n",
         ];
         assert_eq!(own, expected, "{side}");
-        // One for each processor, and one that waits for the next command. For 10 s after a
-        // command there can be another: tokio starts it if the last one is not idle yet.
-        let most = processors + 2;
-        assert!(of_runtime <= most, "{side}: {of_runtime} of the runtime");
     }
 }
 

@@ -3,7 +3,7 @@
 //! of stdout. A test holds the stream between two of these, so it can count the bytes on
 //! it, stop them, or cut it.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
@@ -18,9 +18,9 @@ use attnsync_kernel::{Hash, MachineTag, RelPath};
 use attnsync_link::Link;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -144,14 +144,26 @@ fn main() -> Result<(), AnyError> {
     let path = path.ok_or("usage: attnsync-peer CONFIG.json")?;
     #[expect(clippy::disallowed_methods, reason = "the engine does not run yet")]
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = attnsync_engine::runtime()?;
     #[expect(clippy::disallowed_methods, reason = "this is the program")]
     let done = runtime.block_on(run(config, stream));
-    // A read of stdin may still wait on a thread of its own.
+    // `run` has waited for the engine. Nothing else keeps the program from its end.
     runtime.shutdown_background();
     done
+}
+
+/// The lines of stdin, read on a thread of its own. Tokio would read them on threads that
+/// it starts as it needs them, and then nobody could say how many this program has.
+#[expect(clippy::disallowed_methods, reason = "it reads no file of the folder")]
+fn commands() -> io::Result<mpsc::UnboundedReceiver<io::Result<String>>> {
+    let (told, lines) = mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("attnsync-stdin".into())
+        .spawn(move || {
+            // Nobody takes the lines any more once the program ends.
+            let _ = io::stdin().lines().try_for_each(|line| told.send(line));
+        })?;
+    Ok(lines)
 }
 
 #[expect(clippy::disallowed_methods, reason = "it is no file of the folder")]
@@ -196,7 +208,7 @@ fn audit_line(error: &AuditError) -> Value {
 
 fn emit(line: &Value) {
     // If nobody reads any more, stdin ends too, and with it this program.
-    let _ = writeln!(std::io::stdout().lock(), "{line}");
+    let _ = writeln!(io::stdout().lock(), "{line}");
 }
 
 struct Serving {
@@ -286,9 +298,9 @@ async fn run(
         peer.serve(UnixStream::from_std(stream)?);
     }
     let mut last = json!({"kind": "reply", "cmd": "shutdown"});
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let command: Command = match serde_json::from_str(&line) {
+    let mut lines = commands()?;
+    while let Some(line) = lines.recv().await {
+        let command: Command = match serde_json::from_str(&line?) {
             Ok(command) => command,
             Err(e) => {
                 emit(&json!({"kind": "reply", "id": 0, "error": format!("a command: {e}")}));

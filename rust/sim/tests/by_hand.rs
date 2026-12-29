@@ -8,8 +8,8 @@ use std::time::Duration;
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::Disk;
 use attnsync_engine::{
-    AuditFound, ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, MoveError, RoleSpec,
-    SyncState, WaitRefused, Want,
+    AuditFound, ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, MoveError,
+    RESCAN_EVERY, RoleSpec, SyncState, WaitRefused, Want,
 };
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{
@@ -381,6 +381,7 @@ fn config(role: RoleSpec) -> (EngineConfig, FolderSpec) {
         root: ROOT.into(),
         marker: ".attn/marker".into(),
         ignores: Vec::new(),
+        rescan_every: RESCAN_EVERY,
         role,
         go: None,
     };

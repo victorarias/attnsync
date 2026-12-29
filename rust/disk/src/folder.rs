@@ -50,7 +50,7 @@ use crate::{
 
 /// How often the whole folder is scanned without being told of a change. It
 /// finds what a watcher missed (design v6, kept from the Go engine).
-const RESCAN_INTERVAL: Duration = Duration::from_secs(3600);
+pub const RESCAN_EVERY: Duration = Duration::from_secs(3600);
 
 /// How long changes gather before a scan looks at them, and how long a row's
 /// entry must be gone before the table says so ([`Missing`]). An editor that
@@ -140,6 +140,9 @@ pub struct FolderConfig {
     /// The folder's table, outside `root`. Its directory must exist.
     pub database: PathBuf,
     pub trash: TrashConfig,
+    /// [`RESCAN_EVERY`], but in tests. If the next scan begins before [`LATE_REPORTS`] is over,
+    /// nobody hears what the watcher missed.
+    pub rescan_every: Duration,
     pub ignores: IgnoreList,
     pub machine: MachineTag,
     /// The role of this machine. The folder does not open with the table of another role.
@@ -260,6 +263,7 @@ struct Place {
     marker_abs: PathBuf,
     stage_dir: PathBuf,
     trash: TrashConfig,
+    rescan_every: Duration,
     fs_behavior: FsBehavior,
     ignores: IgnoreList,
     machine: MachineTag,
@@ -453,6 +457,7 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
                 marker_abs,
                 stage_dir,
                 trash,
+                rescan_every: cfg.rescan_every,
                 ignores: cfg.ignores,
                 machine: cfg.machine,
                 id,
@@ -1563,7 +1568,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         let now = self.clock.instant();
         let mut is_audit = false;
         if now >= self.rescan_at {
-            self.rescan_at = now + RESCAN_INTERVAL;
+            self.rescan_at = now + self.place.rescan_every;
             self.prune_trash().await;
             // Otherwise the watcher is new, or has said that it may have lost something.
             is_audit = !self.changed.all && self.root.is_some() && self.degraded().is_none();

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant, Random, RealClock};
 use attnsync_disk::{
-    Disk, FolderConfig, FolderStatus, IgnoreList, LocalFolder, RealDisk, TrashConfig, Unnoticed,
-    Watch,
+    Disk, FolderConfig, FolderStatus, IgnoreList, LocalFolder, RESCAN_EVERY, RealDisk, TrashConfig,
+    Unnoticed, Watch,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_store::Role;
@@ -135,6 +135,7 @@ async fn an_audit_names_what_nobody_reported_and_nothing_else() {
             marker: ".attn/marker".into(),
             database: base.join("folder.sqlite"),
             trash: TrashConfig::new(base.join("trash")),
+            rescan_every: RESCAN_EVERY,
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("here").unwrap(),
             role: Role::Home,

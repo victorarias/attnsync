@@ -19,7 +19,7 @@ use std::task::Poll;
 use attnsync_clock::{Clock, Random, RealClock};
 use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, LocalFolder,
-    RealDisk, StagedContent, SwapHook, SwapOutcome, TrashConfig,
+    RESCAN_EVERY, RealDisk, StagedContent, SwapHook, SwapOutcome, TrashConfig,
 };
 use attnsync_kernel::MachineTag;
 use attnsync_store::{EntryKind, Hash, NfcPath, Role, Store};
@@ -93,6 +93,7 @@ impl Machine {
                 marker: ".attn/marker".into(),
                 database: self.base.join("folder.sqlite"),
                 trash: TrashConfig::new(self.base.join("trash")),
+                rescan_every: RESCAN_EVERY,
                 ignores: IgnoreList::empty(),
                 machine: MachineTag::parse("mac").unwrap(),
                 role: Role::Home,

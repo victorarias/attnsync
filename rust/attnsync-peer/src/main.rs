@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use attnsync_clock::{Random, RealClock};
 use attnsync_disk::{IgnoreRule, RealDisk};
 use attnsync_engine::{
-    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, GoEra, GoIndex, RoleSpec, SyncState,
-    WaitRefused, Want,
+    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, GoEra, GoIndex, RESCAN_EVERY,
+    RoleSpec, SyncState, WaitRefused, Want,
 };
 use attnsync_kernel::{Hash, MachineTag, RelPath};
 use attnsync_link::Link;
@@ -276,6 +276,7 @@ async fn run(
             IgnoreRule::new(".seed-transfer-*", false),
             IgnoreRule::new(".DS_Store", true),
         ],
+        rescan_every: RESCAN_EVERY,
         role: role.clone(),
         go: folder.go.map(GoEra::from),
     });

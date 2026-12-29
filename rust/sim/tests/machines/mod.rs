@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use attnsync_clock::Clock;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, GoEra, RoleSpec, SyncState, TIMING};
+use attnsync_engine::{
+    Engine, EngineConfig, FolderSpec, GoEra, RESCAN_EVERY, RoleSpec, SyncState, TIMING,
+};
 use attnsync_kernel::MachineTag;
 use attnsync_link::Ended;
 use attnsync_sim::{Conn, Item, MemDisk, Rng, SimClock, Storage, StorageConfig, connect};
@@ -65,6 +67,7 @@ impl<C: Clock> Machine<C> {
                 root,
                 marker: marker.into(),
                 ignores: Vec::new(),
+                rescan_every: RESCAN_EVERY,
                 role: if home == name {
                     RoleSpec::Home
                 } else {

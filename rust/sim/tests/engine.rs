@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use attnsync_clock::Random;
 use attnsync_disk::{Disk, IgnoreRule};
 use attnsync_engine::{
-    ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, Frozen, MoveError, RoleSpec,
-    SyncState, TIMING,
+    ClosedFolder, Engine, EngineConfig, FolderSpec, FreezeRefused, Frozen, MoveError, RESCAN_EVERY,
+    RoleSpec, SyncState, TIMING,
 };
 use attnsync_kernel::{CONFLICT_MARKER, Hash, Kind, MachineTag};
 use attnsync_link::{Ended, Problem};
@@ -237,6 +237,7 @@ fn config(m: &Machine) -> (EngineConfig, FolderSpec) {
         ignores: (m.ignores.iter())
             .map(|name| IgnoreRule::new(name, false))
             .collect(),
+        rescan_every: RESCAN_EVERY,
         role,
         go: None,
     };

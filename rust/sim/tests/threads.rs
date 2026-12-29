@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant, Random, RealClock};
 use attnsync_disk::RealDisk;
-use attnsync_engine::{Engine, EngineConfig, FolderSpec, RoleSpec, SyncState, is_catching};
+use attnsync_engine::{
+    Engine, EngineConfig, FolderSpec, RESCAN_EVERY, RoleSpec, SyncState, is_catching,
+};
 use attnsync_kernel::MachineTag;
 use attnsync_link::{Ended, Link};
 use tempfile::TempDir;
@@ -136,6 +138,7 @@ impl Machine {
             root: root.clone(),
             marker: ".attn/marker".into(),
             ignores: Vec::new(),
+            rescan_every: RESCAN_EVERY,
             role,
             go: None,
         };

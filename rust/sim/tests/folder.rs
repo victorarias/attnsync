@@ -16,7 +16,8 @@ use std::time::Duration;
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
     ApplyMeta, CrashPoint, Disk, FolderConfig, FolderError, FolderStatus, IgnoreList, IgnoreRule,
-    LocalFolder, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig, Unnoticed,
+    LocalFolder, RESCAN_EVERY, StagedContent, SwapError, SwapHook, SwapOutcome, TrashConfig,
+    Unnoticed,
 };
 use attnsync_kernel::{MachineTag, RelPath, conflict_copy_path};
 use attnsync_sim::{
@@ -96,6 +97,7 @@ impl Machine {
             marker: ".attn/marker".into(),
             database: "/data/folder.sqlite".into(),
             trash: TrashConfig::new(TRASH),
+            rescan_every: RESCAN_EVERY,
             ignores: IgnoreList::empty(),
             machine: MachineTag::parse("mac").unwrap(),
             role: Role::Home,
@@ -847,6 +849,34 @@ fn a_change_the_watcher_never_reports_is_found_within_the_hour() {
             m.all_tasks_end().await;
         });
     }
+}
+
+/// A test of a program with this engine in it can ask for a scan every few seconds, because
+/// macOS can hold back a report for minutes.
+#[test]
+fn a_change_the_watcher_never_reports_is_found_at_the_interval_that_was_asked_for() {
+    block_on(9, async {
+        let never_reports = StorageConfig {
+            watch_lag_us: 1 << 50,
+            ..StorageConfig::default()
+        };
+        let m = Machine::new(&never_reports, 9);
+        let cfg = FolderConfig {
+            rescan_every: Duration::from_secs(5),
+            ..m.config(FOLDER)
+        };
+        let (disk, clock, cancel) = (m.st.disk(), m.clock.clone(), m.cancel.clone());
+        let folder = LocalFolder::open(disk, clock, cfg, &m.tracker, cancel);
+        let folder = folder.await.unwrap();
+        folder.wait_scan_current().await.unwrap();
+        for name in ["a.md", "b.md", "c.md"] {
+            m.write(name, b"nobody hears of it");
+            m.sleep(Duration::from_secs(8)).await;
+            assert_eq!(table(&folder).await.unwrap(), kinds(&m.tree()));
+        }
+        folder.close().await.unwrap();
+        m.all_tasks_end().await;
+    });
 }
 
 /// The audit is also what notices that the watcher has gone deaf. Then a new one takes its

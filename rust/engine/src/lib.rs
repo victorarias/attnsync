@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Random};
+pub use attnsync_disk::RESCAN_EVERY;
 use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
 use attnsync_kernel::{Hash, Kind, MachineTag, RelPath};
 use attnsync_link::{Ended, Frame, Heard, Hello, Link, Port, Problem, Timing, outbox, run};
@@ -82,6 +83,9 @@ pub struct FolderSpec {
     /// Relative to `root`. A folder without it is taken for one that is not mounted.
     pub marker: PathBuf,
     pub ignores: Vec<IgnoreRule>,
+    /// How often the whole folder is scanned without being told of a change: [`RESCAN_EVERY`],
+    /// but in tests.
+    pub rescan_every: Duration,
     pub role: RoleSpec,
     pub go: Option<GoEra>,
 }
@@ -246,6 +250,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
                 marker: spec.marker.clone(),
                 database: cfg.database(&spec.id),
                 trash: TrashConfig::new(cfg.trash_dir.clone()),
+                rescan_every: spec.rescan_every,
                 ignores: IgnoreList::new(spec.ignores.clone()),
                 machine: cfg.machine.clone(),
                 role: match spec.role {

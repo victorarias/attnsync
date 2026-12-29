@@ -3495,10 +3495,13 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "the test builds a runtime")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test builds a runtime and canonicalizes TempDir"
+    )]
     async fn a_panic_in_the_middle_of_a_write_leaves_the_table_as_a_crash_does() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("panic.db");
+        let path = std::fs::canonicalize(tmp.path()).unwrap().join("panic.db");
         let open = || {
             Store::open(
                 &path,

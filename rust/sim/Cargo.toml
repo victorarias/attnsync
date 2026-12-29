@@ -13,6 +13,7 @@ attnsync-link.workspace = true
 attnsync-store.workspace = true
 blake3.workspace = true
 caseless.workspace = true
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 unicode-normalization.workspace = true

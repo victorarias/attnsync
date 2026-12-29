@@ -2,7 +2,9 @@
 //! would end in silence, and the folder would look as it did before for ever.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use attnsync_store::{catch_in, panic_message};
 use tokio::sync::watch;
@@ -31,8 +33,7 @@ impl Guard {
     }
 
     pub fn failure(&self) -> Option<String> {
-        let failure = self.failure.lock();
-        failure.unwrap_or_else(PoisonError::into_inner).clone()
+        self.failure.lock().clone()
     }
 
     /// None if `work` panicked. Nobody uses what it held after that.
@@ -48,7 +49,7 @@ impl Guard {
 
     fn failed(&self, panic: &(dyn Any + Send)) {
         let why = format!("it panicked: {}", panic_message(panic));
-        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failure = self.failure.lock();
         failure.get_or_insert(why);
         drop(failure);
         self.ctx.cancel();

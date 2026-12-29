@@ -2,6 +2,7 @@
 //! them: it counts what each side sends, holds it back, or cuts it.
 #![expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "the test is the people and the wire around two real programs"
 )]
 

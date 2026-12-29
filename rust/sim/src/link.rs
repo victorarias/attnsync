@@ -8,8 +8,10 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+
+use parking_lot::Mutex;
 
 use attnsync_link::Link;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -73,12 +75,12 @@ impl Pipe {
 impl Conn {
     /// Breaks the connection now, in both directions.
     pub fn cut(&self) {
-        self.st.lock().expect("conn lock").cut();
+        self.st.lock().cut();
     }
 
     /// Breaks the connection once `side` has sent `bytes` more bytes.
     pub fn cut_after(&self, side: usize, bytes: u64) {
-        let mut st = self.st.lock().expect("conn lock");
+        let mut st = self.st.lock();
         let pipe = &mut st.pipes[side];
         pipe.cut_at = Some(pipe.written + bytes);
     }
@@ -86,12 +88,12 @@ impl Conn {
     /// From now on nothing arrives on either side, and neither side is told,
     /// not even when the other one closes or dies.
     pub fn silence(&self) {
-        self.st.lock().expect("conn lock").silent = true;
+        self.st.lock().silent = true;
     }
 
     /// Ends a silence: what was sent meanwhile arrives.
     pub fn resume(&self) {
-        let mut st = self.st.lock().expect("conn lock");
+        let mut st = self.st.lock();
         st.silent = false;
         for p in &mut st.pipes {
             p.wake();
@@ -102,7 +104,7 @@ impl Conn {
     /// again. The other side hears nothing until a [`Conn::resume`], and then
     /// what was sent before.
     pub fn leave(&self, side: usize) {
-        let mut st = self.st.lock().expect("conn lock");
+        let mut st = self.st.lock();
         st.silent = true;
         st.left = Some(side);
         for p in &mut st.pipes {
@@ -112,12 +114,12 @@ impl Conn {
 
     /// How many bytes both sides have sent.
     pub fn sent(&self) -> u64 {
-        let st = self.st.lock().expect("conn lock");
+        let st = self.st.lock();
         st.pipes.iter().map(|p| p.written).sum()
     }
 
     pub fn is_cut(&self) -> bool {
-        self.st.lock().expect("conn lock").cut
+        self.st.lock().cut
     }
 }
 
@@ -202,7 +204,7 @@ impl AsyncRead for SimRead {
         if self.life.is_dead() {
             return Poll::Ready(Err(broken()));
         }
-        let mut st = self.conn.st.lock().expect("conn lock");
+        let mut st = self.conn.st.lock();
         if st.left == Some(self.side) {
             return Poll::Ready(Err(broken()));
         }
@@ -244,7 +246,7 @@ impl AsyncWrite for SimWrite {
         if self.life.is_dead() {
             return Poll::Ready(Err(broken()));
         }
-        let mut st = self.conn.st.lock().expect("conn lock");
+        let mut st = self.conn.st.lock();
         if st.left == Some(self.side) {
             return Poll::Ready(Err(broken()));
         }
@@ -299,7 +301,7 @@ impl AsyncWrite for SimWrite {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut st = self.conn.st.lock().expect("conn lock");
+        let mut st = self.conn.st.lock();
         let pipe = &mut st.pipes[self.side];
         pipe.shut = true;
         pipe.wake();
@@ -309,7 +311,7 @@ impl AsyncWrite for SimWrite {
 
 impl Drop for SimWrite {
     fn drop(&mut self) {
-        let mut st = self.conn.st.lock().expect("conn lock");
+        let mut st = self.conn.st.lock();
         let pipe = &mut st.pipes[self.side];
         pipe.shut = true;
         pipe.wake();
@@ -318,7 +320,7 @@ impl Drop for SimWrite {
 
 impl Drop for SimRead {
     fn drop(&mut self) {
-        let mut st = self.conn.st.lock().expect("conn lock");
+        let mut st = self.conn.st.lock();
         let pipe = &mut st.pipes[1 - self.side];
         pipe.reader_gone = true;
         pipe.wake();

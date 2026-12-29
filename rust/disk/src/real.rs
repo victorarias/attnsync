@@ -5,9 +5,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
@@ -86,7 +88,7 @@ impl Pool {
                 .spawn(move || {
                     loop {
                         let job = {
-                            let guard = rx.lock().expect("disk pool lock");
+                            let guard = rx.lock();
                             guard.recv()
                         };
                         match job {
@@ -1170,7 +1172,7 @@ impl Disk for RealDisk {
                 let cfg = notify::Config::default().with_follow_symlinks(false);
                 let mut watcher = RecommendedWatcher::new(
                     move |res: notify::Result<notify::Event>| {
-                        let mut q = cb_shared.queue.lock().expect("watch queue lock");
+                        let mut q = cb_shared.queue.lock();
                         match res {
                             Ok(event) => {
                                 // Keep Linux IN_CLOSE_WRITE (catches mmap writes) while
@@ -1343,7 +1345,7 @@ fn follow_dir(shared: &WatchShared, watcher: &mut RecommendedWatcher, dir: &Path
         _ => false,
     };
     if !harmless {
-        shared.queue.lock().expect("watch queue lock").degraded = Some(e.to_string());
+        shared.queue.lock().degraded = Some(e.to_string());
     }
 }
 
@@ -1382,12 +1384,7 @@ struct BarrierCleanup {
 
 impl Drop for BarrierCleanup {
     fn drop(&mut self) {
-        self.shared
-            .queue
-            .lock()
-            .expect("watch queue lock")
-            .barriers
-            .remove(&self.name);
+        self.shared.queue.lock().barriers.remove(&self.name);
     }
 }
 
@@ -1399,7 +1396,7 @@ impl Watch for RealWatch {
         let (shared, watcher) = (self.shared.clone(), self.watcher.clone());
         let dir = dir.to_path_buf();
         let followed = self.pool.run(move || {
-            let mut watcher = watcher.lock().expect("watcher lock");
+            let mut watcher = watcher.lock();
             follow_dir(&shared, &mut watcher, &dir);
             Ok(())
         });
@@ -1411,7 +1408,7 @@ impl Watch for RealWatch {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             {
-                let mut q = self.shared.queue.lock().expect("watch queue lock");
+                let mut q = self.shared.queue.lock();
                 if q.overflow {
                     q.overflow = false;
                     q.paths.clear();
@@ -1428,7 +1425,7 @@ impl Watch for RealWatch {
     }
 
     fn pending(&self) -> bool {
-        let q = self.shared.queue.lock().expect("watch queue lock");
+        let q = self.shared.queue.lock();
         q.overflow || !q.paths.is_empty()
     }
 
@@ -1437,7 +1434,7 @@ impl Watch for RealWatch {
         let name = format!("{BARRIER_PREFIX}{}-{seq}", std::process::id());
         let (tx, rx) = oneshot::channel();
         {
-            let mut q = self.shared.queue.lock().expect("watch queue lock");
+            let mut q = self.shared.queue.lock();
             if let Some(reason) = &q.degraded {
                 return Err(io::Error::other(format!("watch degraded: {reason}")));
             }
@@ -1486,12 +1483,7 @@ impl Watch for RealWatch {
     }
 
     fn degraded(&self) -> Option<String> {
-        self.shared
-            .queue
-            .lock()
-            .expect("watch queue lock")
-            .degraded
-            .clone()
+        self.shared.queue.lock().degraded.clone()
     }
 }
 

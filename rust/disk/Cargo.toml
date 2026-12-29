@@ -11,6 +11,7 @@ attnsync-kernel.workspace = true
 attnsync-store.workspace = true
 blake3.workspace = true
 notify.workspace = true
+parking_lot.workspace = true
 rustix.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }

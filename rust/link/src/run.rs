@@ -2,8 +2,10 @@
 
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -40,13 +42,13 @@ impl Heard {
 
     /// Something arrived.
     pub fn note<C: Clock>(&self, clock: &C) {
-        *self.0.lock().expect("heard lock") = (clock.instant(), clock.now());
+        *self.0.lock() = (clock.instant(), clock.now());
     }
 
     /// Whoever says something about the peer asks this first. After a sleep, the
     /// connection itself may take until its next look to end.
     pub fn silence<C: Clock>(&self, clock: &C) -> Duration {
-        let (instant, wall) = *self.0.lock().expect("heard lock");
+        let (instant, wall) = *self.0.lock();
         let by_wall = clock.now().duration_since(wall).unwrap_or_default();
         clock.instant().duration_since(instant).max(by_wall)
     }

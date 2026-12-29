@@ -1,8 +1,8 @@
 //! Files between two machines. Whoever needs one asks for it, one piece at a time, and
 //! the other side only answers.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use attnsync_clock::Clock;
@@ -61,13 +61,13 @@ impl Transfers {
         let id = GetId(self.last.fetch_add(1, Ordering::Relaxed));
         let (waiting, answer) = oneshot::channel();
         let asked = Asked { port, waiting };
-        self.asked.lock().expect("transfers lock").insert(id, asked);
+        self.asked.lock().insert(id, asked);
         (id, answer)
     }
 
     /// An answer that nobody waits for any more is dropped.
     pub fn arrived(&self, id: GetId, piece: Arrived) {
-        let asked = self.asked.lock().expect("transfers lock").remove(&id);
+        let asked = self.asked.lock().remove(&id);
         if let Some(asked) = asked {
             self.room.add_permits(1);
             let _ = asked.waiting.send(piece);
@@ -76,7 +76,7 @@ impl Transfers {
 
     /// Nothing more comes for the folder on `port`.
     pub fn closed(&self, port: Port) {
-        let mut asked = self.asked.lock().expect("transfers lock");
+        let mut asked = self.asked.lock();
         let before = asked.len();
         asked.retain(|_, asked| asked.port != port);
         self.room.add_permits(before - asked.len());

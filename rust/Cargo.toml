@@ -22,6 +22,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 libc = "0.2"
 notify = "8.2"
+parking_lot = "0.12"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 proptest = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }

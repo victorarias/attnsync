@@ -37,8 +37,10 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
+
+use parking_lot::{Mutex, MutexGuard};
 
 use attnsync_clock::{Clock, Instant};
 use attnsync_disk::{
@@ -790,7 +792,7 @@ impl State {
         let deliver_at = lag.map(|lag| sim_instant() + lag);
         self.watches.retain(|w| {
             let Some(w) = w.upgrade() else { return false };
-            let mut q = w.queue.lock().expect("watch lock");
+            let mut q = w.queue.lock();
             let heard = if w.fs != fs || q.is_deaf {
                 false
             } else if keys.len() < w.root_keys.len() && w.root_keys.starts_with(&keys) {
@@ -1256,7 +1258,7 @@ impl State {
         f.touch(dir, now);
         self.emit(path);
         for w in self.watches.iter().filter_map(Weak::upgrade) {
-            w.queue.lock().expect("watch lock").follows.remove(&ino);
+            w.queue.lock().follows.remove(&ino);
         }
         Ok(())
     }
@@ -1528,7 +1530,7 @@ impl Storage {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.st.lock().expect("storage lock")
+        self.st.lock()
     }
 
     /// The handle for the current life.
@@ -1621,7 +1623,7 @@ impl Storage {
     pub fn lose_next_barrier(&self) {
         let st = self.lock();
         for w in st.watches.iter().filter_map(Weak::upgrade) {
-            w.queue.lock().expect("watch lock").lose_next_barrier = true;
+            w.queue.lock().lose_next_barrier = true;
         }
     }
 
@@ -1630,7 +1632,7 @@ impl Storage {
     pub fn deafen_watches(&self) {
         let st = self.lock();
         for w in st.watches.iter().filter_map(Weak::upgrade) {
-            w.queue.lock().expect("watch lock").is_deaf = true;
+            w.queue.lock().is_deaf = true;
         }
     }
 
@@ -1682,7 +1684,7 @@ impl Storage {
     pub fn degrade_watches(&self, reason: &str) {
         let st = self.lock();
         for w in st.watches.iter().filter_map(Weak::upgrade) {
-            let mut q = w.queue.lock().expect("watch lock");
+            let mut q = w.queue.lock();
             q.degraded = Some(reason.to_owned());
             q.paths.clear();
             q.in_flight.clear();
@@ -1917,7 +1919,7 @@ impl Storage {
 impl MemDisk {
     async fn delay(&self) {
         let us = {
-            let mut st = self.st.lock().expect("storage lock");
+            let mut st = self.st.lock();
             let max = st.max_latency_us;
             st.rng.below(max + 1)
         };
@@ -1932,7 +1934,7 @@ impl MemDisk {
         if self.life.is_dead() {
             return Err(crashed());
         }
-        Ok(self.st.lock().expect("storage lock"))
+        Ok(self.st.lock())
     }
 
     async fn read<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
@@ -1978,10 +1980,11 @@ impl MemDisk {
             fn drop(&mut self) {
                 if let Some((f, on_fail)) = self.callbacks.take()
                     && !self.disk.life.is_dead()
-                    && let Ok(mut st) = self.disk.st.lock()
-                    && st.rng.chance(50)
                 {
-                    let _ = st.apply_write(self.op, self.path, f, on_fail);
+                    let mut st = self.disk.st.lock();
+                    if st.rng.chance(50) {
+                        let _ = st.apply_write(self.op, self.path, f, on_fail);
+                    }
                 }
             }
         }
@@ -2525,7 +2528,7 @@ impl VfsDisk for MemDisk {
     }
 
     fn storage_id(&self) -> u64 {
-        self.st.lock().expect("storage lock").id
+        self.st.lock().id
     }
 
     fn is_alive(&self) -> bool {
@@ -2533,14 +2536,14 @@ impl VfsDisk for MemDisk {
     }
 
     fn lock_key(&self, path: &Path) -> io::Result<String> {
-        let st = self.st.lock().expect("storage lock");
+        let st = self.st.lock();
         let (fs, comps) = st.route(path)?;
         let keys = st.fss[fs].keys(&comps);
         Ok(format!("{fs}:/{}", keys.join("/")))
     }
 
     fn now(&self) -> SystemTime {
-        self.st.lock().expect("storage lock").now()
+        self.st.lock().now()
     }
 
     fn open_file(
@@ -2676,14 +2679,11 @@ impl VfsDisk for MemDisk {
         if self.life.is_dead() {
             return false;
         }
-        self.st
-            .lock()
-            .map(|mut st| st.rng.chance(50))
-            .unwrap_or(false)
+        self.st.lock().rng.chance(50)
     }
 
     fn next_init_id(&self) -> u64 {
-        let mut st = self.st.lock().expect("storage lock");
+        let mut st = self.st.lock();
         st.init_seq += 1;
         st.init_seq
     }
@@ -2705,10 +2705,7 @@ impl VfsDisk for MemDisk {
         if self.life.is_dead() {
             return false;
         }
-        self.st
-            .lock()
-            .map(|mut st| st.rng.chance(15))
-            .unwrap_or(false)
+        self.st.lock().rng.chance(15)
     }
 }
 
@@ -2791,7 +2788,7 @@ impl Watch for MemWatch {
             let (fs, ino) = st.resolve(dir)?;
             st.fss[fs].entries(ino)?;
             if fs == self.0.fs {
-                self.0.queue.lock().expect("watch lock").follows.insert(ino);
+                self.0.queue.lock().follows.insert(ino);
             }
             Ok(())
         });
@@ -2807,7 +2804,7 @@ impl Watch for MemWatch {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
             let wake_at = {
-                let mut q = self.0.queue.lock().expect("watch lock");
+                let mut q = self.0.queue.lock();
                 let next_at = q.flush_ready(sim_instant(), self.0.watch_capacity);
                 if q.overflow {
                     q.overflow = false;
@@ -2835,7 +2832,7 @@ impl Watch for MemWatch {
     }
 
     fn pending(&self) -> bool {
-        let mut q = self.0.queue.lock().expect("watch lock");
+        let mut q = self.0.queue.lock();
         q.flush_ready(sim_instant(), self.0.watch_capacity);
         q.overflow || !q.paths.is_empty()
     }
@@ -2845,7 +2842,7 @@ impl Watch for MemWatch {
             return Err(crashed());
         }
         let lose_cookie = {
-            let mut q = self.0.queue.lock().expect("watch lock");
+            let mut q = self.0.queue.lock();
             if let Some(reason) = &q.degraded {
                 return Err(io::Error::other(format!("watch degraded: {reason}")));
             }
@@ -2871,7 +2868,7 @@ impl Watch for MemWatch {
             return Ok(());
         }
         let target = {
-            let q = self.0.queue.lock().expect("watch lock");
+            let q = self.0.queue.lock();
             let in_time = q.in_flight.iter().filter(|e| !e.is_late);
             let max_in_flight = in_time.map(|e| e.at).max();
             let floor = sim_instant() + Duration::from_micros(self.0.watch_lag_us);
@@ -2884,7 +2881,7 @@ impl Watch for MemWatch {
         if self.0.life.is_dead() {
             return Err(crashed());
         }
-        let mut q = self.0.queue.lock().expect("watch lock");
+        let mut q = self.0.queue.lock();
         if let Some(reason) = &q.degraded {
             return Err(io::Error::other(format!("watch degraded: {reason}")));
         }
@@ -2893,6 +2890,6 @@ impl Watch for MemWatch {
     }
 
     fn degraded(&self) -> Option<String> {
-        self.0.queue.lock().expect("watch lock").degraded.clone()
+        self.0.queue.lock().degraded.clone()
     }
 }

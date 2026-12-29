@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
 
 use crate::link::Conn;
 
@@ -23,16 +25,13 @@ impl Life {
 
     pub(crate) fn end(&self) {
         self.dead.store(true, Ordering::SeqCst);
-        let conns = std::mem::take(&mut *self.conns.lock().expect("life lock"));
+        let conns = std::mem::take(&mut *self.conns.lock());
         for conn in conns.iter().filter_map(Weak::upgrade) {
             conn.cut();
         }
     }
 
     pub(crate) fn hold(&self, conn: &Arc<Conn>) {
-        self.conns
-            .lock()
-            .expect("life lock")
-            .push(Arc::downgrade(conn));
+        self.conns.lock().push(Arc::downgrade(conn));
     }
 }

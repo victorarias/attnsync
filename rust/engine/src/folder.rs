@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::resume_unwind;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
@@ -111,8 +113,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
-    fn lock_peers(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Peer>> {
-        self.peers.lock().expect("peers lock")
+    fn lock_peers(&self) -> parking_lot::MutexGuard<'_, BTreeMap<String, Peer>> {
+        self.peers.lock()
     }
 
     /// Something that a status says may be different now.
@@ -121,7 +123,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     }
 
     pub fn seat(&self, peer: &str) -> Arc<Seat> {
-        let mut seats = self.seats.lock().expect("seats lock");
+        let mut seats = self.seats.lock();
         seats.entry(peer.to_owned()).or_default().clone()
     }
 
@@ -175,13 +177,13 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     }
 
     pub fn set_trouble(&self, why: Option<String>) {
-        *self.trouble.lock().expect("trouble lock") = why;
+        *self.trouble.lock() = why;
         self.changed();
     }
 
     /// An audit found that the peer has the same, or that it has not.
     pub fn audited(&self, peer: &str, same: bool) {
-        let mut differs = self.differs.lock().expect("differs lock");
+        let mut differs = self.differs.lock();
         if same {
             differs.remove(peer);
         } else {
@@ -309,7 +311,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 Learned::No(why) => Some(Some(why)),
             };
             if let Some(unread) = unread {
-                *self.go_index_unread.lock().expect("go index lock") = unread;
+                *self.go_index_unread.lock() = unread;
             }
         }
         Ok(open)
@@ -519,15 +521,10 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 None
             }
         };
-        if let Some(why) = &*self.trouble.lock().expect("trouble lock") {
+        if let Some(why) = &*self.trouble.lock() {
             errors.push(problem(None, why));
         }
-        let differs = self
-            .differs
-            .lock()
-            .expect("differs lock")
-            .get(peer)
-            .copied();
+        let differs = self.differs.lock().get(peer).copied();
         audits.extend(differs.map(|found_at| AuditError {
             found_at,
             what: AuditFound::Differs,
@@ -556,7 +553,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 None => {}
             }
         }
-        let unread = self.go_index_unread.lock().expect("go index lock");
+        let unread = self.go_index_unread.lock();
         FolderState {
             state,
             errors,

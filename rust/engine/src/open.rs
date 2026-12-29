@@ -2,8 +2,10 @@
 //! state of the table that anybody here has read.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Instant};
 use attnsync_disk::{Disk, FolderError, FolderStatus, LocalFolder, Meta, StageWriter};
@@ -164,7 +166,7 @@ impl<D: Disk, C: Clock> Open<D, C> {
                 *newest = view.clone();
                 // One that came while the table was read may be lost here. It is fetched again
                 // if another file has its content.
-                self.arrived.lock().expect("arrived lock").clear();
+                self.arrived.lock().clear();
             }
             newer
         });
@@ -172,7 +174,7 @@ impl<D: Disk, C: Clock> Open<D, C> {
     }
 
     pub fn note_arrived(&self, hash: Hash, path: RelPath) {
-        let mut arrived = self.arrived.lock().expect("arrived lock");
+        let mut arrived = self.arrived.lock();
         arrived.insert(hash, path);
     }
 
@@ -180,13 +182,7 @@ impl<D: Disk, C: Clock> Open<D, C> {
     pub fn file_with(&self, hash: &Hash) -> Option<RelPath> {
         let view = self.view();
         let in_view = view.file_with(hash).cloned();
-        in_view.or_else(|| {
-            self.arrived
-                .lock()
-                .expect("arrived lock")
-                .get(hash)
-                .cloned()
-        })
+        in_view.or_else(|| self.arrived.lock().get(hash).cloned())
     }
 
     /// Waits until the newest view is at `counter` or later. Many who wait share
@@ -228,21 +224,15 @@ impl<D: Disk, C: Clock> Open<D, C> {
     }
 
     pub fn take_partial(&self, key: &PartialKey) -> Option<Partial<D>> {
-        self.partials.lock().expect("partials lock").remove(key)
+        self.partials.lock().remove(key)
     }
 
     pub fn keep_partial(&self, key: PartialKey, partial: Partial<D>) {
-        self.partials
-            .lock()
-            .expect("partials lock")
-            .insert(key, partial);
+        self.partials.lock().insert(key, partial);
     }
 
     pub fn retain_partials(&self, wanted: impl Fn(&PartialKey) -> bool) {
-        self.partials
-            .lock()
-            .expect("partials lock")
-            .retain(|key, _| wanted(key));
+        self.partials.lock().retain(|key, _| wanted(key));
     }
 
     /// Waits until the folder has stopped, and says why.

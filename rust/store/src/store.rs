@@ -4,10 +4,12 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
@@ -391,13 +393,13 @@ impl Store {
             }
             StoreInner::Vfs(cell) => {
                 let vfs_opt = {
-                    let guard = cell.get_mut().expect("vfs store lock");
+                    let guard = cell.get_mut();
                     guard.as_ref().map(|vc| vc.slot.vfs().clone())
                 };
                 if let Some(vfs) = vfs_opt {
                     vfs.delay().await;
                 }
-                let guard = cell.get_mut().expect("vfs store lock");
+                let guard = cell.get_mut();
                 let Some(mut vc) = guard.take() else {
                     return Ok(());
                 };
@@ -443,12 +445,12 @@ impl Store {
                                 disable_ckpt_on_close(&conn);
                             }
                         }
-                        if let Some(tx) = reply_tx.lock().expect("reply lock").take() {
+                        if let Some(tx) = reply_tx.lock().take() {
                             let _ = tx.send(res);
                         }
                     }),
                     on_abort: Box::new(move |err| {
-                        if let Some(tx) = reply_abort.lock().expect("reply lock").take() {
+                        if let Some(tx) = reply_abort.lock().take() {
                             let _ = tx.send(Ok(Err(err)));
                         }
                     }),
@@ -483,7 +485,7 @@ impl Store {
             }
             StoreInner::Vfs(cell) => {
                 let vfs = {
-                    let guard = cell.lock().expect("vfs store lock");
+                    let guard = cell.lock();
                     guard.as_ref().ok_or(StoreError::Closed)?.slot.vfs().clone()
                 };
 
@@ -526,9 +528,8 @@ impl Store {
                         {
                             return;
                         }
-                        if let Ok(mut guard) = self.cell.lock()
-                            && let Some(vc) = guard.as_mut()
-                        {
+                        let mut guard = self.cell.lock();
+                        if let Some(vc) = guard.as_mut() {
                             let _vfs_guard = ActiveVfsGuard::enter(self.vfs.clone());
                             let never_shutdown = AtomicBool::new(false);
                             let stop = StopCheck {
@@ -567,7 +568,7 @@ impl Store {
                 }
                 let f = cancel_apply.f.take().expect("not dropped");
                 self.check_ready()?;
-                let mut guard = cell.lock().expect("vfs store lock");
+                let mut guard = cell.lock();
                 let vc = guard.as_mut().ok_or(StoreError::Closed)?;
                 let _vfs_guard = ActiveVfsGuard::enter(vfs);
                 let never_shutdown = AtomicBool::new(false);

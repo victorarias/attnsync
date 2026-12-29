@@ -3,9 +3,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+use parking_lot::Mutex;
 
 use attnsync_store::{EntryKind, Hash, Written};
 use tokio::sync::Notify;
@@ -47,7 +49,7 @@ impl StageAllocator {
     /// Waits for a file that nobody will put at its path any more.
     pub(crate) async fn next_unused(&self) -> PathBuf {
         loop {
-            if let Some(abs) = self.unused.files.lock().expect("unused stage files").pop() {
+            if let Some(abs) = self.unused.files.lock().pop() {
                 return abs;
             }
             self.unused.added.notified().await;
@@ -80,7 +82,7 @@ impl Drop for StageGuard {
     fn drop(&mut self) {
         if let Some(unused) = self.unused.take() {
             let abs = std::mem::take(&mut self.abs);
-            unused.files.lock().expect("unused stage files").push(abs);
+            unused.files.lock().push(abs);
             unused.added.notify_one();
         }
     }

@@ -545,7 +545,7 @@ const SPIN_POLLS: u64 = 1_000_000;
 pub fn block_on<F: Future>(seed: u64, fut: F) -> F::Output {
     let replay = crate::seeds::replay(seed);
     // The instant of the last poll, and the polls at it.
-    let polls = std::sync::Mutex::new((None, 0_u64));
+    let polls = parking_lot::Mutex::new((None, 0_u64));
     let caught = caught();
     let done = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -556,7 +556,7 @@ pub fn block_on<F: Future>(seed: u64, fut: F) -> F::Output {
         .on_before_task_poll(move |_| {
             no_panic_since(caught);
             let at = tokio::time::Instant::now();
-            let mut p = polls.lock().expect("poll count");
+            let mut p = polls.lock();
             if p.0 == Some(at) {
                 p.1 += 1;
             } else {

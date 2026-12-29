@@ -8,9 +8,11 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use attnsync_clock::Clock;
 use attnsync_disk::{Disk, DiskFile, FileType, Watch};
@@ -146,8 +148,8 @@ impl Source {
         Ok(source)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, SourceState> {
-        self.state.lock().expect("source lock")
+    fn lock(&self) -> parking_lot::MutexGuard<'_, SourceState> {
+        self.state.lock()
     }
 
     /// Rescans after every change the watcher reports.
@@ -359,7 +361,7 @@ impl Sink {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(e) => return Err(e),
             };
-            *sink.held.lock().expect("sink lock") = held;
+            *sink.held.lock() = held;
         }
         Ok(Arc::new(sink))
     }
@@ -371,7 +373,7 @@ impl Sink {
     async fn serve(&self, link: SimLink) -> io::Result<()> {
         let (mut r, mut w) = link.split();
         let held = if self.bug == RECORDS_BEFORE_PLACING {
-            self.held.lock().expect("sink lock").clone()
+            self.held.lock().clone()
         } else {
             let files = scan(&self.disk, &self.folder).await?;
             files
@@ -457,7 +459,7 @@ impl Sink {
             return Ok(());
         }
         let record = {
-            let mut held = self.held.lock().expect("sink lock");
+            let mut held = self.held.lock();
             match h {
                 Some(h) => held.insert(name.to_owned(), h),
                 None => held.remove(name),

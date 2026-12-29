@@ -21,8 +21,10 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use rusqlite::ffi;
 
@@ -193,7 +195,7 @@ impl VfsSlot {
         let folded = vfs.lock_key(real_path).map_err(StoreError::Io)?;
         let lock_key = (vfs.storage_id(), folded);
 
-        let mut st = reg.state.lock().expect("vfs registry lock");
+        let mut st = reg.state.lock();
         if let Some(&existing_id) = st.locks.get(&lock_key) {
             let still_alive = st
                 .slots
@@ -261,7 +263,7 @@ impl VfsSlot {
 impl Drop for VfsSlot {
     fn drop(&mut self) {
         if let Some(Ok(reg)) = REGISTRY.get() {
-            let mut st = reg.state.lock().expect("vfs registry lock");
+            let mut st = reg.state.lock();
             if let Some(entry) = st.slots.remove(&self.id)
                 && st.locks.get(&entry.lock_key).copied() == Some(self.id)
             {
@@ -380,7 +382,7 @@ unsafe fn lookup_slot(
     // SAFETY: SQLite passes a NUL-terminated path string.
     let raw = unsafe { CStr::from_ptr(z_name) }.to_str().ok()?;
     let (id, path) = parse_virtual_path(raw)?;
-    let st = reg.state.lock().ok()?;
+    let st = reg.state.lock();
     let entry = st.slots.get(&id)?;
     Some((entry.vfs.clone(), path))
 }

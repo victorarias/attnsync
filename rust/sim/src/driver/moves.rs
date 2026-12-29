@@ -9,8 +9,10 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use attnsync_clock::Instant;
 use tokio_util::sync::CancellationToken;
@@ -154,7 +156,7 @@ impl<S: System> Sim<'_, S> {
         let (freeze, answer) = (S::freeze(&home.node, *to, ctx.clone()), answer.clone());
         home.tracker.spawn(async move {
             let frozen = freeze.await;
-            *answer.lock().expect("an answer") = Some((now(), frozen));
+            *answer.lock() = Some((now(), frozen));
         });
     }
 
@@ -167,7 +169,7 @@ impl<S: System> Sim<'_, S> {
         else {
             return;
         };
-        let (from, heard) = (*from, answer.lock().expect("an answer").take());
+        let (from, heard) = (*from, answer.lock().take());
         match heard {
             None => {}
             Some((_, Ok(None))) => *asked = None,

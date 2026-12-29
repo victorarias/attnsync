@@ -90,6 +90,7 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
+  { path = "std::sync::Mutex", reason = "it is poisoned by a panic, and a destructor that then panics on it aborts the program around the engine: use parking_lot::Mutex" },
   { path = "std::fs::File", reason = "reach files through attnsync_disk::Disk, so the simulation can crash them" },
   { path = "std::fs::OpenOptions", reason = "reach files through attnsync_disk::Disk, so the simulation can crash them" },
   { path = "std::fs::DirBuilder", reason = "reach files through attnsync_disk::Disk, so the simulation can crash them" },

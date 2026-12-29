@@ -1,8 +1,10 @@
 //! One connection to a peer, shared by the folders on it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
 
 use attnsync_link::{Frame, Gone, Msg, Outbox, Place, Port, Welcome};
 use tokio::sync::{Notify, OwnedMutexGuard};
@@ -20,7 +22,7 @@ pub struct Mailbox<T> {
 
 impl<T> Mailbox<T> {
     pub fn put<R>(&self, put: impl FnOnce(&mut T) -> R) -> R {
-        let done = put(&mut self.inside.lock().expect("mailbox lock"));
+        let done = put(&mut self.inside.lock());
         self.changed.notify_one();
         done
     }
@@ -28,7 +30,7 @@ impl<T> Mailbox<T> {
     /// Waits until `take` finds something. Loses nothing when it is dropped.
     pub async fn take<R>(&self, mut take: impl FnMut(&mut T) -> Option<R>) -> R {
         loop {
-            let taken = take(&mut self.inside.lock().expect("mailbox lock"));
+            let taken = take(&mut self.inside.lock());
             match taken {
                 Some(taken) => return taken,
                 None => self.changed.notified().await,
@@ -114,7 +116,7 @@ impl Conn {
         match u16::try_from(port) {
             Ok(port) => {
                 let port = Port::mine(port);
-                self.ports.lock().expect("ports lock").insert(port, inbox);
+                self.ports.lock().insert(port, inbox);
                 Some(self.opened(port))
             }
             Err(_) => {
@@ -126,7 +128,7 @@ impl Conn {
 
     /// The outpost has picked `port`.
     pub fn open_port(self: &Arc<Self>, port: Port, inbox: Inbox) -> Result<OpenPort, String> {
-        let mut ports = self.ports.lock().expect("ports lock");
+        let mut ports = self.ports.lock();
         match ports.insert(port, inbox) {
             None => Ok(self.opened(port)),
             // The connection ends.
@@ -143,7 +145,7 @@ impl Conn {
 
     /// Why this side ended the connection, if it did.
     pub fn broken(&self) -> Option<String> {
-        self.broken.lock().expect("broken lock").clone()
+        self.broken.lock().clone()
     }
 
     /// Takes in a frame for a folder that has a port already. One for a port that
@@ -172,7 +174,7 @@ impl Conn {
             Frame::Hello(..) => return Err("a Hello where none is expected".into()),
         };
         let port = port.turned();
-        let Some(inbox) = self.ports.lock().expect("ports lock").get(&port).cloned() else {
+        let Some(inbox) = self.ports.lock().get(&port).cloned() else {
             return Ok(());
         };
         if let Said::Msg(Msg::Get {
@@ -200,7 +202,7 @@ pub struct OpenPort {
 
 impl Drop for OpenPort {
     fn drop(&mut self) {
-        let mut ports = self.conn.ports.lock().expect("ports lock");
+        let mut ports = self.conn.ports.lock();
         ports.remove(&self.port);
         drop(ports);
         self.conn.transfers.closed(self.port);
@@ -222,7 +224,7 @@ impl OpenPort {
                 let _ = conn.out.send(Frame::Closed(port, why)).await;
             }
             End::Broken(why) => {
-                conn.broken.lock().expect("broken lock").get_or_insert(why);
+                conn.broken.lock().get_or_insert(why);
                 conn.ctx.cancel();
             }
         }
@@ -256,7 +258,7 @@ impl Seat {
     /// newest, so a task that has yet to begin cannot make them.
     pub fn claim(&self, ctx: &CancellationToken) -> Turn {
         let mine = ctx.child_token();
-        let before = std::mem::replace(&mut *self.holder.lock().expect("seat lock"), mine.clone());
+        let before = std::mem::replace(&mut *self.holder.lock(), mine.clone());
         before.cancel();
         Turn {
             mine,

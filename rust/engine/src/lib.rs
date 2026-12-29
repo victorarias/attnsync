@@ -23,8 +23,10 @@ mod transfer;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Random};
 use attnsync_disk::{Disk, FolderConfig, IgnoreList, IgnoreRule, TrashConfig};
@@ -340,7 +342,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
         ctx: &CancellationToken,
     ) -> impl Future<Output = Ended> + Send + use<L, D, C> {
         let turn = {
-            let mut seats = self.0.seats.lock().expect("seats lock");
+            let mut seats = self.0.seats.lock();
             seats.entry(peer.to_owned()).or_default().claim(ctx)
         };
         let (engine, peer) = (self.clone(), peer.to_owned());

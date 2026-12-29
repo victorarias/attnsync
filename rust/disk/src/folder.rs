@@ -22,8 +22,10 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+use parking_lot::Mutex;
 
 use attnsync_clock::{Clock, Instant, Random};
 use attnsync_kernel::MachineTag;
@@ -1297,7 +1299,7 @@ impl<W: Watch> Ear<W> {
 
     /// Returns whether more can come.
     fn hear(&self, event: io::Result<WatchEvent>) -> bool {
-        let mut news = self.news.lock().expect("news lock");
+        let mut news = self.news.lock();
         match event {
             Ok(WatchEvent::Overflow) => news.overflow = true,
             Ok(WatchEvent::Changed(paths)) => {
@@ -1884,7 +1886,7 @@ impl<D: Disk, C: Clock> Actor<D, C> {
     }
 
     fn take_news(&mut self) -> Step {
-        let news = std::mem::take(&mut *self.ear.news.lock().expect("news lock"));
+        let news = std::mem::take(&mut *self.ear.news.lock());
         if let Some(e) = news.failed {
             return Err(e.into());
         }

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use attnsync_clock::{Clock, Instant, Random, RealClock};
@@ -49,15 +49,26 @@ async fn next<T>(what: &str, sign: impl Future<Output = T>) -> T {
 #[derive(Clone, Default)]
 struct FragileClock {
     is_broken: Arc<AtomicBool>,
+    /// How many more looks it stands once it is broken.
+    looks_left: Arc<AtomicUsize>,
 }
 
 const BROKEN: &str = "the clock of this test is broken";
 
 impl FragileClock {
     fn look(&self) -> RealClock {
-        let is_broken = self.is_broken.load(Ordering::SeqCst);
-        assert!(!is_broken, "{BROKEN}, caught: {}", is_catching());
+        if self.is_broken.load(Ordering::SeqCst) {
+            let one_less = |left: usize| left.checked_sub(1);
+            let left = &self.looks_left;
+            let stands = left.try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+            assert!(stands.is_ok(), "{BROKEN}, caught: {}", is_catching());
+        }
         RealClock
+    }
+
+    fn breaks_after(&self, looks: usize) {
+        self.looks_left.store(looks, Ordering::SeqCst);
+        self.is_broken.store(true, Ordering::SeqCst);
     }
 }
 
@@ -334,30 +345,40 @@ fn connections_and_folders_can_come_and_go() {
 /// and leaves no task. It does not go on looking as if it were in sync.
 #[test]
 fn a_panic_stops_the_engine_and_is_told() {
-    with_threads(async {
-        let two = Tasks::default();
-        let machines = [HOME, OUTPOST].map(|name| Machine::new(&two, name, |_| {}));
-        let [home, outpost] = &machines;
-        let connections = two.connect(home, outpost, &two.ctx);
-        in_sync(home, outpost).await;
-        assert_eq!(outpost.engine.failed(), None);
+    // Each look at the clock is at another place, some of them under a lock.
+    for looks in 0..12 {
+        with_threads(panics_after(looks));
+    }
+}
 
-        let mut events = outpost.engine.events();
-        outpost.clock.is_broken.store(true, Ordering::SeqCst);
-        outpost.write("new.md", "somebody saves a file");
-        let why = loop {
-            if let Some(why) = outpost.engine.failed() {
-                break why;
-            }
-            let event = next("the engine tells of its panic", events.changed()).await;
-            event.expect("the engine is there");
-        };
-        assert_eq!(why, format!("it panicked: {BROKEN}, caught: true"));
-        for ended in connections {
-            next("the connection ends", ended).await.expect("no panic");
+async fn panics_after(looks: usize) {
+    let two = Tasks::default();
+    let machines = [HOME, OUTPOST].map(|name| Machine::new(&two, name, |_| {}));
+    let [home, outpost] = &machines;
+    let connections = two.connect(home, outpost, &two.ctx);
+    in_sync(home, outpost).await;
+    assert_eq!(outpost.engine.failed(), None);
+
+    let mut events = outpost.engine.events();
+    outpost.clock.breaks_after(looks);
+    outpost.write("new.md", "somebody saves a file");
+    let why = loop {
+        if let Some(why) = outpost.engine.failed() {
+            break why;
         }
-        assert!(!outpost.is_in_sync());
-        assert_eq!(home.engine.failed(), None);
-        two.stop().await;
-    });
+        // Another change makes the engine look at the clock again.
+        home.write("more.md", "somebody writes on");
+        outpost.write("new.md", "somebody saves it again");
+        let event = next("the engine tells of its panic", events.changed()).await;
+        event.expect("the engine is there");
+    };
+    assert_eq!(why, format!("it panicked: {BROKEN}, caught: true"));
+    for ended in connections {
+        next("the connection ends", ended).await.expect("no panic");
+    }
+    // This thread is no task of the engine: nothing catches a panic here.
+    outpost.clock.is_broken.store(false, Ordering::SeqCst);
+    assert!(!outpost.is_in_sync());
+    assert_eq!(home.engine.failed(), None);
+    two.stop().await;
 }

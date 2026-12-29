@@ -11,9 +11,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
+
+use parking_lot::{Mutex, MutexGuard};
 
 use attnsync_clock::{Clock, Instant};
 use attnsync_disk::{Disk, DiskFile, FileType, Watch, is_symlink_error};
@@ -258,14 +260,14 @@ impl Table {
             Err(e) => return Err(e),
         };
         let digest = file.read_at(0, 32).await?;
-        let tables = TABLES.lock().expect("tables");
+        let tables = TABLES.lock();
         let table = tables.get(digest.as_slice());
         Ok(table.ok_or_else(|| invalid("no such table"))?.clone())
     }
 
     async fn write(self, disk: &MemDisk) -> io::Result<()> {
         let digest = *blake3::hash(format!("{self:?}").as_bytes()).as_bytes();
-        TABLES.lock().expect("tables").insert(digest, self);
+        TABLES.lock().insert(digest, self);
         let (new, table) = (Path::new(NEW_TABLE), Path::new(TABLE));
         done(disk.remove_file(new).await)?;
         let mut file = disk.create_new(new).await?;
@@ -557,7 +559,7 @@ impl Node {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.st.lock().expect("state lock")
+        self.st.lock()
     }
 
     fn wake(&self) {

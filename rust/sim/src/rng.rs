@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 use attnsync_clock::Random;
 
@@ -37,7 +37,7 @@ impl Rng {
     pub fn into_random(self) -> Random {
         let rng = Mutex::new(self);
         Random::new(move || {
-            let mut rng = rng.lock().expect("rng lock");
+            let mut rng = rng.lock();
             u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64())
         })
     }

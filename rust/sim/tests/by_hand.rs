@@ -716,12 +716,13 @@ fn what_one_outpost_cannot_do_is_no_answer_while_another_works() {
             path: Some(path.clone()),
             what: full.into(),
         };
-        home.say(&[hello(0), status(Status::busy(1, vec![problem]))])
+        home.say(&[hello(0), status(Status::busy(None, 1, vec![problem]))])
             .await;
         assert!(home.hears(is_welcome).await);
         let _full = std::mem::replace(&mut home.stream, tokio::io::duplex(1).0);
         home.connect_as("another", 1 << 20).await;
-        home.say(&[hello(0), status(Status::busy(1, []))]).await;
+        home.say(&[hello(0), status(Status::busy(None, 1, []))])
+            .await;
         assert!(home.hears(is_welcome).await);
 
         let (engine, ctx) = (home.engine.clone(), home.ctx.clone());
@@ -875,7 +876,8 @@ fn an_older_conflict_copy_is_no_answer_while_an_edit_is_on_its_way() {
             // The one who waits has looked by then.
             let looked = home.clock.instant() + Duration::from_secs(1);
             home.clock.sleep_until(looked).await;
-            home.say(&[status(Status::busy(1, [])), the_copy]).await;
+            home.say(&[status(Status::busy(None, 1, [])), the_copy])
+                .await;
             home.accepts(1).await
         };
         let (answer, at) = tokio::join!(wait(mine), comes);
@@ -886,7 +888,7 @@ fn an_older_conflict_copy_is_no_answer_while_an_edit_is_on_its_way() {
         assert_eq!(wait(mine).await, conflict, "both are in sync");
 
         // It is there, and an edit is on its way.
-        home.say(&[status(Status::busy(1, []))]).await;
+        home.say(&[status(Status::busy(None, 1, []))]).await;
         let mut events = home.engine.events();
         while home.engine.status(FOLDER, OTHER).expect("the folder").state == SyncState::InSync {
             events.changed().await.expect("the engine runs");
@@ -1339,6 +1341,7 @@ impl ByHand {
 #[test]
 fn a_home_freezes_once_the_next_one_has_everything() {
     let busy = |problems: Vec<Problem>| Status::Busy {
+        has: None,
         left: 1,
         problem_count: problems.len() as u64,
         problems,

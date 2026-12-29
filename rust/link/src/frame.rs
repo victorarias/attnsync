@@ -227,6 +227,9 @@ pub enum Refusal {
 pub enum Status {
     /// Made by [`Status::busy`].
     Busy {
+        /// The newest state of the home of which it has everything, though it has changed
+        /// something itself since.
+        has: Option<u64>,
         left: u64,
         /// The first [`MAX_PROBLEMS`].
         problems: Vec<Problem>,
@@ -238,13 +241,22 @@ pub enum Status {
 
 impl Status {
     /// Names the first problems and counts them all.
-    pub fn busy(left: u64, problems: impl IntoIterator<Item = Problem>) -> Self {
+    pub fn busy(has: Option<u64>, left: u64, problems: impl IntoIterator<Item = Problem>) -> Self {
         let mut problems = problems.into_iter();
         let named: Vec<Problem> = problems.by_ref().take(MAX_PROBLEMS).collect();
         Self::Busy {
+            has,
             left,
             problem_count: (named.len() + problems.count()) as u64,
             problems: named,
+        }
+    }
+
+    /// The newest state of the home of which the outpost has everything.
+    pub fn has(&self) -> Option<u64> {
+        match self {
+            Self::Busy { has, .. } => *has,
+            Self::Idle { at } => Some(*at),
         }
     }
 }

@@ -280,6 +280,16 @@ fn catches_a_freeze_that_does_not_look_again() {
     caught_in::<FREEZES_LATE>(&plan_with_home_moves(), Kind::Lost);
 }
 
+#[test]
+fn catches_an_outpost_that_says_it_has_what_is_to_come() {
+    caught_in::<SAYS_IT_HAS_WHAT_IS_TO_COME>(&plan_with_home_moves(), Kind::NotConverged);
+}
+
+#[test]
+fn catches_an_outpost_that_says_it_has_what_it_only_offered() {
+    caught_in::<SAYS_IT_HAS_WHAT_IT_OFFERED>(&plan_with_home_moves(), Kind::NotConverged);
+}
+
 fn write(m: MachineId, path: &str, content: &str) -> Step {
     let act = Act::Write {
         path: path.into(),

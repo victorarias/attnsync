@@ -335,6 +335,8 @@ struct Doing {
     /// The state of the home, and the counter of the own table, for which there was
     /// nothing left to do.
     done: Option<(u64, u64)>,
+    /// See [`Status::has`].
+    has: Option<u64>,
     left: u64,
     /// The first [`MAX_PROBLEMS`]. On a full disk, each file has one.
     problems: Vec<Problem>,
@@ -356,7 +358,7 @@ impl Doing {
                 Status::Idle { at }
             }
             _ => {
-                let mut status = Status::busy(self.left, problems);
+                let mut status = Status::busy(self.has, self.left, problems);
                 if let Status::Busy { problem_count, .. } = &mut status {
                     *problem_count += self.more_problems;
                 }
@@ -448,6 +450,9 @@ struct Work<'a, D: Disk, C: Clock> {
     at: Option<u64>,
     /// The own state and the home's counter that the plan is for.
     compared: Option<(Arc<View>, u64)>,
+    /// The last state of the home that the agreed list was equal to. [`crate::ClosedFolder`] asks
+    /// the same of an outpost that is to be the next home.
+    agreed_at: Option<u64>,
     name_errors: Vec<Problem>,
     /// What the plan says and nobody has begun, the first one last.
     waiting: BTreeMap<Lane, Vec<Action>>,
@@ -492,6 +497,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             home: BTreeMap::new(),
             at: None,
             compared: None,
+            agreed_at: None,
             name_errors: Vec::new(),
             waiting: BTreeMap::new(),
             put_off: 0,
@@ -718,6 +724,9 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         // emptied, and what is in it by now is true.
         let machine = call.folder.machine();
         let plan = compare(&agreed, &mine, &home, Trust::Agreed, machine);
+        if agreed == home {
+            self.agreed_at = Some(at);
+        }
 
         self.name_errors = plan.name_errors.iter().map(name_problem).collect();
         let wanted: BTreeMap<&RelPath, &Action> =
@@ -1068,6 +1077,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             .collect();
         let doing = Doing {
             done,
+            has: self.agreed_at,
             left: left as u64,
             problems,
             more_problems: failed.count() as u64,

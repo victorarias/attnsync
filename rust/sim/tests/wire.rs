@@ -155,8 +155,12 @@ fn msg() -> impl Strategy<Value = Msg> {
     let problem = (prop::option::of(rel_path()), any::<String>())
         .prop_map(|(path, what)| Problem { path, what });
     let status = prop_oneof![
-        (any::<u64>(), prop::collection::vec(problem, 0..3))
-            .prop_map(|(left, problems)| Status::busy(left, problems)),
+        (
+            any::<Option<u64>>(),
+            any::<u64>(),
+            prop::collection::vec(problem, 0..3)
+        )
+            .prop_map(|(has, left, problems)| Status::busy(has, left, problems)),
         any::<u64>().prop_map(|at| Status::Idle { at }),
     ];
     let lists = (
@@ -361,6 +365,7 @@ fn every_frame_looks_as_it_did_in_this_version() {
             base: Kind::Folder,
         }),
         Msg::Status(Status::busy(
+            Some(7),
             4,
             [Problem {
                 path: None,
@@ -437,7 +442,7 @@ fn every_frame_looks_as_it_did_in_this_version() {
         "1200000003000105ac0200016101050002030001016f",
         "0a00000003000105ac0201016101",
         "0c00000003000105ac02020161014101",
-        "0c0000000300010600040100026e6f01",
+        "0e00000003000106000107040100026e6f01",
         "06000000030001060109",
         "2800000003000107070161abababababababababababababababababababababababababababababababab01",
         "2a000000030001080701abababababababababababababababababababababababababababababababab0378797a",
@@ -456,7 +461,7 @@ fn a_status_names_some_problems_and_counts_all() {
         path: Some(path(&format!("{n}.md"))),
         what: "cannot read the file".into(),
     };
-    let status = Status::busy(3, (0..50_000).map(problem));
+    let status = Status::busy(None, 3, (0..50_000).map(problem));
     let frame = [Frame::Folder(Port::mine(1), Msg::Status(status.clone()))];
     assert_eq!(transfer(&frame, |_| {}).0, frame);
     let Status::Busy {

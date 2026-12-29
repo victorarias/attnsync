@@ -106,6 +106,10 @@ pub const SENDS_WHAT_IS_GONE: u8 = 31;
 pub const PUTS_BACK_WHAT_IS_GONE: u8 = 32;
 /// The same, but only after it has had nothing to do for a while.
 pub const PUTS_BACK_WHAT_IS_GONE_LATE: u8 = 33;
+/// An outpost says that it has a view of the home before the files are there.
+pub const SAYS_IT_HAS_WHAT_IS_TO_COME: u8 = 34;
+/// An outpost says that it has a view with an offer in it before it knows that the home took it.
+pub const SAYS_IT_HAS_WHAT_IT_OFFERED: u8 = 35;
 
 /// How often each side says that it is there, and how long the other side
 /// waits to hear anything.
@@ -410,6 +414,8 @@ struct Session {
     heard: Heard,
     /// The view that the outpost has nothing left to do for.
     idle_at: Option<u64>,
+    /// The view of which the outpost has everything, whatever people have changed there since.
+    has: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -443,6 +449,7 @@ enum Msg {
     Hello(Option<(String, u64)>, Vec<u64>),
     Offer(u64, Change),
     Get(RelPath, Kind),
+    Has(u64),
     Idle(u64),
     Busy,
     // From both.
@@ -665,13 +672,15 @@ impl Node {
     }
 
     fn in_sync(&self, peer: MachineId) -> bool {
+        self.is_at_this_view(peer, |s| s.idle_at)
+    }
+
+    fn is_at_this_view(&self, peer: MachineId, at: impl Fn(&Session) -> Option<u64>) -> bool {
         let current = self.is_current();
         let st = self.lock();
+        let session = st.sessions.get(&peer);
         current
-            && st
-                .sessions
-                .get(&peer)
-                .is_some_and(|s| s.idle_at == Some(st.table.view) && !self.is_silent(&s.heard))
+            && session.is_some_and(|s| at(s) == Some(st.table.view) && !self.is_silent(&s.heard))
     }
 
     fn is_silent(&self, heard: &Heard) -> bool {
@@ -734,7 +743,7 @@ impl Node {
             .any(|other| other != name && fold_key(other) == fold_key(name)))
     }
 
-    /// The home ends its role once `target` is in sync.
+    /// The home ends its role once `target` has all that is here.
     async fn freeze(
         &self,
         target: MachineId,
@@ -745,7 +754,7 @@ impl Node {
         loop {
             changed.mark_unchanged();
             let work = self.work.lock().await;
-            if self.in_sync(target) {
+            if self.is_at_this_view(target, |s| s.has) {
                 let view = self.lock().table.view;
                 if self.bug == FREEZES_LATE {
                     drop(work);
@@ -880,11 +889,11 @@ impl Node {
 
     // The home's side of a connection.
 
-    fn set_idle(&self, peer: MachineId, number: u64, idle_at: Option<u64>) {
+    fn hear_of(&self, peer: MachineId, number: u64, take_in: impl FnOnce(&mut Session)) {
         if let Some(s) = self.lock().sessions.get_mut(&peer)
             && s.number == number
         {
-            s.idle_at = idle_at;
+            take_in(s);
         }
     }
 
@@ -895,6 +904,7 @@ impl Node {
             number,
             heard: heard.clone(),
             idle_at: None,
+            has: None,
         };
         {
             let mut st = self.lock();
@@ -975,12 +985,13 @@ impl Node {
                         return self.send_what_is_gone(&mut line).await;
                     }
                 }
-                Msg::Idle(view) => {
-                    self.set_idle(peer, number, Some(view));
+                Msg::Has(view) => {
+                    self.hear_of(peer, number, |s| s.has = Some(view));
                     // A freeze may wait for it.
                     self.wake();
                 }
-                Msg::Busy => self.set_idle(peer, number, None),
+                Msg::Idle(view) => self.hear_of(peer, number, |s| s.idle_at = Some(view)),
+                Msg::Busy => self.hear_of(peer, number, |s| s.idle_at = None),
                 Msg::Get(path, kind) => {
                     let files = self.lock().table.files.clone();
                     let item = files.get(&path).filter(|i| kind_of(i) == kind).cloned();
@@ -1033,7 +1044,7 @@ impl Node {
                     got_some = true;
                 }
                 // Until then it answers what came before.
-                Msg::Idle(_) | Msg::Busy if !got_some => {}
+                Msg::Has(_) | Msg::Idle(_) | Msg::Busy if !got_some => {}
                 _ => return Ok(()),
             }
         }
@@ -1070,6 +1081,7 @@ impl Node {
         let mut heard_recent = false;
         let mut was_lost = false;
         let mut said_idle = None;
+        let mut said_has = None;
         // The step under way: an offer without an answer, or a file asked for.
         let mut fetching: Option<(RelPath, Kind, Option<Kind>)> = None;
         let mut retry_at: Option<Instant> = None;
@@ -1080,6 +1092,15 @@ impl Node {
                 line.send(Msg::Busy).await?;
                 said_idle = None;
                 self.lock().is_idle = false;
+            }
+            if let Some((view, home)) = &home
+                && heard_recent
+                && said_has != Some(*view)
+                && self.has_all(home)
+            {
+                self.commit().await?;
+                line.send(Msg::Has(*view)).await?;
+                said_has = Some(*view);
             }
             let free = fetching.is_none() && self.lock().table.offers.is_empty();
             if let Some((view, home)) = &home
@@ -1225,6 +1246,16 @@ impl Node {
                 _ => return Err(invalid("not a message for an outpost")),
             }
         }
+    }
+
+    /// Whether the outpost and the home agree on all that the home has.
+    fn has_all(&self, home: &Tree) -> bool {
+        let table = &self.lock().table;
+        let mut agreed = table.agreed.clone();
+        if self.bug == SAYS_IT_HAS_WHAT_IT_OFFERED {
+            table.offers.values().for_each(|c| agree(&mut agreed, c));
+        }
+        agreed == *home || self.bug == SAYS_IT_HAS_WHAT_IS_TO_COME
     }
 
     async fn put_back_what_is_gone(&self) -> io::Result<()> {

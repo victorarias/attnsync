@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use attnsync_clock::Clock;
 use attnsync_engine::SyncState;
-use attnsync_sim::{Item, block_on};
+use attnsync_sim::{Item, Storage, StorageConfig, block_on};
 use tokio_util::sync::CancellationToken;
 
 use machines::{Machine, join, stop};
@@ -141,6 +141,111 @@ fn a_file_that_never_rests_keeps_no_other_waiting() {
             .await;
             program.cancel();
             stop([h, o]).await;
+        });
+    }
+}
+
+/// Agents on the machine that is to be the home write a log every second, and its disk is so
+/// slow that its folder never rests. The home has to give up its role all the same, because
+/// nobody can use it until then.
+#[test]
+fn a_home_freezes_while_somebody_keeps_writing_at_the_next_one() {
+    let slow = StorageConfig {
+        max_latency_us: 30_000,
+        ..StorageConfig::default()
+    };
+    for ms in (0..1_000).step_by(100) {
+        block_on(ms, async {
+            let start = |name, seed| {
+                let storage = Storage::new(&slow, seed);
+                Machine::start_on(storage, name, seed, &[("n", "h")], None)
+            };
+            let (h, o) = (start("h", 1), start("o", 2));
+            h.write("n/note", b"at the home");
+            join(&h, &o);
+            h.until_in(Duration::from_secs(600), "both are in sync", || {
+                h.is_in_sync("n", &o)
+            })
+            .await;
+            let writes = async {
+                let mut n = 0;
+                loop {
+                    n += 1;
+                    o.write("n/log", format!("line {n}").as_bytes());
+                    o.write(&format!("n/{n}"), b"a new file");
+                    o.pause(1_000).await;
+                }
+            };
+            let freezes = async {
+                h.pause(5_000 + ms).await;
+                let asked = h.clock.instant();
+                let ctx = CancellationToken::new();
+                let frozen = h.engine.freeze("n", "o", &ctx).await;
+                assert!(matches!(frozen, Some(Ok(_))), "{frozen:?}");
+                h.clock.instant() - asked
+            };
+            let took = tokio::select! {
+                never = writes => never,
+                took = freezes => took,
+                () = h.pause(10_000) => panic!("{ms}: it waits for the writes to end"),
+            };
+            println!("{ms}: {took:?}");
+            stop([h, o]).await;
+        });
+    }
+}
+
+/// The home waits to give up its role to a machine that is away, and takes nothing from anybody
+/// meanwhile. Once nobody waits any more, what people have written elsewhere goes over.
+#[test]
+fn a_home_that_could_not_freeze_takes_edits_again() {
+    for is_cancelled in [true, false] {
+        block_on(1, async {
+            let folders = [("n", "h")];
+            let h = Machine::start("h", 1, &folders);
+            let (o, p) = (
+                Machine::start("o", 2, &folders),
+                Machine::start("p", 3, &folders),
+            );
+            h.write("n/note", b"at the home");
+            join(&h, &o);
+            join(&h, &p);
+            h.until("all are in sync", || {
+                h.is_in_sync("n", &o) && h.is_in_sync("n", &p)
+            })
+            .await;
+            let limit = CancellationToken::new();
+            let meanwhile = async {
+                h.pause(100).await;
+                o.write("n/of o", b"written meanwhile");
+                p.write("n/of p", b"written meanwhile");
+                h.pause(5_000).await;
+                let there = h.storage.tree(Path::new("/n"), &[]);
+                assert!(!there.contains_key("of o") && !there.contains_key("of p"));
+                assert!(!h.is_in_sync("n", &o) && !h.is_in_sync("n", &p));
+                if is_cancelled {
+                    limit.cancel();
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                ended = h.engine.freeze("n", "away", &limit) => {
+                    assert!(is_cancelled && matches!(ended, Some(Err(_))), "{ended:?}");
+                }
+                () = meanwhile => {}
+            }
+            h.until("both edits are everywhere", || {
+                let both = |m: &Machine| {
+                    m.holds("n/of o", b"written meanwhile")
+                        && m.holds("n/of p", b"written meanwhile")
+                };
+                both(&h) && both(&o) && both(&p)
+            })
+            .await;
+            for m in [&o, &p] {
+                assert!(h.engine.status("n", m.name).unwrap().peer_errors.is_empty());
+            }
+            stop([h, o, p]).await;
         });
     }
 }

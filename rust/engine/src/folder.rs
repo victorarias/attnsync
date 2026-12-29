@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -53,7 +54,25 @@ pub struct Folder<D: Disk, C: Clock> {
     go_scratch: PathBuf,
     go_index_unread: Mutex<Option<String>>,
     events: watch::Sender<u64>,
+    /// How many callers wait in [`Self::freeze`].
+    freezes: AtomicUsize,
     deadline: Duration,
+}
+
+/// Lasts as long as a caller of [`Folder::freeze`] waits.
+struct Freezing<'a>(&'a AtomicUsize);
+
+impl<'a> Freezing<'a> {
+    fn begin(freezes: &'a AtomicUsize) -> Self {
+        freezes.fetch_add(1, Ordering::Relaxed);
+        Self(freezes)
+    }
+}
+
+impl Drop for Freezing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 enum Opened<D: Disk, C: Clock> {
@@ -110,12 +129,19 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             go_scratch,
             go_index_unread: Mutex::default(),
             events,
+            freezes: AtomicUsize::new(0),
             deadline,
         }
     }
 
     fn lock_peers(&self) -> parking_lot::MutexGuard<'_, BTreeMap<String, Peer>> {
         self.peers.lock()
+    }
+
+    /// Whether the home waits for the moment in which it can end its role. An offer that it took
+    /// meanwhile would be one more state that the next home has to agree on first.
+    pub fn is_freezing(&self) -> bool {
+        self.freezes.load(Ordering::Relaxed) > 0
     }
 
     /// Something that a status says may be different now.
@@ -315,7 +341,8 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         Ok(open)
     }
 
-    /// Ends the home's role as soon as `next` has all that is here.
+    /// Ends the home's role as soon as `next` has all that is here. What people change there
+    /// meanwhile does not hold it up: the next home has that already.
     pub async fn freeze(
         &self,
         next: &str,
@@ -325,6 +352,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         if self.spec.role != RoleSpec::Home {
             return Err(trouble("this machine is not the folder's home"));
         }
+        let _freezing = Freezing::begin(&self.freezes);
         let mut events = self.events.subscribe();
         loop {
             events.borrow_and_update();
@@ -350,7 +378,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                     let why = "an audit found that the two machines do not have the same";
                     return Err(trouble(why));
                 }
-                if state.state == SyncState::InSync {
+                if !matches!(state.state, SyncState::Away | SyncState::Opening) {
                     let frozen = self.try_freeze(open, next).await;
                     if let Some(frozen) =
                         frozen.map_err(|e| FreezeRefused::Unknown(e.to_string()))?
@@ -385,14 +413,15 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         next: &str,
     ) -> Result<Option<attnsync_store::Frozen>, FolderError> {
         let has = self.lock_peers().get(next).and_then(|peer| {
-            let Some(Status::Idle { at }) = *peer.status.borrow() else {
-                return None;
-            };
+            let at = peer.status.borrow().as_ref()?.has()?;
             Some((at, peer.hidden.clone()?))
         });
         let Some((at, hidden)) = has else {
             return Ok(None);
         };
+        if self_state(&open.folder.status().borrow(), &mut Vec::new()) != Some(at) {
+            return Ok(None);
+        }
         open.reach(at).await?;
         let view = open.view();
         if view.meta.counter != at {
@@ -472,6 +501,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
                 left,
                 problems,
                 problem_count,
+                ..
             }) => PeerSays {
                 is_settled: *problem_count > 0 && left <= problem_count,
                 problems: problems.clone(),

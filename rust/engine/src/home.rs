@@ -109,6 +109,7 @@ impl Inbox {
 
 /// One outpost's session with an open folder.
 struct Session<'a, D: Disk, C: Clock> {
+    folder: &'a Folder<D, C>,
     ignores: &'a IgnoreList,
     /// What the outpost leaves out.
     hidden: Arc<PeerIgnores>,
@@ -138,6 +139,7 @@ pub async fn serve<D: Disk, C: Clock>(
     let status = inbox.status.subscribe();
     let _shown = folder.show_peer(&conn.peer, heard, status, Some(hidden.clone()));
     let session = Session {
+        folder,
         ignores: folder.ignores(),
         hidden,
         open: &open,
@@ -345,8 +347,9 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
             Change::Delete { path, base } => (path, Some(base)),
             Change::RenameCase { from, base, .. } => (from, Some(base)),
         };
-        if view.rows.get(path).map(|row| &row.kind) != base {
-            // Before anything is sent for it.
+        if self.folder.is_freezing() || view.rows.get(path).map(|row| &row.kind) != base {
+            // Before anything is sent for it. The outpost offers it again by itself, to
+            // whoever is the home then.
             return Ok((view.meta.counter, Err(Refusal::Changed)));
         }
         let path = path.clone();

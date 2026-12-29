@@ -454,6 +454,59 @@ fn a_freeze_forgets_what_was_agreed_before() {
     assert!(out.home.contains_key("a"));
 }
 
+/// People at the next home save a file again and again while the home gives up its role. The
+/// next home has the last text, and it goes to the others from there.
+#[test]
+fn what_somebody_writes_at_the_next_home_during_a_move_stays() {
+    let plan = |max_latency_us| {
+        let disk = StorageConfig {
+            max_latency_us,
+            ..StorageConfig::default()
+        };
+        Plan {
+            disks: vec![disk; 3],
+            ..plan_with_home_moves()
+        }
+    };
+    // On the slow disks there is always an offer without an answer.
+    let cases = [2_000, 20_000]
+        .into_iter()
+        .flat_map(|us| (0..1_200).step_by(100).map(move |ms| (us, ms)));
+    for (us, ms) in cases {
+        let edits = |from: u64| {
+            let edit = move |n| [write(1, "a", &format!("edit {n}")), Step::Wait(400)];
+            (from..from + 3).flat_map(edit).collect::<Vec<_>>()
+        };
+        let script = [
+            &[write(HOME, "a", "at the home"), Step::Wait(3_000)][..],
+            &edits(0),
+            &[Step::Wait(ms), Step::Move(Turn::Begin(1))],
+            &edits(3),
+            &[
+                Step::Move(Turn::TakeOver),
+                write(1, "b", "new at the new home"),
+                Step::Wait(3_000),
+                Step::Move(Turn::Done),
+                Step::Wait(3_000),
+            ],
+        ]
+        .concat();
+        let out = play::<Real>(ms, &plan(us), &script);
+        assert!(!out.failed(), "{us} us, {ms} ms: {out}");
+        let stats = &out.stats;
+        assert_eq!(
+            (stats.takeovers, stats.conflict_copies),
+            (1, 0),
+            "{us} us, {ms} ms"
+        );
+        for (path, text) in [("a", "edit 5"), ("b", "new at the new home")] {
+            let there = &out.home[path];
+            let is_text = matches!(there, Item::File { content, .. } if content == text.as_bytes());
+            assert!(is_text, "{us} us, {ms} ms: {path} is {there:?}");
+        }
+    }
+}
+
 /// The target goes back to a backup after the home froze. It lacks an edit then, so it must
 /// not become the home. The old one goes on.
 #[test]

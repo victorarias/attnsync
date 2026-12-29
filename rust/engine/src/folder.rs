@@ -25,6 +25,7 @@ use crate::audit::digest;
 use crate::conn::Seat;
 use crate::convert::{entry_kind, nfc_path, rel_path};
 use crate::go_era::{Learned, learn};
+use crate::guarded::Guard;
 use crate::home::both_sync;
 use crate::ignores::PeerIgnores;
 use crate::moves::{Frozen, Proof};
@@ -136,10 +137,6 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
-    fn is_opening(&self) -> bool {
-        matches!(&*self.open.borrow(), Opened::NotYet)
-    }
-
     fn set_open(&self, open: Opened<D, C>) {
         self.open.send_replace(open);
         self.changed();
@@ -217,9 +214,10 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         }
     }
 
-    /// Keeps the folder open until `ctx` ends.
-    pub async fn keep_open(self: Arc<Self>, tracker: TaskTracker, ctx: CancellationToken) {
-        self.open_again_and_again(&tracker, &ctx).await;
+    /// Keeps the folder open until the engine ends.
+    pub async fn keep_open(self: Arc<Self>, tracker: TaskTracker, guard: Guard) {
+        let ctx = guard.ctx().clone();
+        guard.watch(self.open_again_and_again(&tracker, &ctx)).await;
         self.set_open(Opened::No("the engine has stopped".into()));
     }
 
@@ -255,7 +253,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     ) -> (String, Duration) {
         let open = match self.open_folder(tracker, ctx).await {
             Ok(open) => Arc::new(open),
-            Err(e) => return (e.to_string(), Duration::ZERO),
+            Err(e) => return (panics_on(e), Duration::ZERO),
         };
         let opened = self.clock.instant();
         self.set_open(Opened::Yes(open.clone()));
@@ -276,7 +274,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             if self.spec.role == RoleSpec::Home
                 && let Err(e) = open.reach(counter).await
             {
-                return e.to_string();
+                return panics_on(e);
             }
             if status.changed().await.is_err() {
                 let why = open.folder.panicked().unwrap_or("a folder's task is gone");
@@ -504,23 +502,24 @@ impl<D: Disk, C: Clock> Folder<D, C> {
         let (mut errors, mut peer_errors) = (Vec::new(), Vec::new());
         let mut audits = Vec::new();
         let mut state = SyncState::Away;
-        let open = self.opened();
-        let at = match &open {
-            Ok(open) => {
+        let open = self.open.borrow();
+        let at = match &*open {
+            Opened::Yes(open) => {
                 let status = open.folder.status();
                 let status = status.borrow();
                 audits.extend(unnoticed(&status));
                 self_state(&status, &mut errors)
             }
-            Err(_) if self.is_opening() => {
+            Opened::NotYet => {
                 state = SyncState::Opening;
                 None
             }
-            Err(why) => {
+            Opened::No(why) => {
                 errors.push(problem(None, why));
                 None
             }
         };
+        drop(open);
         if let Some(why) = &*self.trouble.lock() {
             errors.push(problem(None, why));
         }
@@ -561,6 +560,14 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             go_index_unread: unread.clone(),
             audits,
         }
+    }
+}
+
+/// Why the folder is not open. If its task panicked, this one does too.
+fn panics_on(e: FolderError) -> String {
+    match e {
+        FolderError::Panicked(why) => resume_unwind(Box::new(why)),
+        e => e.to_string(),
     }
 }
 

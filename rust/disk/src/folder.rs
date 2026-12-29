@@ -202,6 +202,8 @@ pub enum FolderError {
     OtherRole(Role),
     /// The folder stopped, now or before the call.
     Stopped(String),
+    /// Its task panicked, and this is what the panic said.
+    Panicked(String),
 }
 
 impl fmt::Display for FolderError {
@@ -211,6 +213,7 @@ impl fmt::Display for FolderError {
             FolderError::OtherFolder(e) => write!(f, "{e}"),
             FolderError::OtherRole(role) => write!(f, "the folder's table is the one of {role}"),
             FolderError::Stopped(reason) => write!(f, "the folder stopped: {reason}"),
+            FolderError::Panicked(why) => write!(f, "the folder stopped: it panicked: {why}"),
         }
     }
 }
@@ -936,13 +939,11 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         let stopped = status
             .wait_for(|s| matches!(s, FolderStatus::Stopped { .. }))
             .await;
-        FolderError::Stopped(match stopped.as_deref() {
-            Ok(FolderStatus::Stopped { reason }) => reason.clone(),
-            _ => match self.panicked() {
-                Some(why) => format!("it panicked: {why}"),
-                None => "its task ended without a reason".into(),
-            },
-        })
+        match (stopped.as_deref(), self.panicked()) {
+            (Ok(FolderStatus::Stopped { reason }), _) => FolderError::Stopped(reason.clone()),
+            (_, Some(why)) => FolderError::Panicked(why.into()),
+            _ => FolderError::Stopped("its task ended without a reason".into()),
+        }
     }
 }
 

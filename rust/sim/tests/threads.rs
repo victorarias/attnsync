@@ -109,6 +109,10 @@ struct Machine {
 impl Machine {
     /// `fill` puts files into the folder before the engine starts.
     fn new(two: &Tasks, name: &str, fill: impl FnOnce(&Path)) -> Self {
+        Self::with(FragileClock::default(), two, name, fill)
+    }
+
+    fn with(clock: FragileClock, two: &Tasks, name: &str, fill: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().expect("a folder");
         let base = fs::canonicalize(dir.path()).expect("its real path");
         let (data_dir, trash_dir, root) = (base.join("data"), base.join("trash"), base.join("f"));
@@ -135,7 +139,7 @@ impl Machine {
             role,
             go: None,
         };
-        let (disk, clock) = (RealDisk::new(), FragileClock::default());
+        let disk = RealDisk::new();
         let (tracker, ctx) = (&two.tracker, &two.ctx);
         let engine = Engine::open(&cfg, vec![folder], &disk, clock.clone(), tracker, ctx);
         Self {
@@ -191,6 +195,23 @@ impl Machine {
             event.expect("the engine runs");
         }
         fs::rename(&away, &marker).expect("a marker");
+    }
+
+    async fn says_that_it_has_stopped(&self) {
+        let mut events = self.engine.events();
+        loop {
+            let status = self.engine.status(FOLDER, self.peer).expect("the folder");
+            if status
+                .errors
+                .iter()
+                .any(|e| e.what == "the engine has stopped")
+            {
+                assert_eq!(status.state, SyncState::Away);
+                return;
+            }
+            let event = next("the folder says that it is closed", events.changed()).await;
+            event.expect("the engine is there");
+        }
     }
 
     fn is_in_sync(&self) -> bool {
@@ -378,7 +399,35 @@ async fn panics_after(looks: usize) {
     }
     // This thread is no task of the engine: nothing catches a panic here.
     outpost.clock.is_broken.store(false, Ordering::SeqCst);
-    assert!(!outpost.is_in_sync());
+    outpost.says_that_it_has_stopped().await;
     assert_eq!(home.engine.failed(), None);
     two.stop().await;
+}
+
+/// The same while the folder opens. To try again would be to panic again.
+#[test]
+fn a_panic_while_a_folder_opens_stops_the_engine() {
+    for looks in 0..12 {
+        with_threads(async move {
+            let two = Tasks::default();
+            let clock = FragileClock::default();
+            clock.breaks_after(looks);
+            let home = Machine::with(clock, &two, HOME, |root| {
+                fs::write(root.join("old.md"), "it was there").expect("a file");
+            });
+            let mut events = home.engine.events();
+            let why = loop {
+                if let Some(why) = home.engine.failed() {
+                    break why;
+                }
+                home.write("new.md", "somebody saves a file");
+                let event = next("the engine tells of its panic", events.changed()).await;
+                event.expect("the engine is there");
+            };
+            assert_eq!(why, format!("it panicked: {BROKEN}, caught: true"));
+            home.clock.is_broken.store(false, Ordering::SeqCst);
+            home.says_that_it_has_stopped().await;
+            two.stop().await;
+        });
+    }
 }

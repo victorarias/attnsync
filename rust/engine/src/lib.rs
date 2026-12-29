@@ -260,10 +260,7 @@ impl<D: Disk, C: Clock> Engine<D, C> {
             let (scratch, events) = (cfg.scratch(&id), events.clone());
             let folder = Folder::new(spec, config, scratch, disk, clock, events, TIMING.deadline);
             let folder = Arc::new(folder);
-            let keeps_open = folder
-                .clone()
-                .keep_open(tracker.clone(), guard.ctx().clone());
-            tracker.spawn(guard.clone().watch(keeps_open));
+            tracker.spawn(folder.clone().keep_open(tracker.clone(), guard.clone()));
             (id, folder)
         };
         let folders = folders.into_iter().map(open).collect();

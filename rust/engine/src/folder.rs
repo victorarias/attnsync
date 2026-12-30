@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
@@ -55,23 +54,23 @@ pub struct Folder<D: Disk, C: Clock> {
     go_index_unread: Mutex<Option<String>>,
     events: watch::Sender<u64>,
     /// How many callers wait in [`Self::freeze`].
-    freezes: AtomicUsize,
+    freezes: watch::Sender<usize>,
     deadline: Duration,
 }
 
 /// Lasts as long as a caller of [`Folder::freeze`] waits.
-struct Freezing<'a>(&'a AtomicUsize);
+struct Freezing<'a>(&'a watch::Sender<usize>);
 
 impl<'a> Freezing<'a> {
-    fn begin(freezes: &'a AtomicUsize) -> Self {
-        freezes.fetch_add(1, Ordering::Relaxed);
+    fn begin(freezes: &'a watch::Sender<usize>) -> Self {
+        freezes.send_modify(|n| *n += 1);
         Self(freezes)
     }
 }
 
 impl Drop for Freezing<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
@@ -129,7 +128,7 @@ impl<D: Disk, C: Clock> Folder<D, C> {
             go_scratch,
             go_index_unread: Mutex::default(),
             events,
-            freezes: AtomicUsize::new(0),
+            freezes: watch::Sender::new(0),
             deadline,
         }
     }
@@ -141,7 +140,14 @@ impl<D: Disk, C: Clock> Folder<D, C> {
     /// Whether the home waits for the moment in which it can end its role. An offer that it took
     /// meanwhile would be one more state that the next home has to agree on first.
     pub fn is_freezing(&self) -> bool {
-        self.freezes.load(Ordering::Relaxed) > 0
+        *self.freezes.borrow() > 0
+    }
+
+    /// Waits until a caller of [`Self::freeze`] waits here.
+    pub async fn wait_freezing(&self) {
+        let mut freezes = self.freezes.subscribe();
+        // The sender is in `self`.
+        let _ = freezes.wait_for(|&n| n > 0).await;
     }
 
     /// Something that a status says may be different now.

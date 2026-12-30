@@ -2,13 +2,30 @@
 
 mod machines;
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use attnsync_clock::Clock;
-use attnsync_engine::SyncState;
-use attnsync_sim::{Item, Storage, StorageConfig, block_on};
+use attnsync_engine::{
+    ClosedFolder, EngineConfig, FolderSpec, RESCAN_EVERY, RoleSpec, SyncState, TIMING,
+};
+use attnsync_kernel::MachineTag;
+use attnsync_link::{Ended, Frame, Heard, Link, Msg, Outbox, outbox, run as run_link};
+use attnsync_sim::{
+    Conn, Item, Life, MemDisk, Rng, SimClock, SimRead, SimWrite, Storage, StorageConfig, block_on,
+    connect,
+};
+use parking_lot::Mutex;
+use tokio::io::AsyncWrite;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use machines::{Machine, join, stop};
 
@@ -326,4 +343,647 @@ fn a_home_freezes_in_the_middle_of_a_burst_of_edits_and_deletes() {
             stop([h, o]).await;
         });
     }
+}
+
+struct SlowLink {
+    read: SimRead,
+    write: SlowWrite,
+}
+
+struct SlowWrite {
+    inner: SimWrite,
+    clock: SimClock,
+    bytes_per_sec: u64,
+    chunk: usize,
+    wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Link for SlowLink {
+    type Read = SimRead;
+    type Write = SlowWrite;
+
+    fn split(self) -> (Self::Read, Self::Write) {
+        (self.read, self.write)
+    }
+}
+
+impl AsyncWrite for SlowWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(wait) = self.wait.as_mut() {
+            if wait.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.wait = None;
+        }
+        let slice = &data[..data.len().min(self.chunk)];
+        match Pin::new(&mut self.inner).poll_write(cx, slice) {
+            Poll::Ready(Ok(n)) if n > 0 => {
+                let us = (n as u64 * 1_000_000).div_ceil(self.bytes_per_sec);
+                let clock = self.clock.clone();
+                let until = clock.instant() + Duration::from_micros(us);
+                self.wait = Some(Box::pin(async move {
+                    clock.sleep_until(until).await;
+                }));
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn join_slow(a: &Machine, b: &Machine, bytes_per_sec: u64, chunk: usize) -> Arc<Conn> {
+    let (to_b, to_a, conn) = connect(1 << 16, 1, &a.storage.life(), &b.storage.life());
+    for (machine, peer, link) in [(a, b.name, to_b), (b, a.name, to_a)] {
+        let (read, write) = link.split();
+        let slow = SlowLink {
+            read,
+            write: SlowWrite {
+                inner: write,
+                clock: machine.clock.clone(),
+                bytes_per_sec,
+                chunk,
+                wait: None,
+            },
+        };
+        let (engine, ctx) = (machine.engine.clone(), machine.ctx.clone());
+        machine.tracker.spawn(async move {
+            let ended = engine.serve(peer, slow, &ctx).await;
+            let is_stopped = ctx.is_cancelled();
+            assert!(is_stopped && !matches!(ended, Ended::Invalid(_)), "{ended}");
+        });
+    }
+    conn
+}
+
+async fn take_over(
+    storage: &Storage,
+    name: &str,
+    frozen: attnsync_engine::Frozen,
+) -> Result<(), attnsync_engine::MoveError> {
+    let cfg = EngineConfig {
+        data_dir: PathBuf::from("/data"),
+        trash_dir: PathBuf::from("/trash"),
+        machine: MachineTag::parse(name).unwrap(),
+        random: Rng::new(99).into_random(),
+    };
+    let spec = FolderSpec {
+        id: "n".into(),
+        root: PathBuf::from("/n"),
+        marker: PathBuf::from(".attn/marker"),
+        ignores: Vec::new(),
+        rescan_every: RESCAN_EVERY,
+        role: RoleSpec::Home,
+        go: None,
+    };
+    let (tracker, ctx) = (TaskTracker::new(), CancellationToken::new());
+    let disk: MemDisk = storage.disk();
+    let folder = ClosedFolder {
+        cfg: &cfg,
+        spec: &spec,
+        disk: &disk,
+        tracker: &tracker,
+        ctx: &ctx,
+    };
+    let res = folder.take_over(frozen).await;
+    tracker.close();
+    tracker.wait().await;
+    res
+}
+
+fn staged_bytes(m: &Machine) -> usize {
+    m.storage
+        .tree(Path::new("/n/.attn/stage"), &[])
+        .into_values()
+        .map(|item| match item {
+            Item::File { content, .. } => content.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The next home uploads a large file over a slow line while the home gets a new edit and then
+/// freezes. The freeze must not wait for the slow upload; the file arrives afterwards at whoever
+/// is the home, and if a freeze fails instead, the upload goes on from what already arrived.
+#[test]
+fn a_home_freezes_without_waiting_for_a_slow_upload() {
+    let big: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+    // 32 KiB/s -> 4 MiB takes ~128 s; one 128 KiB piece takes ~4 s.
+    let bytes_per_sec = 32 << 10;
+    let chunk = 4 << 10;
+
+    // 1) Freeze succeeds and the next home takes over.
+    block_on(1, async {
+        let h = Machine::start("h", 1, &[("n", "h")]);
+        let o = Machine::start("o", 2, &[("n", "h")]);
+        h.write("n/note", b"initial");
+        join_slow(&h, &o, bytes_per_sec, chunk);
+        h.until("initial sync", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h)
+        })
+        .await;
+
+        o.write("n/big", &big);
+        h.until_in(Duration::from_secs(60), "some pieces arrived", || {
+            staged_bytes(&h) >= (512 << 10)
+        })
+        .await;
+
+        // A fresh edit at the home bumps its counter while `big` is still in flight, so `o`
+        // must send a new `Has` while `big` is in `self.offers`.
+        h.write("n/fresh", b"at the home");
+        o.until_in(Duration::from_secs(60), "o fetched fresh", || {
+            o.holds("n/fresh", b"at the home")
+        })
+        .await;
+
+        let asked = h.clock.instant();
+        let ctx = CancellationToken::new();
+        let frozen = tokio::select! {
+            frozen = h.engine.freeze("n", "o", &ctx) => frozen,
+            () = h.pause(300_000) => panic!("freeze timed out (> 300 s)"),
+        };
+        let took = h.clock.instant() - asked;
+        println!("slow upload freeze took: {took:?}");
+        let frozen = frozen.expect("folder").expect("freeze succeeded");
+        assert!(
+            took < Duration::from_secs(20),
+            "freeze waited for the slow upload: took {took:?}"
+        );
+        assert!(!h.holds("n/big", &big), "freeze waited for big to finish");
+
+        let (h_storage, o_storage) = (h.storage.clone(), o.storage.clone());
+        stop([h, o]).await;
+
+        take_over(&o_storage, "o", frozen)
+            .await
+            .expect("o takes over");
+        let o = Machine::start_on(o_storage, "o", 3, &[("n", "o")], None);
+        let h = Machine::start_on(h_storage, "h", 4, &[("n", "o")], None);
+        join(&o, &h);
+        o.until_in(Duration::from_secs(120), "both hold big after move", || {
+            o.is_in_sync("n", &h)
+                && h.is_in_sync("n", &o)
+                && o.holds("n/big", &big)
+                && h.holds("n/big", &big)
+                && o.holds("n/fresh", b"at the home")
+                && h.holds("n/fresh", b"at the home")
+        })
+        .await;
+        stop([o, h]).await;
+    });
+
+    // 2) Freeze is cancelled: the upload aborted with Refusal::Changed, kept its partial, and
+    // resumes from that partial once the freeze ends.
+    block_on(2, async {
+        let h = Machine::start("h", 1, &[("n", "h")]);
+        let o = Machine::start("o", 2, &[("n", "h")]);
+        h.write("n/note", b"initial");
+        let conn = join_slow(&h, &o, bytes_per_sec, chunk);
+        h.until("initial sync", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h)
+        })
+        .await;
+
+        o.write("n/big", &big);
+        h.until_in(Duration::from_secs(120), "half arrived", || {
+            staged_bytes(&h) >= (2 << 20)
+        })
+        .await;
+
+        let cancel = CancellationToken::new();
+        let meanwhile = async {
+            // Wait long enough (120 s) that an unaborted upload would finish the remaining 2 MiB
+            // (~64 s at 32 KiB/s), proving `home.rs` stopped fetching when freeze began.
+            h.pause(120_000).await;
+            assert!(!h.holds("n/big", &big));
+            cancel.cancel();
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            res = h.engine.freeze("n", "away", &cancel) => {
+                assert!(matches!(res, Some(Err(_))), "{res:?}");
+            }
+            () = meanwhile => {}
+        }
+
+        h.until_in(Duration::from_secs(180), "big arrives after cancel", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h) && h.holds("n/big", &big)
+        })
+        .await;
+        // Without keeping the partial, 2 MiB + 4 MiB = 6 MiB+ would have crossed the link.
+        let sent = conn.sent();
+        println!("slow upload resume total bytes sent: {sent}");
+        assert!(
+            sent < 5_500_000,
+            "upload restarted instead of resuming partial: sent {sent} bytes"
+        );
+        stop([h, o]).await;
+    });
+}
+
+#[derive(Default)]
+struct GateState {
+    paused: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Default)]
+struct Gate(Arc<Mutex<GateState>>);
+
+impl Gate {
+    fn pause(&self) {
+        self.0.lock().paused = true;
+    }
+
+    fn resume(&self) {
+        let mut st = self.0.lock();
+        st.paused = false;
+        if let Some(w) = st.waker.take() {
+            w.wake();
+        }
+    }
+}
+
+struct GateLink {
+    read: SimRead,
+    write: GateWrite,
+}
+
+struct GateWrite {
+    inner: SimWrite,
+    gate: Gate,
+}
+
+impl Link for GateLink {
+    type Read = SimRead;
+    type Write = GateWrite;
+
+    fn split(self) -> (Self::Read, Self::Write) {
+        (self.read, self.write)
+    }
+}
+
+impl AsyncWrite for GateWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut st = self.gate.0.lock();
+        if st.paused {
+            st.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        drop(st);
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Default)]
+struct RelayState {
+    arm_answer: bool,
+    saw_x_change: bool,
+    last_at: Option<u64>,
+    held_answer: Option<(u64, u64)>,
+    hold_rest: bool,
+    held: VecDeque<Frame>,
+    to_o: Option<Outbox>,
+}
+
+/// An offer is accepted at counter N and deleted locally at counter N+1 before the home sends
+/// counter N, so `At(N+1)` (without the file) goes on the wire ahead of `Answer(op, N, Ok)`.
+/// If the outpost says `Has(N+1)` before hearing that answer, the home freezes without the file,
+/// the answer then puts the file into the outpost's agreed list, and `take_over` fails with
+/// `NotTheSame`.
+#[test]
+fn a_home_freezes_cleanly_when_an_accepted_offer_is_deleted_in_one_step() {
+    block_on(1, async {
+        let h = Machine::start("h", 1, &[("n", "h")]);
+        let o = Machine::start("o", 2, &[("n", "h")]);
+        let relay_life = Arc::new(Life::default());
+        let (h_link, relay_h, _) = connect(1 << 16, 1, &h.storage.life(), &relay_life);
+        let (relay_o, o_link, _) = connect(1 << 16, 2, &relay_life, &o.storage.life());
+        let gate = Gate::default();
+        let (h_read, h_write) = h_link.split();
+        let gated_h = GateLink {
+            read: h_read,
+            write: GateWrite {
+                inner: h_write,
+                gate: gate.clone(),
+            },
+        };
+
+        let (to_h_out, to_h_outgoing) = outbox();
+        let (to_o_out, to_o_outgoing) = outbox();
+        let relay_st = Arc::new(Mutex::new(RelayState {
+            to_o: Some(to_o_out.clone()),
+            ..RelayState::default()
+        }));
+        let answer_seen = Arc::new(Notify::new());
+        let (h_tx, mut h_rx) = tokio::sync::mpsc::unbounded_channel::<Frame>();
+        let (o_tx, mut o_rx) = tokio::sync::mpsc::unbounded_channel::<Frame>();
+
+        // Run both engines.
+        {
+            let (engine, ctx) = (h.engine.clone(), h.ctx.clone());
+            h.tracker.spawn(async move {
+                let ended = engine.serve("o", gated_h, &ctx).await;
+                assert!(
+                    ctx.is_cancelled() && !matches!(ended, Ended::Invalid(_)),
+                    "{ended}"
+                );
+            });
+        }
+        {
+            let (engine, ctx) = (o.engine.clone(), o.ctx.clone());
+            o.tracker.spawn(async move {
+                let ended = engine.serve("h", o_link, &ctx).await;
+                assert!(
+                    ctx.is_cancelled() && !matches!(ended, Ended::Invalid(_)),
+                    "{ended}"
+                );
+            });
+        }
+
+        // Relay tasks on h.tracker so stop([h, o]) ends them cleanly.
+        {
+            let (clock, ctx) = (h.clock.clone(), h.ctx.clone());
+            h.tracker.spawn(async move {
+                let heard = Heard::now(&clock);
+                let _ = run_link(
+                    relay_h,
+                    &clock,
+                    TIMING,
+                    heard,
+                    to_h_outgoing,
+                    |frame| {
+                        let _ = h_tx.send(frame);
+                        Ok(())
+                    },
+                    &ctx,
+                )
+                .await;
+            });
+        }
+        {
+            let (clock, ctx) = (o.clock.clone(), o.ctx.clone());
+            o.tracker.spawn(async move {
+                let heard = Heard::now(&clock);
+                let _ = run_link(
+                    relay_o,
+                    &clock,
+                    TIMING,
+                    heard,
+                    to_o_outgoing,
+                    |frame| {
+                        let _ = o_tx.send(frame);
+                        Ok(())
+                    },
+                    &ctx,
+                )
+                .await;
+            });
+        }
+        // Forward o -> h unconditionally.
+        {
+            let ctx = h.ctx.clone();
+            h.tracker.spawn(async move {
+                loop {
+                    let frame = tokio::select! {
+                        () = ctx.cancelled() => return,
+                        f = o_rx.recv() => match f {
+                            Some(f) => f,
+                            None => return,
+                        },
+                    };
+                    if to_h_out.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        // Forward h -> o, intercepting the target `Answer` once armed.
+        {
+            let (ctx, st, notify) = (h.ctx.clone(), relay_st.clone(), answer_seen.clone());
+            h.tracker.spawn(async move {
+                loop {
+                    let frame = tokio::select! {
+                        () = ctx.cancelled() => return,
+                        f = h_rx.recv() => match f {
+                            Some(f) => f,
+                            None => return,
+                        },
+                    };
+                    let forward = {
+                        let mut st = st.lock();
+                        if st.arm_answer {
+                            match &frame {
+                                Frame::Folder(_, Msg::Changes { put, gone }) => {
+                                    if put.iter().any(|e| e.path.as_str() == "x")
+                                        || gone.iter().any(|p| p.as_str() == "x")
+                                    {
+                                        st.saw_x_change = true;
+                                    }
+                                }
+                                Frame::Folder(_, Msg::At { counter }) => {
+                                    st.last_at = Some(*counter);
+                                }
+                                Frame::Folder(
+                                    _,
+                                    Msg::Answer {
+                                        counter,
+                                        result: Ok(()),
+                                        ..
+                                    },
+                                ) if !st.hold_rest => {
+                                    let at = st.last_at.expect("At came before Answer");
+                                    st.held_answer = Some((*counter, at));
+                                    st.hold_rest = true;
+                                    st.held.push_back(frame.clone());
+                                    notify.notify_one();
+                                }
+                                _ => {}
+                            }
+                            if st.hold_rest {
+                                let hold = matches!(
+                                    &frame,
+                                    Frame::Folder(_, Msg::Answer { .. }) | Frame::Closed(_, _)
+                                );
+                                if hold {
+                                    if st.held.back() != Some(&frame) {
+                                        st.held.push_back(frame.clone());
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    if forward && to_o_out.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+
+        h.write("n/note", b"initial");
+        h.until("initial sync", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h)
+        })
+        .await;
+
+        // Pause h -> o writes and push two distinct home scans into `say_what_is_there`:
+        // the first fills `link::run::send` (`Changes`) and `Outbox::frames` (`At`), so the
+        // second blocks `say_what_is_there` inside `conn.send` before `x` is ever accepted.
+        gate.pause();
+        h.write("n/pad1", b"");
+        h.pause(200).await;
+        h.write("n/pad2", b"");
+        h.pause(200).await;
+        h.write("n/pad3", b"");
+        h.pause(200).await;
+
+        // Outpost offers empty file `x` (needs zero `Msg::Get` frames from h).
+        o.write("n/x", b"");
+        h.until("home accepted x", || h.holds("n/x", b"")).await;
+
+        // Delete `x` at the home before `say_what_is_there` can send the accept state.
+        h.storage.user_remove(Path::new("/n/x")).unwrap();
+        h.pause(500).await;
+
+        // Arm interception of `Answer` and unpause `h -> o`.
+        relay_st.lock().arm_answer = true;
+        gate.resume();
+
+        answer_seen.notified().await;
+        let (ans_counter, at_counter, saw_x) = {
+            let st = relay_st.lock();
+            let (ans, at) = st.held_answer.expect("answer held");
+            (ans, at, st.saw_x_change)
+        };
+        assert!(
+            at_counter > ans_counter && !saw_x,
+            "expected At({at_counter}) > Answer({ans_counter}) with x coalesced away (saw_x={saw_x})"
+        );
+
+        let ctx = CancellationToken::new();
+        let frozen = {
+            let freeze_fut = h.engine.freeze("n", "o", &ctx);
+            tokio::pin!(freeze_fut);
+            tokio::select! {
+                res = &mut freeze_fut => {
+                    // On unfixed code, freeze finishes before `Answer` reaches `o`. Deliver `Answer`
+                    // followed right away by `Closed`, as on a real link once the frozen home closes
+                    // the folder: `o` settles `Answer` into `agreed` and then closes before it can
+                    // compare again.
+                    let answer = relay_st.lock().held.pop_front().expect("held answer");
+                    let out = relay_st.lock().to_o.clone().unwrap();
+                    out.send(answer).await.unwrap();
+                    o.pause(1).await;
+                    let rest: Vec<Frame> = {
+                        let mut st = relay_st.lock();
+                        st.hold_rest = false;
+                        st.held.drain(..).collect()
+                    };
+                    for f in rest {
+                        let _ = out.send(f).await;
+                    }
+                    o.pause(50).await;
+                    res
+                }
+                () = h.pause(500) => {
+                    // With the fix, `o` waits for `Answer` before sending `Has`. Release `Answer` now.
+                    let (out, rest): (Outbox, Vec<Frame>) = {
+                        let mut st = relay_st.lock();
+                        st.hold_rest = false;
+                        (st.to_o.clone().unwrap(), st.held.drain(..).collect())
+                    };
+                    for f in rest {
+                        let _ = out.send(f).await;
+                    }
+                    tokio::select! {
+                        res = &mut freeze_fut => res,
+                        () = h.pause(10_000) => panic!("freeze timed out after releasing Answer"),
+                    }
+                }
+            }
+        };
+        let frozen = frozen.expect("folder").expect("freeze succeeded");
+        let o_storage = o.storage.clone();
+        stop([h, o]).await;
+
+        take_over(&o_storage, "o", frozen)
+            .await
+            .expect("o takes over after coalesced accept+delete");
+    });
+}
+
+/// Thousands of files wait to be offered at the next home while the home makes a fresh edit and
+/// freezes. Offers sent after the home's newest state cannot change what it freezes at, so the
+/// freeze finishes right away instead of draining the backlog.
+#[test]
+fn a_home_freezes_with_thousands_of_offers_waiting() {
+    block_on(1, async {
+        let h = Machine::start("h", 1, &[("n", "h")]);
+        let o = Machine::start("o", 2, &[("n", "h")]);
+        h.write("n/note", b"initial");
+        join_slow(&h, &o, 100 << 10, 4 << 10);
+        h.until_in(Duration::from_secs(60), "initial sync", || {
+            h.is_in_sync("n", &o) && o.is_in_sync("n", &h)
+        })
+        .await;
+
+        o.storage.user_mkdir(Path::new("/n/many")).unwrap();
+        for i in 0..5_000 {
+            o.write(
+                &format!("n/many/f{i:04}.md"),
+                format!("file {i}").as_bytes(),
+            );
+        }
+        h.until_in(Duration::from_secs(60), "home taking first offers", || {
+            h.storage.tree(Path::new("/n/many"), &[]).len() >= 10
+        })
+        .await;
+        h.write("n/fresh", b"at home");
+        h.pause(50).await;
+
+        let asked = h.clock.instant();
+        let ctx = CancellationToken::new();
+        let frozen = tokio::select! {
+            frozen = h.engine.freeze("n", "o", &ctx) => frozen,
+            () = h.pause(20_000) => panic!("freeze waited for 5,000 waiting offers (> 20 s)"),
+        };
+        let took = h.clock.instant() - asked;
+        assert!(matches!(frozen, Some(Ok(_))), "{frozen:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "freeze took too long with 5,000 waiting offers: {took:?}"
+        );
+        stop([h, o]).await;
+    });
 }

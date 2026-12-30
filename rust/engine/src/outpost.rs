@@ -468,7 +468,8 @@ struct Work<'a, D: Disk, C: Clock> {
     under_way: BTreeMap<u64, UnderWay>,
     /// Each path that one of them is about.
     busy: BTreeMap<RelPath, u64>,
-    offers: BTreeMap<OpId, u64>,
+    /// Offers without an answer: the action id and the home counter already seen when sent.
+    offers: BTreeMap<OpId, (u64, u64)>,
     last_id: u64,
     failed: BTreeMap<RelPath, Failed>,
     /// What the home asked and nobody has answered.
@@ -600,7 +601,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         let (mut accepted, mut refused) = (Vec::new(), Vec::new());
         let mut counter = 0;
         for answer in news.answers {
-            let Some(id) = self.offers.remove(&answer.op) else {
+            let Some((id, _)) = self.offers.remove(&answer.op) else {
                 return Err(End::Broken("an answer to no offer".into()));
             };
             counter = counter.max(answer.counter);
@@ -742,7 +743,13 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         // emptied, and what is in it by now is true.
         let machine = call.folder.machine();
         let plan = compare(&agreed, &mine, &home, Trust::Agreed, machine);
-        if agreed == home {
+        // An offer sent before `At(at)` may have been accepted and deleted in one step, so its
+        // answer can still arrive after `At(at)` and change the agreed list — which breaks
+        // `take_over` (`has_all` in `moves.rs`) if the home froze at `at` before that answer.
+        // Offers sent at `at` can only be accepted at a later counter, so they cannot change
+        // `agreed` for a freeze at `at` and do not need to drain when thousands of files wait.
+        let before_at = self.offers.values().any(|&(_, sent_at)| sent_at < at);
+        if agreed == home && !before_at {
             self.agreed_at = Some(at);
         }
 
@@ -1041,6 +1048,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
             return Ok(());
         }
         let call = self.call;
+        let sent_at = self.at.expect("the home has said what it has");
         let mut noted = Vec::new();
         let mut msgs = Vec::new();
         for (id, change) in offers {
@@ -1050,7 +1058,7 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
                 op_id,
                 change: noted_as(&change).map_err(End::Broken)?,
             });
-            self.offers.insert(OpId(op_id), id);
+            self.offers.insert(OpId(op_id), (id, sent_at));
             msgs.push(Msg::Offer {
                 op: OpId(op_id),
                 change,

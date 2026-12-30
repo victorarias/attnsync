@@ -21,7 +21,7 @@ pub struct Machine<C: Clock = SimClock> {
     pub clock: C,
     pub engine: Engine<MemDisk, C>,
     pub tracker: TaskTracker,
-    ctx: CancellationToken,
+    pub ctx: CancellationToken,
 }
 
 impl Machine<SimClock> {

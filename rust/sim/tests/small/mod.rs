@@ -1002,6 +1002,7 @@ impl Node {
                     if self.lock().table.role != Role::Home {
                         return Ok(());
                     }
+                    let before_view = self.lock().table.view;
                     self.lock().applying = self.bug != CLAIMS_WHILE_IT_WRITES;
                     let taken = self.apply(&change).await?;
                     if taken {
@@ -1014,6 +1015,13 @@ impl Node {
                         }
                     }
                     self.refresh().await?;
+                    if taken && self.lock().table.view == before_view {
+                        // A local edit undid the accepted offer before the scan; advance the
+                        // view so a Has from before the offer no longer matches.
+                        self.lock().table.view += 1;
+                        self.commit().await?;
+                        self.wake();
+                    }
                     self.lock().applying = false;
                     drop(work);
                     sent = self.send_view(&mut line, sent).await?;
@@ -1254,8 +1262,9 @@ impl Node {
         let mut agreed = table.agreed.clone();
         if self.bug == SAYS_IT_HAS_WHAT_IT_OFFERED {
             table.offers.values().for_each(|c| agree(&mut agreed, c));
+            return agreed == *home;
         }
-        agreed == *home || self.bug == SAYS_IT_HAS_WHAT_IS_TO_COME
+        (agreed == *home && table.offers.is_empty()) || self.bug == SAYS_IT_HAS_WHAT_IS_TO_COME
     }
 
     async fn put_back_what_is_gone(&self) -> io::Result<()> {

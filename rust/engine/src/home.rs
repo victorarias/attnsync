@@ -425,13 +425,17 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
                     *peer != self.conn.peer || *path != new.path || is_same
                 });
                 meta.original = original.as_ref().map(nfc).transpose()?;
-                let content = match content_of(self.conn, self.port, self.open, &new).await {
-                    Ok(content) => content,
-                    Err(NotFetched::Gone) => return Err(End::Gone),
-                    Err(NotFetched::NotThere | NotFetched::Wrong(_)) => {
-                        return Ok(Err(Refusal::SourceGone));
-                    }
-                    Err(NotFetched::Folder(e)) => return Ok(Err(refusal(e)?)),
+                let content = tokio::select! {
+                    biased;
+                    () = self.folder.wait_freezing() => return Ok(Err(Refusal::Changed)),
+                    fetched = content_of(self.conn, self.port, self.open, &new) => match fetched {
+                        Ok(content) => content,
+                        Err(NotFetched::Gone) => return Err(End::Gone),
+                        Err(NotFetched::NotThere | NotFetched::Wrong(_)) => {
+                            return Ok(Err(Refusal::SourceGone));
+                        }
+                        Err(NotFetched::Folder(e)) => return Ok(Err(refusal(e)?)),
+                    },
                 };
                 if self.folder.is_freezing() {
                     return Ok(Err(Refusal::Changed));

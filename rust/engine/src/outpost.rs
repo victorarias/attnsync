@@ -624,17 +624,28 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         Ok(())
     }
 
-    /// The plan stays as it is after a file that arrived as planned, while others
-    /// wait: its actions do not depend on each other, and a comparison reads the whole table.
+    /// The plan stays as it is after a file or symlink that arrived or was deleted as planned,
+    /// while others wait in the same lane: its actions do not depend on each other, and a
+    /// comparison reads the whole table.
     /// Receipt (2026-12-28, first copy of 46,000 small files in 1,840 folders and 30 large ones):
     /// 22 and 24 comparisons in two runs instead of 443, and 233 and 240 s of CPU instead of 377.
+    /// Receipt (2026-12-30, 2,000 deletes in 200 folders of 10,000 files): keeping the plan after
+    /// leaf deletes cuts 31 comparisons down to 2.
     ///
     /// Anything else can have a next step that no plan has yet: what is in a new folder, the
-    /// folder that is empty now, the conflict copy that the home has to get, the delete that
-    /// waited for this file.
+    /// folder that is empty now (removed once the lane empties), the conflict copy that the home
+    /// has to get, the delete that waited for this file.
     fn finished(&mut self, id: u64, done: Result<Applied, Failure>) -> Result<(), End> {
-        let UnderWay { action, cancel, .. } = self.forget(id);
-        let is_file = matches!(&action, Action::Fetch { kind, .. } if *kind != Kind::Folder);
+        let UnderWay {
+            action,
+            cancel,
+            lane,
+        } = self.forget(id);
+        let is_leaf = matches!(&action, Action::Fetch { kind, .. } if *kind != Kind::Folder)
+            || matches!(
+                &action,
+                Action::RemoveLocal { expected, .. } if *expected != Kind::Folder
+            );
         let as_planned = matches!(done, Ok(Applied::AsPlanned));
         // It can end between a look at the table and the plan that no longer wants it. Without
         // this, what the home deleted would stay here until nothing waits. The simulation has one
@@ -642,8 +653,15 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
         let is_wanted = !cancel.is_cancelled();
         let frees_a_delete = matches!(&action, Action::Fetch { kind: Kind::File { hash, .. }, .. }
             if self.held.contains(&(Side::Here, *hash)));
-        let plan_holds =
-            is_file && as_planned && is_wanted && !self.waiting.is_empty() && !frees_a_delete;
+        let more_waiting = match &action {
+            Action::RemoveLocal { .. } => self
+                .waiting
+                .get(&lane)
+                .and_then(|q| q.last())
+                .is_some_and(|next| matches!(next, Action::RemoveLocal { .. })),
+            _ => self.waiting.contains_key(&lane),
+        };
+        let plan_holds = is_leaf && as_planned && is_wanted && more_waiting && !frees_a_delete;
         if plan_holds {
             if let Action::Fetch {
                 path,

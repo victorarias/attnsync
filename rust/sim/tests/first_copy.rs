@@ -490,3 +490,146 @@ fn a_delete_does_not_wait_for_a_file_that_has_no_room() {
         stop([home, outpost]).await;
     });
 }
+
+/// Deleting many files does not re-compare after each one, and still handles:
+/// - a file deleted and a folder with its name created in the same burst;
+/// - the last file of a folder deleted and the empty folder deleted after it;
+/// - a person saving a file again while the burst is running.
+#[test]
+fn many_deletes_keep_the_plan_and_handle_follow_ups() {
+    let delete_burst = |files: usize| {
+        block_on(1, async move {
+            let [home, outpost] = machines();
+            for i in 0..files {
+                if i % 20 == 0 {
+                    let folder = format!("/n/d{}", i / 20);
+                    home.storage.user_mkdir(Path::new(&folder)).unwrap();
+                }
+                let note = format!("n/d{}/{i}.md", i / 20);
+                home.write(&note, format!("note {i}").as_bytes());
+            }
+            home.pause(1_000).await;
+            join(&home, &outpost);
+            in_sync(&home, &outpost).await;
+
+            let before = ALLOCATED.get();
+            for i in 0..files {
+                let note = format!("/n/d{}/{i}.md", i / 20);
+                home.storage.user_remove(Path::new(&note)).unwrap();
+            }
+            // Wait past MASS_DELETE_DELAY (20 s) so `in_sync` observes the delete burst.
+            home.pause(21_000).await;
+            in_sync(&home, &outpost).await;
+            let spent = ALLOCATED.get() - before;
+            for f in 0..files / 20 {
+                assert_eq!(entries(&outpost, &format!("/n/d{f}")), 0);
+            }
+            stop([home, outpost]).await;
+            spent
+        })
+    };
+    let [few, more, many] = [400, 800, 1_600].map(delete_burst);
+    let (among_few, among_many) = ((more - few) / 400, (many - more) / 800);
+    println!("{among_few} allocations per delete up to 800, {among_many} up to 1,600");
+    assert!(
+        among_many as f64 <= 1.15 * among_few as f64,
+        "deletes re-compare per file: {among_few} up to 800 vs {among_many} up to 1,600"
+    );
+
+    // 1. A file deleted and replaced by a folder with its name (+ child) in the same burst,
+    //    a folder whose last files are deleted and replaced by a file, and a folder whose
+    //    last files and the folder itself are deleted.
+    block_on(2, async {
+        let [home, outpost] = machines();
+        home.storage.user_mkdir(Path::new("/n/gone")).unwrap();
+        for i in 0..200 {
+            home.write(&format!("n/gone/{i}.md"), format!("old {i}").as_bytes());
+        }
+        home.write("n/swap", b"was a file");
+        home.storage
+            .user_mkdir(Path::new("/n/dir_to_file"))
+            .unwrap();
+        home.write("n/dir_to_file/only.md", b"in folder");
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+
+        for i in 0..200 {
+            home.storage
+                .user_remove(Path::new(&format!("/n/gone/{i}.md")))
+                .unwrap();
+        }
+        home.storage.user_remove_dir(Path::new("/n/gone")).unwrap();
+        home.storage.user_remove(Path::new("/n/swap")).unwrap();
+        home.storage.user_mkdir(Path::new("/n/swap")).unwrap();
+        home.write("n/swap/inside.md", b"now a folder");
+        home.storage
+            .user_remove(Path::new("/n/dir_to_file/only.md"))
+            .unwrap();
+        home.storage
+            .user_remove_dir(Path::new("/n/dir_to_file"))
+            .unwrap();
+        home.write("n/dir_to_file", b"now a file");
+
+        home.until_in(Duration::from_secs(120), "burst converged", || {
+            !has(&outpost, "gone")
+                && outpost.holds("n/swap/inside.md", b"now a folder")
+                && outpost.holds("n/dir_to_file", b"now a file")
+                && home.is_in_sync("n", &outpost)
+                && outpost.is_in_sync("n", &home)
+        })
+        .await;
+        assert!(
+            !outpost
+                .storage
+                .tree(Path::new("/n"), &[".attn"])
+                .contains_key("gone")
+        );
+        stop([home, outpost]).await;
+    });
+
+    // 2. A person at the outpost saves a file again while a burst of deletes is running
+    //    (both a file not yet deleted and one already deleted in the same burst).
+    block_on(3, async {
+        let [home, outpost] = machines();
+        home.storage.user_mkdir(Path::new("/n/many")).unwrap();
+        for i in 0..250 {
+            home.write(&format!("n/many/{i:03}.md"), format!("v0 {i}").as_bytes());
+        }
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+
+        for i in 0..250 {
+            home.storage
+                .user_remove(Path::new(&format!("/n/many/{i:03}.md")))
+                .unwrap();
+        }
+        // Wait until the outpost has started deleting files from the burst.
+        home.until_in(Duration::from_secs(60), "outpost started deleting", || {
+            entries(&outpost, "/n/many") < 240 && entries(&outpost, "/n/many") > 50
+        })
+        .await;
+        let tree = outpost.storage.tree(Path::new("/n/many"), &[]);
+        let gone_name = (0..250)
+            .map(|i| format!("{i:03}.md"))
+            .find(|name| !tree.contains_key(name))
+            .expect("some file already deleted");
+        let still_name = (0..250)
+            .map(|i| format!("{i:03}.md"))
+            .find(|name| tree.contains_key(name))
+            .expect("some file still present");
+        outpost.write(&format!("n/many/{gone_name}"), b"saved after delete");
+        outpost.write(&format!("n/many/{still_name}"), b"saved before delete");
+
+        home.until_in(Duration::from_secs(120), "both saves synced back", || {
+            entries(&outpost, "/n/many") == 2
+                && home.holds(&format!("n/many/{gone_name}"), b"saved after delete")
+                && home.holds(&format!("n/many/{still_name}"), b"saved before delete")
+                && home.is_in_sync("n", &outpost)
+                && outpost.is_in_sync("n", &home)
+        })
+        .await;
+        assert!(outpost.holds(&format!("n/many/{gone_name}"), b"saved after delete"));
+        assert!(outpost.holds(&format!("n/many/{still_name}"), b"saved before delete"));
+        stop([home, outpost]).await;
+    });
+}

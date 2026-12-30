@@ -249,3 +249,81 @@ fn a_home_that_could_not_freeze_takes_edits_again() {
         });
     }
 }
+
+/// A home freezes cleanly in the middle of a burst of edits or deletes coming from the next
+/// home, without waiting for the whole burst to finish.
+#[test]
+fn a_home_freezes_in_the_middle_of_a_burst_of_edits_and_deletes() {
+    let slow = StorageConfig {
+        max_latency_us: 15_000,
+        ..StorageConfig::default()
+    };
+    for is_delete in [false, true] {
+        block_on(10 + u64::from(is_delete), async {
+            let start = |name, seed| {
+                let storage = Storage::new(&slow, seed);
+                Machine::start_on(storage, name, seed, &[("n", "h")], None)
+            };
+            let (h, o) = (start("h", 1), start("o", 2));
+            h.storage.user_mkdir(Path::new("/n/d")).unwrap();
+            for i in 0..200 {
+                h.write(&format!("n/d/{i:03}.md"), format!("v0 {i}").as_bytes());
+            }
+            join(&h, &o);
+            h.until_in(Duration::from_secs(600), "in sync before burst", || {
+                h.is_in_sync("n", &o) && o.is_in_sync("n", &h)
+            })
+            .await;
+
+            if is_delete {
+                for i in 0..200 {
+                    o.storage
+                        .user_remove(Path::new(&format!("/n/d/{i:03}.md")))
+                        .unwrap();
+                }
+                // Wait past MASS_DELETE_DELAY until the home starts deleting.
+                h.until_in(Duration::from_secs(60), "home applying deletes", || {
+                    h.storage.tree(Path::new("/n/d"), &[]).len() < 190
+                })
+                .await;
+            } else {
+                for i in 0..200 {
+                    o.write(&format!("n/d/{i:03}.md"), format!("v1 {i}").as_bytes());
+                }
+                // Wait until the home starts applying edits from the outpost.
+                h.until_in(Duration::from_secs(60), "home applying edits", || {
+                    h.storage
+                        .tree(Path::new("/n/d"), &[])
+                        .values()
+                        .filter(|item| matches!(item, attnsync_sim::Item::File { content, .. } if content.starts_with(b"v1 ")))
+                        .count()
+                        >= 16
+                })
+                .await;
+            }
+
+            let ctx = CancellationToken::new();
+            // Up to OFFERS (64) changes were already in flight before freeze started; on a
+            // 15 ms simulated disk those finish in ~10 s, well before the 200-file burst.
+            let frozen = tokio::select! {
+                frozen = h.engine.freeze("n", "o", &ctx) => frozen,
+                () = h.pause(30_000) => panic!("freeze waited for the whole burst (delete={is_delete})"),
+            };
+            assert!(matches!(frozen, Some(Ok(_))), "{frozen:?}");
+            let applied = if is_delete {
+                200 - h.storage.tree(Path::new("/n/d"), &[]).len()
+            } else {
+                h.storage
+                    .tree(Path::new("/n/d"), &[])
+                    .values()
+                    .filter(|item| matches!(item, attnsync_sim::Item::File { content, .. } if content.starts_with(b"v1 ")))
+                    .count()
+            };
+            assert!(
+                applied < 100,
+                "freeze waited for too much of the burst: {applied}/200"
+            );
+            stop([h, o]).await;
+        });
+    }
+}

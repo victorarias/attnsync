@@ -13,6 +13,7 @@
 //!   `sync` run while the entry is still in stage, BEFORE `rename_noreplace`,
 //!   so a crash can never leave an old mtime in trash.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,27 @@ pub fn fallback_trash_dir(root: &Path) -> PathBuf {
     root.join(".attn").join("trash")
 }
 
+/// Per-group cache of trash ancestor directories already checked and synced
+/// within one batch. Dropped when the batch ends so it needs no invalidation
+/// across prunes, external deletes, or crashes.
+#[derive(Default)]
+pub(crate) struct TrashGroup {
+    /// Trash root or ancestor directories already verified/created and parent-synced
+    /// in this group.
+    verified: BTreeSet<PathBuf>,
+    /// Ensured `(trash_root, parent_rel)` -> `dst_parent`, with every ancestor
+    /// verified and parent-synced after the child was observed to exist.
+    ensured: BTreeMap<(PathBuf, Option<NfcPath>), PathBuf>,
+    /// Whether an earlier rename left the source directory without a `sync_dir` yet.
+    has_renames: bool,
+}
+
+impl TrashGroup {
+    pub(crate) fn mark_source_synced(&mut self) {
+        self.has_renames = false;
+    }
+}
+
 /// Moves `src_abs` into `trash_dir/<rel_path>` by atomic `rename_noreplace`.
 /// Stamps `mtime = now` and syncs BEFORE renaming; falls back to `fallback_dir`
 /// if `trash_dir` cannot take the entry.
@@ -67,14 +89,17 @@ pub async fn move_to_trash<D: Disk>(
     fallback_dir: Option<&Path>,
     now: SystemTime,
 ) -> Result<PathBuf, io::Error> {
-    stamp_mtime_durable(disk, src_abs, now).await?;
-    let dst = match rename_into_trash(disk, src_abs, rel_path, trash_dir, now).await {
-        Ok(dst) => dst,
-        Err(e) => match fallback_dir.filter(|fb| *fb != trash_dir) {
-            Some(fb) => rename_into_trash(disk, src_abs, rel_path, fb, now).await?,
-            None => return Err(e),
-        },
-    };
+    let mut group = TrashGroup::default();
+    let dst = move_to_trash_deferred(
+        disk,
+        src_abs,
+        rel_path,
+        trash_dir,
+        fallback_dir,
+        now,
+        &mut group,
+    )
+    .await?;
     // A failed sync is the caller's error and never a reason to fall back: the
     // entry has left `src_abs`.
     // The source first: see the module docs of `settle`.
@@ -82,6 +107,90 @@ pub async fn move_to_trash<D: Disk>(
         disk.sync_dir(dir).await?;
     }
     Ok(dst)
+}
+
+/// Pre-creates and syncs trash ancestor directories for every path in `paths`
+/// BEFORE any files in the group are renamed into trash:
+/// - Pass 1 creates/verifies every ancestor directory across the whole group.
+/// - Pass 2 syncs each unique parent directory once (shallowest-first) AFTER
+///   all Pass 1 observations, so a sibling directory created concurrently in
+///   the same shared trash root is durable before any rename into it.
+pub(crate) async fn prepare_trash_dirs_in_group<D: Disk>(
+    disk: &D,
+    paths: &[&NfcPath],
+    trash_dir: &Path,
+    now: SystemTime,
+    group: &mut TrashGroup,
+) {
+    let mut seen = group.verified.clone();
+    let mut dirs_to_sync = BTreeSet::new();
+    let mut pending = Vec::new();
+    for rel_path in paths {
+        let key = (trash_dir.to_path_buf(), rel_path.parent());
+        if group.ensured.contains_key(&key) {
+            continue;
+        }
+        if let Ok(dst_parent) = ensure_trash_ancestors_unsynced(
+            disk,
+            trash_dir,
+            rel_path,
+            now,
+            &mut seen,
+            &mut dirs_to_sync,
+        )
+        .await
+        {
+            pending.push((key, dst_parent));
+        }
+    }
+    let mut failed = BTreeSet::new();
+    for dir in dirs_to_sync {
+        let res = if Some(dir.as_path()) == trash_dir.parent() {
+            sync_trash_root_parent(disk, trash_dir).await
+        } else {
+            disk.sync_dir(&dir).await
+        };
+        if res.is_err() {
+            failed.insert(dir);
+        }
+    }
+    let has_failed_ancestor = |p: &Path| p.ancestors().skip(1).any(|a| failed.contains(a));
+    for dir in seen {
+        if !has_failed_ancestor(&dir) {
+            group.verified.insert(dir);
+        }
+    }
+    for (key, dst_parent) in pending {
+        if !has_failed_ancestor(&dst_parent) {
+            group.ensured.insert(key, dst_parent);
+        }
+    }
+}
+
+/// Like [`move_to_trash`], but shares ancestor checks/syncs across `group` and
+/// leaves the post-rename `sync_dir` of `src_abs.parent()` and `dst.parent()`
+/// to the caller so a group syncs each directory once (source first).
+///
+/// If a fallback or re-ensure needs to sync trash ancestors after earlier items
+/// have already been renamed out of `src_abs.parent()`, syncs `src_abs.parent()`
+/// first so no destination sync overtakes the source directory.
+pub(crate) async fn move_to_trash_deferred<D: Disk>(
+    disk: &D,
+    src_abs: &Path,
+    rel_path: &NfcPath,
+    trash_dir: &Path,
+    fallback_dir: Option<&Path>,
+    now: SystemTime,
+    group: &mut TrashGroup,
+) -> Result<PathBuf, io::Error> {
+    stamp_mtime_durable(disk, src_abs, now).await?;
+    match rename_into_trash_in_group(disk, src_abs, rel_path, trash_dir, now, group).await {
+        Ok(dst) => Ok(dst),
+        Err(e) => match fallback_dir.filter(|fb| *fb != trash_dir) {
+            Some(fb) => rename_into_trash_in_group(disk, src_abs, rel_path, fb, now, group).await,
+            None => Err(e),
+        },
+    }
 }
 
 /// Prunes expired entries from both `trash_dir` and `<root>/.attn/trash`.
@@ -155,16 +264,78 @@ async fn stamp_mtime_durable<D: Disk>(
     Ok(())
 }
 
-/// Makes the parents in `trash_dir` and renames the entry to a free name there.
-/// An error means the entry is still at `src_abs`.
-async fn rename_into_trash<D: Disk>(
+/// Makes the parents in `trash_dir` (reusing those already synced in `group`)
+/// and renames the entry to a free name there. An error means the entry is
+/// still at `src_abs`.
+async fn rename_into_trash_in_group<D: Disk>(
     disk: &D,
     src_abs: &Path,
     rel_path: &NfcPath,
     trash_dir: &Path,
     now: SystemTime,
+    group: &mut TrashGroup,
 ) -> Result<PathBuf, io::Error> {
-    let dst_parent = ensure_trash_ancestors(disk, trash_dir, rel_path, now).await?;
+    let key = (trash_dir.to_path_buf(), rel_path.parent());
+    if let Some(dst_parent) = group.ensured.get(&key).cloned() {
+        match rename_disambig(disk, src_abs, &dst_parent, rel_path, now).await {
+            Ok(dst) => {
+                group.has_renames = true;
+                return Ok(dst);
+            }
+            Err(_) => {
+                // Something removed or restricted a cached ancestor mid-group;
+                // sync the source dir first if earlier renames are pending, then
+                // drop this trash root's cache and re-ensure cleanly once.
+                if group.has_renames
+                    && let Some(src_dir) = src_abs.parent()
+                {
+                    disk.sync_dir(src_dir).await?;
+                    group.has_renames = false;
+                }
+                group.ensured.retain(|(root, _), _| root != trash_dir);
+                group.verified.retain(|p| !p.starts_with(trash_dir));
+            }
+        }
+    } else if group.has_renames
+        && let Some(src_dir) = src_abs.parent()
+    {
+        // About to sync trash ancestors (e.g. for fallback trash) while earlier
+        // renames left `src_dir`: sync source first so no dest sync overtakes it.
+        disk.sync_dir(src_dir).await?;
+        group.has_renames = false;
+    }
+    let mut seen = group.verified.clone();
+    let mut dirs_to_sync = BTreeSet::new();
+    let dst_parent = ensure_trash_ancestors_unsynced(
+        disk,
+        trash_dir,
+        rel_path,
+        now,
+        &mut seen,
+        &mut dirs_to_sync,
+    )
+    .await?;
+    for dir in dirs_to_sync {
+        if Some(dir.as_path()) == trash_dir.parent() {
+            sync_trash_root_parent(disk, trash_dir).await?;
+        } else {
+            disk.sync_dir(&dir).await?;
+        }
+    }
+    group.verified = seen;
+    group.ensured.insert(key, dst_parent.clone());
+    let dst = rename_disambig(disk, src_abs, &dst_parent, rel_path, now).await?;
+    group.has_renames = true;
+    Ok(dst)
+}
+
+async fn rename_disambig<D: Disk>(
+    disk: &D,
+    src_abs: &Path,
+    dst_parent: &Path,
+    rel_path: &NfcPath,
+    now: SystemTime,
+) -> Result<PathBuf, io::Error> {
     let leaf = rel_path.file_name();
     let unix_secs = unix_secs_for_suffix(now);
     for attempt in 0..MAX_DISAMBIG_ATTEMPTS {
@@ -265,33 +436,46 @@ async fn remove_child_with_lift<D: Disk>(
     Ok(false)
 }
 
-async fn ensure_trash_ancestors<D: Disk>(
+async fn ensure_trash_ancestors_unsynced<D: Disk>(
     disk: &D,
     trash_dir: &Path,
     rel_path: &NfcPath,
     now: SystemTime,
+    verified: &mut BTreeSet<PathBuf>,
+    dirs_to_sync: &mut BTreeSet<PathBuf>,
 ) -> Result<PathBuf, io::Error> {
-    match disk.lstat(trash_dir).await {
-        Ok(m) if m.file_type == FileType::Dir => {
-            if !m.owner_writable {
-                disk.set_writable(trash_dir, true).await?;
-                disk.sync_dir(trash_dir).await?;
+    if !verified.contains(trash_dir) {
+        let root_parent = trash_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        match disk.lstat(trash_dir).await {
+            Ok(m) if m.file_type == FileType::Dir => {
+                if !m.owner_writable {
+                    disk.set_writable(trash_dir, true).await?;
+                    disk.sync_dir(trash_dir).await?;
+                }
+                if let Some(p) = root_parent {
+                    dirs_to_sync.insert(p);
+                }
             }
-            sync_trash_root_parent(disk, trash_dir).await?;
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("trash path {} is not a directory", trash_dir.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                disk.make_dir(trash_dir).await?;
+                // What is in it may come from a folder that nobody else could read.
+                disk.set_mode(trash_dir, 0o700).await?;
+                if let Some(p) = root_parent {
+                    dirs_to_sync.insert(p);
+                }
+            }
+            Err(e) => return Err(e),
         }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("trash path {} is not a directory", trash_dir.display()),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            disk.make_dir(trash_dir).await?;
-            // What is in it may come from a folder that nobody else could read.
-            disk.set_mode(trash_dir, 0o700).await?;
-            sync_trash_root_parent(disk, trash_dir).await?;
-        }
-        Err(e) => return Err(e),
+        verified.insert(trash_dir.to_path_buf());
     }
 
     let Some(parent_rel) = rel_path.parent() else {
@@ -302,14 +486,20 @@ async fn ensure_trash_ancestors<D: Disk>(
     for seg in parent_rel.as_str().split('/') {
         let parent = cur.clone();
         cur.push(seg);
+        if verified.contains(&cur) {
+            continue;
+        }
         match disk.make_dir(&cur).await {
-            Ok(()) => disk.sync_dir(&parent).await?,
+            Ok(()) => {
+                dirs_to_sync.insert(parent);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let m = disk.lstat(&cur).await?;
                 if m.file_type == FileType::Dir {
-                    // Sync `&parent` even on `AlreadyExists` so a warm-SIGKILL
-                    // between `make_dir` and `sync_dir` cannot lose `cur`.
-                    disk.sync_dir(&parent).await?;
+                    // Always queue `&parent` to be synced after all `make_dir` calls in
+                    // this pass, so a sibling dir created by a prior crash or another
+                    // folder sharing `trash_dir` is durable before any rename into it.
+                    dirs_to_sync.insert(parent);
                     if !m.owner_writable {
                         disk.set_writable(&cur, true).await?;
                         disk.sync_dir(&cur).await?;
@@ -317,11 +507,12 @@ async fn ensure_trash_ancestors<D: Disk>(
                 } else {
                     move_blocking_ancestor_aside(disk, &parent, &cur, seg, unix_secs).await?;
                     disk.make_dir(&cur).await?;
-                    disk.sync_dir(&parent).await?;
+                    dirs_to_sync.insert(parent);
                 }
             }
             Err(e) => return Err(e),
         }
+        verified.insert(cur.clone());
     }
     Ok(cur)
 }

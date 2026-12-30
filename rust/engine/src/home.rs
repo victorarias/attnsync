@@ -373,6 +373,7 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
             return Ok((counter, Ok(())));
         }
         let counter = match refused {
+            Refusal::Changed if self.folder.is_freezing() => view.meta.counter,
             Refusal::Changed | Refusal::NameTaken { .. } => {
                 let path = nfc_path(&path).map_err(End::Broken)?;
                 self.open.folder.wait_scan_of(path).await?.counter
@@ -432,6 +433,9 @@ impl<'a, D: Disk, C: Clock> Session<'a, D, C> {
                     }
                     Err(NotFetched::Folder(e)) => return Ok(Err(refusal(e)?)),
                 };
+                if self.folder.is_freezing() {
+                    return Ok(Err(Refusal::Changed));
+                }
                 match base {
                     Some(base) => {
                         folder

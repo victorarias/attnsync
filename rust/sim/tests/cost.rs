@@ -157,6 +157,61 @@ fn a_received_file_costs_few_syncs() {
     });
 }
 
+/// How often the outpost syncs its disk for each edit and delete, alone and in a burst.
+/// Alone: an edit costs about 11 (9 disk + 2 table) and a delete about 9 (7 + 2).
+/// Grouped (MAX_TOGETHER = 16, per-group trash ancestor cache, folder-sorted): an edit in
+/// 25 folders costs about 2.8 syncs+table-writes, and a delete about 1.8.
+#[test]
+fn edited_and_deleted_files_cost_few_syncs() {
+    block_on(1, async {
+        let home = Machine::start("home", 1, &FOLDERS);
+        let outpost = Machine::start("outpost", 2, &FOLDERS);
+        for f in 0..25 {
+            home.storage
+                .user_mkdir(Path::new(&format!("/n/d{f:02}")))
+                .unwrap();
+        }
+        for i in 0..300 {
+            home.write(
+                &format!("n/d{:02}/{i}.md", i % 25),
+                format!("v0 {i}").as_bytes(),
+            );
+        }
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+
+        let before = outpost.storage.syncs();
+        for i in 0..300 {
+            home.write(
+                &format!("n/d{:02}/{i}.md", i % 25),
+                format!("v1 {i}").as_bytes(),
+            );
+        }
+        home.pause(1_000).await;
+        in_sync(&home, &outpost).await;
+        let per_edit = (outpost.storage.syncs() - before) as f64 / 300.0;
+        println!("{per_edit:.2} syncs+table-writes per grouped edit (300 in 25 folders)");
+        assert!(per_edit <= 3.2, "{per_edit:.2} syncs per grouped edit");
+
+        let before = outpost.storage.syncs();
+        for i in 0..300 {
+            home.storage
+                .user_remove(Path::new(&format!("/n/d{:02}/{i}.md", i % 25)))
+                .unwrap();
+        }
+        home.pause(21_000).await;
+        in_sync(&home, &outpost).await;
+        let per_delete = (outpost.storage.syncs() - before) as f64 / 300.0;
+        println!("{per_delete:.2} syncs+table-writes per grouped delete (300 in 25 folders)");
+        assert!(
+            per_delete <= 2.2,
+            "{per_delete:.2} syncs per grouped delete"
+        );
+
+        stop([home, outpost]).await;
+    });
+}
+
 /// A program writes a large file for three seconds, as a copy or a download does. The home
 /// reads it once to know what it is and once to send it, and not after each write. Without
 /// the wait for its end it read 8 times the size instead of 2, and a save took up to 1.05 s

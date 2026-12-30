@@ -690,3 +690,258 @@ async fn kill_9_at_every_crash_point_leaves_the_old_or_the_new() {
         );
     }
 }
+
+const KILLED_GROUP: &str = "ATTNSYNC_KILLED_GROUP_ENGINE";
+
+/// Group crash cases: `(kind, point, kill_on_call_number)`.
+const KILLS_GROUP: &[(&str, CrashPoint, usize)] = &[
+    ("replaces", CrashPoint::BeforeSwap, 2),
+    ("replaces", CrashPoint::AfterSwapBeforeDispose, 2),
+    ("replaces_folder", CrashPoint::AfterSwapBeforeSwapBack, 1),
+    ("replaces_folder", CrashPoint::BeforeSwapBack, 1),
+    ("deletes", CrashPoint::BeforeDeleteRename, 2),
+    ("deletes", CrashPoint::AfterDeleteRenameBeforeDispose, 2),
+    ("mixed", CrashPoint::AfterCreateRenameBeforeComplete, 2),
+    ("mixed", CrashPoint::AfterSwapBeforeDispose, 2),
+    ("mixed", CrashPoint::AfterDeleteRenameBeforeDispose, 2),
+];
+
+struct StopAtCall {
+    point: CrashPoint,
+    left: std::sync::atomic::AtomicUsize,
+    folder_target: Option<PathBuf>,
+    folder_made: std::sync::atomic::AtomicBool,
+}
+
+impl SwapHook for StopAtCall {
+    fn on_point(&self, point: CrashPoint) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if point == CrashPoint::BeforeSwap
+            && let Some(target) = &self.folder_target
+            && !self
+                .folder_made
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            std::fs::remove_file(target).unwrap();
+            std::fs::create_dir(target).unwrap();
+            std::fs::write(target.join("child.md"), b"CHILD").unwrap();
+        }
+        if point != self.point {
+            return Box::pin(async {});
+        }
+        if self.left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) != 1 {
+            return Box::pin(async {});
+        }
+        let mut out = std::io::stdout();
+        writeln!(out, "\n{REACHED}").unwrap();
+        out.flush().unwrap();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn killed_group_engine() {
+    let Ok(arg) = std::env::var(KILLED_GROUP) else {
+        return;
+    };
+    let (index, base) = arg.split_once(' ').unwrap();
+    let (change, point, call) = KILLS_GROUP[index.parse::<usize>().unwrap()];
+    let m = Machine::at(Path::new(base));
+    let hook = StopAtCall {
+        point,
+        left: std::sync::atomic::AtomicUsize::new(call),
+        folder_target: (change == "replaces_folder").then(|| m.root.join("d/b.md")),
+        folder_made: std::sync::atomic::AtomicBool::new(false),
+    };
+    let folder = m.open(Some(Arc::new(hook))).await.unwrap();
+    let meta = ApplyMeta::default();
+    match change {
+        "replaces" | "replaces_folder" => {
+            let _ = tokio::join!(
+                folder.apply_replace(
+                    path("a.md"),
+                    file_kind(b"OLD:a"),
+                    bytes(b"NEW:a"),
+                    meta.clone()
+                ),
+                folder.apply_replace(
+                    path("d/b.md"),
+                    file_kind(b"OLD:b"),
+                    bytes(b"NEW:b"),
+                    meta.clone()
+                ),
+                folder.apply_replace(
+                    path("d/c.md"),
+                    file_kind(b"OLD:c"),
+                    bytes(b"NEW:c"),
+                    meta.clone()
+                ),
+                folder.apply_replace(path("e.md"), file_kind(b"OLD:e"), bytes(b"NEW:e"), meta),
+            );
+        }
+        "deletes" => {
+            let _ = tokio::join!(
+                folder.apply_delete(path("a.md"), file_kind(b"OLD:a"), meta.clone()),
+                folder.apply_delete(path("d/b.md"), file_kind(b"OLD:b"), meta.clone()),
+                folder.apply_delete(path("d/c.md"), file_kind(b"OLD:c"), meta.clone()),
+                folder.apply_delete(path("e.md"), file_kind(b"OLD:e"), meta),
+            );
+        }
+        "mixed" => {
+            let _ = tokio::join!(
+                folder.apply_create(path("n1.md"), bytes(b"NEW:n1"), meta.clone()),
+                folder.apply_create(path("d/n2.md"), bytes(b"NEW:n2"), meta.clone()),
+                folder.apply_replace(
+                    path("a.md"),
+                    file_kind(b"OLD:a"),
+                    bytes(b"NEW:a"),
+                    meta.clone()
+                ),
+                folder.apply_replace(
+                    path("d/b.md"),
+                    file_kind(b"OLD:b"),
+                    bytes(b"NEW:b"),
+                    meta.clone()
+                ),
+                folder.apply_delete(path("d/c.md"), file_kind(b"OLD:c"), meta.clone()),
+                folder.apply_delete(path("e.md"), file_kind(b"OLD:e"), meta),
+            );
+        }
+        other => panic!("unknown group kill case: {other}"),
+    }
+    panic!("{change} never reached {point:?} (#{call})");
+}
+
+/// `kill -9` on real disks at each crash point inside groups of replaces, deletes, and a mixed
+/// queue leaves every path at the old or new content, preserves modes, and recovers cleanly.
+#[tokio::test]
+async fn kill_9_in_a_group_at_every_crash_point_leaves_the_old_or_the_new() {
+    for (index, (change, point, call)) in KILLS_GROUP.iter().enumerate() {
+        let tmp = TempDir::new().unwrap();
+        let m = Machine::create(tmp.path());
+        std::fs::create_dir_all(m.root.join("d")).unwrap();
+        for (rel, body) in [
+            ("a.md", b"OLD:a".as_slice()),
+            ("d/b.md", b"OLD:b"),
+            ("d/c.md", b"OLD:c"),
+            ("e.md", b"OLD:e"),
+        ] {
+            std::fs::write(m.root.join(rel), body).unwrap();
+            set_mode(&m.root.join(rel), 0o640);
+        }
+
+        let mut engine = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "killed_group_engine", "--nocapture"])
+            .env(KILLED_GROUP, format!("{index} {}", m.base.display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reached = BufReader::new(engine.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == REACHED);
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        assert!(reached, "{change} did not reach {point:?} (#{call})");
+
+        let case = format!("{change} killed at {point:?} (#{call})");
+        let check_tree = |tree: &BTreeMap<String, EntryKind>, phase: &str| {
+            let check_replace = |rel: &str, old: &[u8], new: &[u8]| {
+                let got = tree.get(rel);
+                assert!(
+                    got == Some(&file_kind(old)) || got == Some(&file_kind(new)),
+                    "{case} ({phase}): {rel} is {got:?}"
+                );
+            };
+            let check_delete = |rel: &str, old: &[u8]| {
+                let got = tree.get(rel);
+                assert!(
+                    got.is_none() || got == Some(&file_kind(old)),
+                    "{case} ({phase}): {rel} is {got:?}"
+                );
+            };
+            match *change {
+                "replaces" => {
+                    check_replace("a.md", b"OLD:a", b"NEW:a");
+                    check_replace("d/b.md", b"OLD:b", b"NEW:b");
+                    check_replace("d/c.md", b"OLD:c", b"NEW:c");
+                    check_replace("e.md", b"OLD:e", b"NEW:e");
+                }
+                "replaces_folder" => {
+                    check_replace("a.md", b"OLD:a", b"NEW:a");
+                    assert!(
+                        tree.get("d/b.md") == Some(&EntryKind::Folder)
+                            || tree.get("d/b.md") == Some(&file_kind(b"NEW:b")),
+                        "{case} ({phase}): d/b.md is {:?}",
+                        tree.get("d/b.md")
+                    );
+                    check_replace("d/c.md", b"OLD:c", b"NEW:c");
+                    check_replace("e.md", b"OLD:e", b"NEW:e");
+                }
+                "deletes" => {
+                    check_delete("a.md", b"OLD:a");
+                    check_delete("d/b.md", b"OLD:b");
+                    check_delete("d/c.md", b"OLD:c");
+                    check_delete("e.md", b"OLD:e");
+                }
+                "mixed" => {
+                    assert!(
+                        tree.get("n1.md").is_none()
+                            || tree.get("n1.md") == Some(&file_kind(b"NEW:n1")),
+                        "{case} ({phase}): n1.md is {:?}",
+                        tree.get("n1.md")
+                    );
+                    assert!(
+                        tree.get("d/n2.md").is_none()
+                            || tree.get("d/n2.md") == Some(&file_kind(b"NEW:n2")),
+                        "{case} ({phase}): d/n2.md is {:?}",
+                        tree.get("d/n2.md")
+                    );
+                    check_replace("a.md", b"OLD:a", b"NEW:a");
+                    check_replace("d/b.md", b"OLD:b", b"NEW:b");
+                    check_delete("d/c.md", b"OLD:c");
+                    check_delete("e.md", b"OLD:e");
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let at_death = m.tree();
+        check_tree(&at_death, "at death");
+
+        let folder = m.open(None).await.unwrap();
+        assert_eq!(table(&folder).await, m.tree(), "{case}");
+        let stage = std::fs::read_dir(m.root.join(".attn/stage")).unwrap();
+        assert_eq!(stage.count(), 0, "{case}: the stage is not empty");
+        folder.close().await.unwrap();
+
+        let after = m.tree();
+        check_tree(&after, "recovered");
+        if *change == "replaces_folder" {
+            assert_eq!(
+                after.get("d/b.md/child.md"),
+                Some(&file_kind(b"CHILD")),
+                "{case}: user folder child lost"
+            );
+        } else {
+            for body in [b"OLD:a".as_slice(), b"OLD:b", b"OLD:c", b"OLD:e"] {
+                assert!(
+                    m.holds("folder", body) || m.holds("trash", body),
+                    "{case}: old content {body:?} lost"
+                );
+            }
+        }
+        for rel in ["a.md", "d/b.md", "d/c.md", "e.md"] {
+            if matches!(after.get(rel), Some(EntryKind::File { .. })) {
+                assert_eq!(
+                    mode(&m.root.join(rel)),
+                    0o640,
+                    "{case}: {rel} lost its mode"
+                );
+            }
+        }
+        println!(
+            "{case}: at death {:?}, recovered {:?}",
+            at_death.keys(),
+            after.keys()
+        );
+    }
+}

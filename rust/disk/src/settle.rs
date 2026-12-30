@@ -37,7 +37,10 @@ use crate::entry::{
 };
 use crate::scan::conflict_fields;
 use crate::swap::{CrashPoint, SwapContext, SwapError, SwapOutcome};
-use crate::trash::{fallback_trash_dir, move_to_trash};
+use crate::trash::{
+    TrashGroup, fallback_trash_dir, move_to_trash, move_to_trash_deferred,
+    prepare_trash_dirs_in_group,
+};
 use crate::{Disk, FileType, is_special_file_error};
 
 /// Receipt: the Notebook has ~35,000 files; the same tripwire as
@@ -137,6 +140,18 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     ) -> Result<Settled, SwapError> {
         let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
         let staged = classify_entry(self.disk, &stage_abs).await?;
+        self.settle_replace_classified(intent, change, parent_usable, staged)
+            .await
+    }
+
+    pub(crate) async fn settle_replace_classified(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+        staged: EntryState,
+    ) -> Result<Settled, SwapError> {
+        let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
         if let EntryState::Dir { inode } = staged
             && !self
                 .staged_folder_is_ours(intent, &change, &stage_abs, inode)
@@ -192,9 +207,22 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         change: Change,
         parent_usable: bool,
     ) -> Result<Settled, SwapError> {
+        let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+        let staged = classify_entry(self.disk, &stage_abs).await?;
+        self.settle_delete_classified(intent, change, parent_usable, staged)
+            .await
+    }
+
+    pub(crate) async fn settle_delete_classified(
+        &self,
+        intent: &Intent,
+        change: Change,
+        parent_usable: bool,
+        staged: EntryState,
+    ) -> Result<Settled, SwapError> {
         let target_abs = join_rel_to_root(self.ctx.root, &intent.path);
         let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
-        let kind = match classify_entry(self.disk, &stage_abs).await? {
+        let kind = match staged {
             EntryState::Absent => {
                 let target_exists = parent_usable && self.exists(&target_abs).await?;
                 if parent_usable && !target_exists && !matches!(change, Change::NotMade(_)) {
@@ -405,22 +433,21 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         Ok(Some((completion, row)))
     }
 
+    pub(crate) fn delete_completion(&self, intent: &Intent) -> IntentCompletion {
+        IntentCompletion {
+            path_upserts: Vec::new(),
+            path_deletes: vec![intent.path.clone()],
+            agreed_upserts: Vec::new(),
+            agreed_deletes: match intent.agreed_stamp {
+                Some(_) => vec![intent.path.clone()],
+                None => Vec::new(),
+            },
+            accepted_keep_last: self.ctx.accepted_keep_last,
+        }
+    }
+
     async fn finish_delete(&self, intent: &Intent) -> Result<Settled, SwapError> {
-        let counter = self
-            .commit(
-                intent,
-                IntentCompletion {
-                    path_upserts: Vec::new(),
-                    path_deletes: vec![intent.path.clone()],
-                    agreed_upserts: Vec::new(),
-                    agreed_deletes: match intent.agreed_stamp {
-                        Some(_) => vec![intent.path.clone()],
-                        None => Vec::new(),
-                    },
-                    accepted_keep_last: self.ctx.accepted_keep_last,
-                },
-            )
-            .await?;
+        let counter = self.commit(intent, self.delete_completion(intent)).await?;
         Ok(Settled {
             completed: true,
             outcome: SwapOutcome::Applied { counter, row: None },
@@ -793,27 +820,40 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         if has_left {
             self.sync_folder(self.ctx.stage_dir).await?;
         }
+        let mut synced_parents = BTreeMap::new();
         let mut usable = Vec::new();
         for (_, path) in &staged {
             let parent_abs = parent_of_target(self.ctx.root, path);
-            usable.push(self.sync_folder(&parent_abs).await?);
+            let ok = if let Some(&ok) = synced_parents.get(&parent_abs) {
+                ok
+            } else {
+                let ok = self.sync_folder(&parent_abs).await?;
+                synced_parents.insert(parent_abs, ok);
+                ok
+            };
+            usable.push(ok);
         }
         self.sync_folder(self.ctx.stage_dir).await?;
-        let mut left = BTreeMap::new();
+        let mut left: BTreeMap<(u64, u64), Vec<PathBuf>> = BTreeMap::new();
         for ((stage_abs, path), parent_usable) in staged.into_iter().zip(usable) {
             let target_abs = join_rel_to_root(self.ctx.root, path);
             if parent_usable && self.drop_stage_name(&stage_abs, &target_abs).await? {
                 continue;
             }
             match self.disk.lstat(&stage_abs).await {
-                Ok(meta) => drop(left.insert((meta.device, meta.inode), stage_abs)),
+                Ok(meta) => left
+                    .entry((meta.device, meta.inode))
+                    .or_default()
+                    .push(stage_abs),
                 Err(e) if is_passed_over(&e) => {}
                 Err(e) => return Err(SwapError::Io(e)),
             }
         }
         if !left.is_empty() {
             for (id, other_abs) in self.other_names(&left).await? {
-                self.drop_stage_name(&left[&id], &other_abs).await?;
+                for stage_abs in &left[&id] {
+                    self.drop_stage_name(stage_abs, &other_abs).await?;
+                }
             }
         }
         Ok(())
@@ -827,9 +867,9 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
     /// Receipt: 1.7 to 2.7 s for 39,000 files in 1,560 folders on btrfs. It is one walk for
     /// all files of a batch, after an engine died in it, and the scan that follows reads all
     /// of the folder anyway.
-    async fn other_names(
+    async fn other_names<V>(
         &self,
-        staged: &BTreeMap<(u64, u64), PathBuf>,
+        staged: &BTreeMap<(u64, u64), V>,
     ) -> Result<BTreeMap<(u64, u64), PathBuf>, SwapError> {
         // The stage and the folder's own trash. By its number, because a disk that does not
         // tell case apart can spell it in another way.
@@ -875,6 +915,37 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             self.ctx.trash_dir,
             Some(&fallback_trash_dir(self.ctx.root)),
             self.clock.now(),
+        )
+        .await?)
+    }
+
+    pub(crate) async fn prepare_trash_dirs(&self, paths: &[&NfcPath], group: &mut TrashGroup) {
+        // Best effort: if `trash_dir` cannot be prepared, `trash_deferred` will
+        // fall back to `<root>/.attn/trash` or return the error per file.
+        prepare_trash_dirs_in_group(
+            self.disk,
+            paths,
+            self.ctx.trash_dir,
+            self.clock.now(),
+            group,
+        )
+        .await;
+    }
+
+    pub(crate) async fn trash_deferred(
+        &self,
+        src_abs: &Path,
+        rel: &NfcPath,
+        group: &mut TrashGroup,
+    ) -> Result<PathBuf, SwapError> {
+        Ok(move_to_trash_deferred(
+            self.disk,
+            src_abs,
+            rel,
+            self.ctx.trash_dir,
+            Some(&fallback_trash_dir(self.ctx.root)),
+            self.clock.now(),
+            group,
         )
         .await?)
     }

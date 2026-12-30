@@ -2,9 +2,9 @@
 //!
 //! A single task owns the table, the watcher and every change to the folder.
 //! Callers hand it jobs and it runs them one at a time, or together if they are
-//! new files, so a scan and an apply never overlap, and a caller that gives up
-//! does not leave a disk change running beside the next one. Only staging runs
-//! outside the task.
+//! leaf writes of the same kind (creates, replaces or deletes), so a scan and an
+//! apply never overlap, and a caller that gives up does not leave a disk change
+//! running beside the next one. Only staging runs outside the task.
 //!
 //! The task scans when the watcher reports a change, after every apply, and
 //! once an hour. It hears of a change also while it does something else
@@ -42,9 +42,9 @@ use crate::scan::{is_in_scope, scope_key};
 use crate::{
     ApplyMeta, Disk, DiskFile, FileType, FollowDir, FsBehavior, IgnoreList, NameError, NewFile,
     RACY_WINDOW, ScanError, ScanOptions, ScanReport, StageAllocator, StageWriter, StagedContent,
-    SwapContext, SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent,
-    apply_conflict_copy, apply_create, apply_create_dir, apply_creates, apply_delete,
-    apply_delete_dir, apply_rename_case, apply_replace, check_folder_health, fallback_trash_dir,
+    SwapContext, SwapError, SwapHook, SwapOutcome, TrashConfig, Watch, WatchEvent, WriteItem,
+    apply_conflict_copy, apply_create, apply_create_dir, apply_delete, apply_delete_dir,
+    apply_rename_case, apply_replace, apply_writes, check_folder_health, fallback_trash_dir,
     prune_folder_trash, recover_intents, scan_full, scan_scoped, settle_pending,
 };
 
@@ -86,21 +86,33 @@ const MASS_DELETE_DELAY: Duration = Duration::from_secs(20);
 /// each write, as a small one is.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
-/// How many new files go to their paths together. A save of a person waits until they are
-/// there, and none of them has its row before that.
+/// How many leaf writes of the same kind (creates, replaces, or deletes) go to their paths
+/// together. A save of a person or a home freeze waits until they are through, and none of
+/// them has its row recorded before that.
 ///
-/// So this also says how many files a crash can leave without their row. If a person changes
-/// one before the next start, recovery knows it by its number. But if they save over it by
-/// rename, delete it or move it, recovery says that it never came: the save can become a
-/// conflict copy, and what was deleted or moved comes to its old path again. The simulation
-/// excuses that for `NOTED` (200 ms, `handling.rs`), so a green run is no proof that it does
-/// not happen.
+/// So this also says how many files a crash can leave without their updated row:
+/// - **New files and edits (replaces):** if a person edits or chmods a file in place before
+///   the next start, recovery knows it by its inode number and treats the change as an edit on
+///   top of what arrived. If they save over it by rename, delete it, or move it before the next
+///   start, recovery says that it never came: a save by rename can become a conflict copy, and
+///   what was deleted or moved comes back at its old path (a moved copy stays at its new path).
+/// - **Deletes:** if a person saves a new file at a deleted path before the next start and the
+///   old file is still in stage, recovery trashes the old file and finishes the delete so the
+///   next scan picks up the new file cleanly; if the old file was already trashed, recovery
+///   clears the intent (`TargetChanged`) and keeps the new file, which re-offers to the home.
+///
+/// Nothing of a person's is lost in any case. The simulation excuses that for `NOTED` (200 ms,
+/// `handling.rs`), so a green run is no proof that it does not happen.
 ///
 /// Receipt (2026-12-28, btrfs, a first copy of 46,000 small files, beside another program that
 /// syncs all the time): 99 of 100 batches took 44 ms at most, and a save was at the other
 /// machine after 1.7 s at most. With 32 it waited as long, for 5% less CPU. The longest batch
 /// took 190 to 1,300 ms in nearly every run, whatever the size, when the disk did not answer.
 /// With one file at a time it was 430 and 690 ms.
+/// Receipt (2026-12-30, btrfs, 300 replaces in 25 folders and 2,000 deletes in 200 folders,
+/// alone and beside a 1 MiB fsync writer): B=16 sits at the knee (23 to 35 ms median batch,
+/// 26 to 88 ms p99; replaces 2.27/6.13 s -> 0.42/0.46 s, deletes 8.31/13.97 s -> 1.89/4.57 s);
+/// B=32 saves 0.12 syncs/file while doubling median wait to 27 to 52 ms (p99 up to 781 ms).
 const MAX_TOGETHER: usize = 16;
 
 /// Accepted changes remembered for each outpost, so that one whose answer got
@@ -322,8 +334,8 @@ type Call<D, C> = Box<dyn for<'a> FnOnce(&'a mut Actor<D, C>) -> BoxFuture<'a, S
 type Reply<T = SwapOutcome> = oneshot::Sender<Result<T, SwapError>>;
 
 enum Job<D: Disk, C: Clock> {
-    /// Those that wait one behind the other go to their paths together.
-    Create(Box<(NewFile, Reply)>),
+    /// Leaf writes of the same kind waiting one behind the other go together.
+    Write(Box<(WriteItem, Reply)>),
     Call(Call<D, C>),
 }
 
@@ -636,6 +648,17 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         content: StagedContent,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
+        if expected != EntryKind::Folder && !matches!(content, StagedContent::Folder) {
+            let (tx, rx) = oneshot::channel();
+            let item = WriteItem::Replace {
+                path,
+                expected,
+                content,
+                meta,
+            };
+            self.send(Job::Write(Box::new((item, tx)))).await?;
+            return self.answer(rx).await;
+        }
         self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_replace(
@@ -659,7 +682,8 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
             content,
             meta,
         };
-        self.send(Job::Create(Box::new((file, tx)))).await?;
+        self.send(Job::Write(Box::new((WriteItem::Create(file), tx))))
+            .await?;
         self.answer(rx).await
     }
 
@@ -682,6 +706,16 @@ impl<D: Disk, C: Clock> LocalFolder<D, C> {
         expected: EntryKind,
         meta: ApplyMeta,
     ) -> Result<SwapOutcome, FolderError> {
+        if expected != EntryKind::Folder {
+            let (tx, rx) = oneshot::channel();
+            let item = WriteItem::Delete {
+                path,
+                expected,
+                meta,
+            };
+            self.send(Job::Write(Box::new((item, tx)))).await?;
+            return self.answer(rx).await;
+        }
         self.apply([path.clone()], move |a, ctx| {
             Box::pin(async move {
                 apply_delete(&a.disk, &a.clock, &a.store, &ctx, path, expected, meta).await
@@ -1414,20 +1448,21 @@ impl<D: Disk, C: Clock> Actor<D, C> {
                 () = place.stop.cancelled() => break,
                 job = next_job(&mut held, &mut jobs) => match job {
                     Some(Job::Call(call)) => call(&mut self).await,
-                    Some(Job::Create(first)) => {
-                        let mut files = vec![*first];
-                        while files.len() < MAX_TOGETHER
+                    Some(Job::Write(first)) => {
+                        let kind = first.0.kind();
+                        let mut batch = vec![*first];
+                        while batch.len() < MAX_TOGETHER
                             && let Ok(job) = jobs.try_recv()
                         {
                             match job {
-                                Job::Create(file) => files.push(*file),
-                                Job::Call(_) => {
-                                    held = Some(job);
+                                Job::Write(item) if item.0.kind() == kind => batch.push(*item),
+                                other => {
+                                    held = Some(other);
                                     break;
                                 }
                             }
                         }
-                        self.create(files).await
+                        self.write(batch).await
                     }
                     None => break,
                 },
@@ -1455,27 +1490,30 @@ impl<D: Disk, C: Clock> Actor<D, C> {
         ended
     }
 
-    /// Puts new files at their paths.
-    async fn create(&mut self, files: Vec<(NewFile, Reply)>) -> Step {
-        let mut waiting = files;
+    /// Applies a group of leaf writes of the same kind.
+    async fn write(&mut self, items: Vec<(WriteItem, Reply)>) -> Step {
+        let mut waiting = items;
         while !waiting.is_empty() {
+            if self.place.stop.is_cancelled() {
+                return Err(Stop::Asked);
+            }
             self.ready().await?;
             // The others have no caller any more, who may want something else by now.
             let wanted = waiting.into_iter().filter(|(_, reply)| !reply.is_closed());
-            let (mut files, mut replies): (VecDeque<_>, VecDeque<_>) = wanted.unzip();
+            let (mut items, mut replies): (VecDeque<_>, VecDeque<_>) = wanted.unzip();
             // Before the change, as in [`LocalFolder::apply`].
-            for file in &files {
-                self.mark(file.path.clone());
+            for item in &items {
+                self.mark(item.path().clone());
             }
             let place = self.place.clone();
             let (disk, clock, store) = (&self.disk, &self.clock, &self.store);
-            let done = apply_creates(disk, clock, store, &place.swap_context(), &mut files).await;
+            let done = apply_writes(disk, clock, store, &place.swap_context(), &mut items).await;
             self.unsettled = done.iter().any(Result::is_err);
             let answers: Vec<Step> = (replies.drain(..done.len()).zip(done))
                 .map(|(reply, done)| self.answer(reply, done))
                 .collect();
             answers.into_iter().collect::<Step>()?;
-            waiting = files.into_iter().zip(replies).collect();
+            waiting = items.into_iter().zip(replies).collect();
         }
         Ok(())
     }

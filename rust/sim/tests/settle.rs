@@ -2,19 +2,20 @@
 //! accepted only if it happened, what the user wrote stays in the folder, and
 //! no state of the trash directory keeps a folder from opening.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use attnsync_clock::Clock;
+use attnsync_clock::{Clock, Random};
 use attnsync_disk::{
-    ApplyMeta, CrashPoint, Disk, FsBehavior, IgnoreList, IgnoreRule, NewFile, RecoveryReport,
-    StageAllocator, StagedContent, SwapContext, SwapError, SwapHook, SwapOutcome, apply_create,
-    apply_creates, apply_delete, apply_delete_dir, apply_replace, fallback_trash_dir,
+    ApplyMeta, CrashPoint, Disk, DiskFile, FolderConfig, FsBehavior, IgnoreList, IgnoreRule,
+    LocalFolder, NewFile, RESCAN_EVERY, RecoveryReport, StageAllocator, StagedContent, SwapContext,
+    SwapError, SwapHook, SwapOutcome, TrashConfig, WriteItem, apply_create, apply_delete,
+    apply_delete_dir, apply_replace, apply_writes, fallback_trash_dir, prune_trash,
     recover_intents,
 };
 use attnsync_kernel::MachineTag;
@@ -24,6 +25,7 @@ use attnsync_store::{
     NewIntent, NfcPath, Role, Store,
 };
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 static NEVER: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
@@ -880,14 +882,8 @@ fn new_files(paths: &[&str]) -> Vec<NewFile> {
 
 impl Rig {
     async fn create_together(&self, files: Vec<NewFile>, hook: Option<&dyn SwapHook>) -> Answers {
-        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
-        let alloc = StageAllocator::new(1);
-        let ctx = self.context(&parts, &alloc, hook);
-        let mut files = files.into();
-        let clock = self.st.clock();
-        let answers = apply_creates(&self.disk, &clock, &self.store, &ctx, &mut files).await;
-        assert!(files.is_empty(), "they did not go together");
-        answers
+        let items = files.into_iter().map(WriteItem::Create).collect();
+        self.write_together(items, hook).await
     }
 
     /// Whether the file is at its path. The table says the same.
@@ -1199,9 +1195,15 @@ enum Way {
     Create,
     Replace,
     Together,
+    ReplaceTogether,
 }
 
-const WAYS: [Way; 3] = [Way::Create, Way::Replace, Way::Together];
+const WAYS: [Way; 4] = [
+    Way::Create,
+    Way::Replace,
+    Way::Together,
+    Way::ReplaceTogether,
+];
 /// Comes in each way, and is in the middle of those that come together.
 const ONE: &str = "d/b.md";
 
@@ -1211,7 +1213,7 @@ impl Way {
     fn paths(self) -> &'static [&'static str] {
         match self {
             Way::Create | Way::Replace => &[ONE],
-            Way::Together => &TOGETHER,
+            Way::Together | Way::ReplaceTogether => &TOGETHER,
         }
     }
 }
@@ -1220,25 +1222,41 @@ impl Rig {
     /// The files of `way` come, each with its own path as its content, and `fault` hits.
     async fn bring(&self, way: Way, fault: Fault) -> Answers {
         self.st.user_mkdir(Path::new("/folder/d")).unwrap();
-        if way == Way::Replace {
-            self.write("/folder/d/b.md", b"OLD");
+        if matches!(way, Way::Replace | Way::ReplaceTogether) {
+            for path in way.paths() {
+                self.write(&format!("{FOLDER}/{path}"), b"OLD");
+            }
         }
         self.st.arm(fault);
         let mut files = new_files(way.paths());
-        let answers = if way == Way::Replace {
-            let NewFile {
-                path,
-                content,
-                meta,
-            } = files.remove(0);
-            let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
-            let alloc = StageAllocator::new(1);
-            let ctx = self.context(&parts, &alloc, None);
-            let (disk, clock, store) = (&self.disk, self.st.clock(), &self.store);
-            let old = file_kind(b"OLD");
-            vec![apply_replace(disk, &clock, store, &ctx, path, old, content, meta).await]
-        } else {
-            self.create_together(files, None).await
+        let answers = match way {
+            Way::Replace => {
+                let NewFile {
+                    path,
+                    content,
+                    meta,
+                } = files.remove(0);
+                let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+                let alloc = StageAllocator::new(1);
+                let ctx = self.context(&parts, &alloc, None);
+                let (disk, clock, store) = (&self.disk, self.st.clock(), &self.store);
+                let old = file_kind(b"OLD");
+                vec![apply_replace(disk, &clock, store, &ctx, path, old, content, meta).await]
+            }
+            Way::ReplaceTogether => {
+                let old = file_kind(b"OLD");
+                let items: Vec<WriteItem> = files
+                    .into_iter()
+                    .map(|f| WriteItem::Replace {
+                        path: f.path,
+                        expected: old.clone(),
+                        content: f.content,
+                        meta: f.meta,
+                    })
+                    .collect();
+                self.write_together(items, None).await
+            }
+            Way::Create | Way::Together => self.create_together(files, None).await,
         };
         self.st.disarm();
         answers
@@ -1399,4 +1417,838 @@ fn a_stage_that_cannot_be_synced_stops_files_before_their_note() {
         }
         assert_eq!(last, Some(true), "{way:?}: a file stayed in the stage");
     }
+}
+
+fn old_bytes(path: &str) -> Vec<u8> {
+    format!("OLD:{path}").into_bytes()
+}
+
+fn replace_items(paths: &[&str]) -> Vec<WriteItem> {
+    new_files(paths)
+        .into_iter()
+        .zip(paths)
+        .map(|(f, path)| WriteItem::Replace {
+            path: f.path,
+            expected: file_kind(&old_bytes(path)),
+            content: f.content,
+            meta: f.meta,
+        })
+        .collect()
+}
+
+fn delete_items(paths: &[&str]) -> Vec<WriteItem> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| WriteItem::Delete {
+            path: NfcPath::parse(*path).unwrap(),
+            expected: file_kind(&old_bytes(path)),
+            meta: ApplyMeta {
+                accepted: Some(("outpost-1".into(), i as u64 + 1)),
+                bump_counter: true,
+                ..ApplyMeta::default()
+            },
+        })
+        .collect()
+}
+
+impl Rig {
+    async fn write_together(&self, items: Vec<WriteItem>, hook: Option<&dyn SwapHook>) -> Answers {
+        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+        let alloc = StageAllocator::new(1);
+        let ctx = self.context(&parts, &alloc, hook);
+        let mut items = VecDeque::from(items);
+        let clock = self.st.clock();
+        let answers = apply_writes(&self.disk, &clock, &self.store, &ctx, &mut items).await;
+        assert!(items.is_empty(), "they did not go together");
+        answers
+    }
+
+    async fn is_accepted(&self, i: usize) -> bool {
+        let number = [i as u64 + 1];
+        !self
+            .store
+            .list_accepted("outpost-1", &number)
+            .await
+            .unwrap()
+            .is_empty()
+    }
+}
+
+/// The engine or the machine dies at each write of a group of edits once, with and without
+/// another program syncing folders and with a person's edit in the middle. Every path ends with
+/// the old or the new content matching the table, old content of applied edits is in trash, and
+/// a person's mid-group edit is never lost.
+#[test]
+fn a_group_of_edits_can_end_at_any_write() {
+    let kinds = [false, true].map(|lose_unsynced| {
+        [
+            FaultKind::CrashBefore { lose_unsynced },
+            FaultKind::CrashAfter { lose_unsynced },
+        ]
+    });
+    let mut in_part = 0usize;
+    for (n, kind) in kinds.into_iter().flatten().enumerate() {
+        for mode in [0u8, 1, 2] {
+            // 0 = plain, 1 = external folder syncs beside, 2 = person edits d/b.md mid-group
+            for after in 0.. {
+                let seed = 40_000 + 1_000 * n as u64 + 100 * u64::from(mode) + after;
+                let has_died = block_on(seed, async {
+                    let at = format!("{kind:?} after {after}, mode {mode}");
+                    let rig = Rig::new(&StorageConfig::default(), seed).await;
+                    rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+                    for path in TOGETHER {
+                        rig.write(&format!("{FOLDER}/{path}"), &old_bytes(path));
+                    }
+                    let beside = Both(
+                        SyncAt::new(&rig.st, CrashPoint::BeforeSwap, 1, STAGE),
+                        SyncAt::new(&rig.st, CrashPoint::AfterSwapBeforeDispose, 1, FOLDER),
+                    );
+                    let st = rig.st.clone();
+                    let mid_edit = AtCall::new(CrashPoint::BeforeSwap, 2, move || {
+                        st.user_write(Path::new("/folder/d/b.md"), b"A PERSON'S EDIT", false)
+                            .unwrap();
+                    });
+                    let hook: Option<&dyn SwapHook> = match mode {
+                        1 => Some(&beside),
+                        2 => Some(&mid_edit),
+                        _ => None,
+                    };
+                    rig.st.arm(Fault {
+                        after,
+                        kind,
+                        under: None,
+                    });
+                    let answers = rig.write_together(replace_items(&TOGETHER), hook).await;
+                    let has_died = rig.st.death().is_some();
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    // Power goes once more while recovery runs.
+                    rig.st.arm(Fault {
+                        after: (after + n as u64) % 14,
+                        kind: FaultKind::CrashAfter {
+                            lose_unsynced: true,
+                        },
+                        under: None,
+                    });
+                    let _ = rig.recover().await;
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    rig.recover().await.unwrap();
+
+                    assert!(rig.store.list_intents().await.unwrap().is_empty(), "{at}");
+                    assert_eq!(rig.st.files_with_two_names(), vec![], "{at}");
+                    assert!(rig.st.tree(Path::new(STAGE), &[]).is_empty(), "{at}");
+                    let tree = rig.st.tree(Path::new(FOLDER), &[".attn"]);
+                    let mut applied_count = 0usize;
+                    for (i, path) in TOGETHER.into_iter().enumerate() {
+                        let accepted = rig.is_accepted(i).await;
+                        applied_count += usize::from(accepted);
+                        if mode == 2 && path == ONE {
+                            // Mid-group edit: either the person's edit stays at the path or is
+                            // preserved as a conflict copy; never lost.
+                            let saw_person = rig.holds(Path::new(FOLDER), b"A PERSON'S EDIT");
+                            let has_old_or_new = matches!(
+                                tree.get(path),
+                                Some(Item::File { content, .. })
+                                    if *content == old_bytes(path) || *content == path.as_bytes()
+                            );
+                            assert!(saw_person || has_old_or_new, "{path} lost, {at}");
+                            if accepted {
+                                assert!(
+                                    matches!(
+                                        tree.get(path),
+                                        Some(Item::File { content, .. }) if *content == path.as_bytes()
+                                    ),
+                                    "{path} accepted without new content, {at}"
+                                );
+                            }
+                            continue;
+                        }
+                        if accepted {
+                            assert!(
+                                matches!(
+                                    tree.get(path),
+                                    Some(Item::File { content, .. }) if *content == path.as_bytes()
+                                ),
+                                "{path} accepted without new content, {at}"
+                            );
+                            assert!(
+                                rig.holds(Path::new(TRASH), &old_bytes(path)),
+                                "{path} old content missing from trash, {at}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    tree.get(path),
+                                    Some(Item::File { content, .. }) if *content == old_bytes(path)
+                                ),
+                                "{path} not accepted without old content, {at}"
+                            );
+                            assert!(answers[i].is_err(), "{path} answered Ok but reverted, {at}");
+                        }
+                    }
+                    in_part += usize::from(applied_count > 0 && applied_count < TOGETHER.len());
+                    has_died
+                });
+                if !has_died {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(in_part > 0, "no run ended with some of the edits");
+}
+
+/// The engine or the machine dies at each write of a group of deletes once, with and without
+/// another program syncing folders and with a person's edit in the middle. Every unmodified
+/// file is either still at its path or deleted with its content in trash; a person's mid-group
+/// edit is put back or kept as a conflict copy and never lost.
+#[test]
+fn a_group_of_deletes_can_end_at_any_write() {
+    let kinds = [false, true].map(|lose_unsynced| {
+        [
+            FaultKind::CrashBefore { lose_unsynced },
+            FaultKind::CrashAfter { lose_unsynced },
+        ]
+    });
+    let (mut in_part, mut both) = (0usize, 0usize);
+    for (n, kind) in kinds.into_iter().flatten().enumerate() {
+        for mode in [0u8, 1, 2] {
+            // 0 = plain, 1 = external folder syncs beside, 2 = person edits d/b.md mid-group
+            for after in 0.. {
+                let seed = 50_000 + 1_000 * n as u64 + 100 * u64::from(mode) + after;
+                let has_died = block_on(seed, async {
+                    let at = format!("{kind:?} after {after}, mode {mode}");
+                    let rig = Rig::new(&StorageConfig::default(), seed).await;
+                    rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+                    for path in TOGETHER {
+                        rig.write(&format!("{FOLDER}/{path}"), &old_bytes(path));
+                    }
+                    let beside = Both(
+                        SyncAt::new(
+                            &rig.st,
+                            CrashPoint::AfterDeleteRenameBeforeDispose,
+                            1,
+                            STAGE,
+                        ),
+                        SyncAt::new(
+                            &rig.st,
+                            CrashPoint::AfterDeleteRenameBeforeDispose,
+                            2,
+                            TRASH,
+                        ),
+                    );
+                    let st = rig.st.clone();
+                    let mid_edit = AtCall::new(CrashPoint::BeforeDeleteRename, 2, move || {
+                        st.user_write(Path::new("/folder/d/b.md"), b"A PERSON'S EDIT", false)
+                            .unwrap();
+                    });
+                    let hook: Option<&dyn SwapHook> = match mode {
+                        1 => Some(&beside),
+                        2 => Some(&mid_edit),
+                        _ => None,
+                    };
+                    rig.st.arm(Fault {
+                        after,
+                        kind,
+                        under: None,
+                    });
+                    let answers = rig.write_together(delete_items(&TOGETHER), hook).await;
+                    let has_died = rig.st.death().is_some();
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    both = both.max(rig.st.files_with_two_names().len());
+                    // Power goes once more while recovery runs.
+                    rig.st.arm(Fault {
+                        after: (after + n as u64) % 14,
+                        kind: FaultKind::CrashAfter {
+                            lose_unsynced: true,
+                        },
+                        under: None,
+                    });
+                    let _ = rig.recover().await;
+                    rig.st.disarm();
+                    let rig = rig.restart().await;
+                    rig.recover().await.unwrap();
+
+                    assert!(rig.store.list_intents().await.unwrap().is_empty(), "{at}");
+                    assert_eq!(rig.st.files_with_two_names(), vec![], "{at}");
+                    assert!(rig.st.tree(Path::new(STAGE), &[]).is_empty(), "{at}");
+                    let tree = rig.st.tree(Path::new(FOLDER), &[".attn"]);
+                    let mut applied_count = 0usize;
+                    for (i, path) in TOGETHER.into_iter().enumerate() {
+                        let accepted = rig.is_accepted(i).await;
+                        applied_count += usize::from(accepted);
+                        if mode == 2 && path == ONE {
+                            let saw_person = rig.holds(Path::new(FOLDER), b"A PERSON'S EDIT");
+                            if saw_person {
+                                assert!(!accepted, "{path} deleted a person's edit, {at}");
+                            } else if accepted {
+                                assert!(!tree.contains_key(path), "{path} still there, {at}");
+                                assert!(
+                                    rig.holds(Path::new(TRASH), &old_bytes(path)),
+                                    "{path} old content missing from trash, {at}"
+                                );
+                            } else {
+                                assert!(
+                                    matches!(
+                                        tree.get(path),
+                                        Some(Item::File { content, .. }) if *content == old_bytes(path)
+                                    ),
+                                    "{path} lost, {at}"
+                                );
+                            }
+                            continue;
+                        }
+                        if accepted {
+                            assert!(!tree.contains_key(path), "{path} still there, {at}");
+                            assert!(
+                                rig.holds(Path::new(TRASH), &old_bytes(path)),
+                                "{path} old content missing from trash, {at}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    tree.get(path),
+                                    Some(Item::File { content, .. }) if *content == old_bytes(path)
+                                ),
+                                "{path} gone without being accepted, {at}"
+                            );
+                            assert!(answers[i].is_err(), "{path} answered Ok but stayed, {at}");
+                        }
+                    }
+                    in_part += usize::from(applied_count > 0 && applied_count < TOGETHER.len());
+                    has_died
+                });
+                if !has_died {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(in_part > 0, "no run ended with some of the deletes");
+    assert!(both > 0, "no run left a deleted file under both names");
+}
+
+/// A mixed queue of creates, edits, and deletes submitted together to `LocalFolder` splits into
+/// homogeneous groups by kind and survives crashes and power loss at every disk write, including
+/// a person editing a file in the middle.
+#[test]
+fn a_mixed_queue_splits_by_kind_and_survives_any_crash() {
+    let kinds = [
+        FaultKind::CrashBefore {
+            lose_unsynced: false,
+        },
+        FaultKind::CrashAfter {
+            lose_unsynced: true,
+        },
+    ];
+    for (n, kind) in kinds.into_iter().enumerate() {
+        for after in 0.. {
+            let seed = 60_000 + 1_000 * n as u64 + after;
+            let has_died = block_on(seed, async {
+                let at = format!("{kind:?} after {after}");
+                let st = Storage::new(&StorageConfig::default(), seed);
+                st.user_mkdir(Path::new(STAGE)).unwrap();
+                st.user_write(Path::new(MARKER), b"marker", false).unwrap();
+                st.user_mkdir(Path::new(TRASH)).unwrap();
+                st.user_mkdir(Path::new("/data")).unwrap();
+                st.user_mkdir(Path::new("/folder/d")).unwrap();
+                for path in ["e1.md", "d/e2.md", "x1.md", "d/x2.md"] {
+                    st.user_write(
+                        Path::new(&format!("{FOLDER}/{path}")),
+                        &old_bytes(path),
+                        false,
+                    )
+                    .unwrap();
+                }
+                let cfg = |seed| FolderConfig {
+                    root: Path::new(FOLDER).to_path_buf(),
+                    marker: Path::new(".attn/marker").to_path_buf(),
+                    database: Path::new("/data/index.sqlite").to_path_buf(),
+                    trash: TrashConfig::new(TRASH),
+                    rescan_every: RESCAN_EVERY,
+                    ignores: IgnoreList::empty(),
+                    machine: MachineTag::parse("mac").unwrap(),
+                    role: Role::Home,
+                    after: None,
+                    random: {
+                        let seq = std::sync::atomic::AtomicU64::new(seed);
+                        Random::new(move || u128::from(seq.fetch_add(1, Ordering::Relaxed)))
+                    },
+                };
+                let tracker = TaskTracker::new();
+                let cancel = CancellationToken::new();
+                let st_hook = st.clone();
+                let mid_edit: Arc<dyn SwapHook> =
+                    Arc::new(AtCall::new(CrashPoint::BeforeSwap, 1, move || {
+                        st_hook
+                            .user_write(Path::new("/folder/d/e2.md"), b"MIXED PERSON EDIT", false)
+                            .unwrap();
+                    }));
+                let folder = LocalFolder::open_with_hook(
+                    st.disk(),
+                    st.clock(),
+                    cfg(seed),
+                    Some(mid_edit),
+                    &tracker,
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+                folder.wait_scan_current().await.unwrap();
+
+                st.arm(Fault {
+                    after,
+                    kind,
+                    under: None,
+                });
+                let bytes = |b: &[u8]| StagedContent::Bytes {
+                    bytes: b.to_vec(),
+                    hash: Hash(*blake3::hash(b).as_bytes()),
+                    exec: false,
+                    mtime: std::time::UNIX_EPOCH,
+                };
+                let meta = |id: u64| ApplyMeta {
+                    accepted: Some(("outpost-1".into(), id)),
+                    bump_counter: true,
+                    ..ApplyMeta::default()
+                };
+                let (c1, c2, r1, r2, d1, d2) = tokio::join!(
+                    folder.apply_create(
+                        NfcPath::parse("c1.md").unwrap(),
+                        bytes(b"NEW:c1"),
+                        meta(1)
+                    ),
+                    folder.apply_create(
+                        NfcPath::parse("d/c2.md").unwrap(),
+                        bytes(b"NEW:c2"),
+                        meta(2)
+                    ),
+                    folder.apply_replace(
+                        NfcPath::parse("e1.md").unwrap(),
+                        file_kind(&old_bytes("e1.md")),
+                        bytes(b"NEW:e1"),
+                        meta(3),
+                    ),
+                    folder.apply_replace(
+                        NfcPath::parse("d/e2.md").unwrap(),
+                        file_kind(&old_bytes("d/e2.md")),
+                        bytes(b"NEW:e2"),
+                        meta(4),
+                    ),
+                    folder.apply_delete(
+                        NfcPath::parse("x1.md").unwrap(),
+                        file_kind(&old_bytes("x1.md")),
+                        meta(5),
+                    ),
+                    folder.apply_delete(
+                        NfcPath::parse("d/x2.md").unwrap(),
+                        file_kind(&old_bytes("d/x2.md")),
+                        meta(6),
+                    ),
+                );
+                let _ = (c1, c2, r1, r2, d1, d2);
+                let has_died = st.death().is_some();
+                st.disarm();
+                cancel.cancel();
+                let _ = folder.close().await;
+                tracker.close();
+                tracker.wait().await;
+
+                // Reopen on restarted disk: runs full `recover_intents` + scan.
+                let tracker2 = TaskTracker::new();
+                let cancel2 = CancellationToken::new();
+                let disk2 = st.restart();
+                let folder2 = LocalFolder::open(
+                    disk2,
+                    st.clock(),
+                    cfg(seed + 10_000),
+                    &tracker2,
+                    cancel2.clone(),
+                )
+                .await
+                .unwrap();
+                folder2.wait_scan_current().await.unwrap();
+
+                assert_eq!(st.files_with_two_names(), vec![], "{at}");
+                assert!(st.tree(Path::new(STAGE), &[]).is_empty(), "{at}");
+                let tree = st.tree(Path::new(FOLDER), &[".attn"]);
+                // Creates: absent or NEW.
+                for (p, want) in [("c1.md", b"NEW:c1".as_slice()), ("d/c2.md", b"NEW:c2")] {
+                    assert!(
+                        tree.get(p).is_none_or(
+                            |i| matches!(i, Item::File { content, .. } if content == want)
+                        ),
+                        "{p} corrupt, {at}: {:?}",
+                        tree.get(p)
+                    );
+                }
+                // Unmodified replace: OLD or NEW (with OLD in trash if NEW).
+                match tree.get("e1.md") {
+                    Some(Item::File { content, .. }) if *content == old_bytes("e1.md") => {}
+                    Some(Item::File { content, .. }) if content == b"NEW:e1" => {
+                        let trash = st.tree(Path::new(TRASH), &[]);
+                        assert!(
+                            trash.values().any(|i| matches!(i, Item::File { content, .. } if *content == old_bytes("e1.md"))),
+                            "e1.md old content lost, {at}"
+                        );
+                    }
+                    other => panic!("e1.md unexpected {other:?}, {at}"),
+                }
+                // Mid-edit replace: person's edit never lost (either at path or conflict copy),
+                // or crash happened before the hook fired (OLD at path).
+                let has_person = tree.values().any(
+                    |i| matches!(i, Item::File { content, .. } if content == b"MIXED PERSON EDIT"),
+                );
+                let has_old = matches!(
+                    tree.get("d/e2.md"),
+                    Some(Item::File { content, .. }) if *content == old_bytes("d/e2.md")
+                );
+                assert!(has_person || has_old, "d/e2.md person edit lost, {at}");
+                // Deletes: OLD still there, or gone with OLD in trash.
+                for p in ["x1.md", "d/x2.md"] {
+                    match tree.get(p) {
+                        Some(Item::File { content, .. }) if *content == old_bytes(p) => {}
+                        None => {
+                            let trash = st.tree(Path::new(TRASH), &[]);
+                            assert!(
+                                trash.values().any(|i| matches!(i, Item::File { content, .. } if *content == old_bytes(p))),
+                                "{p} deleted content lost from trash, {at}"
+                            );
+                        }
+                        other => panic!("{p} unexpected {other:?}, {at}"),
+                    }
+                }
+                cancel2.cancel();
+                folder2.close().await.unwrap();
+                tracker2.close();
+                tracker2.wait().await;
+                has_died
+            });
+            if !has_died {
+                break;
+            }
+        }
+    }
+}
+
+/// What stops one edit or delete in a group (person edit, folder collision, refused note,
+/// failed parent/trash/stage sync, read-only parent, colliding spelling) does not stop the
+/// others; and a 60-day-old file deleted in a group keeps a fresh trash mtime across power loss.
+#[test]
+fn one_edit_or_delete_in_a_group_does_not_stop_the_others() {
+    let is_applied = |answer: &Result<_, _>| matches!(answer, Ok(SwapOutcome::Applied { .. }));
+    let applied = |answers: &Answers| answers.iter().map(is_applied).collect::<Vec<_>>();
+    let setup = async |seed| {
+        let rig = Rig::new(&StorageConfig::default(), seed).await;
+        rig.st.user_mkdir(Path::new("/folder/d")).unwrap();
+        for path in TOGETHER {
+            rig.write(&format!("{FOLDER}/{path}"), &old_bytes(path));
+        }
+        rig
+    };
+    let fails_under = |st: &Storage, path: &str| {
+        st.arm(Fault {
+            after: 0,
+            kind: FaultKind::Fail,
+            under: Some(path.into()),
+        });
+    };
+
+    // 1. Replace: person edits one file mid-group -> conflict copy; siblings complete.
+    block_on(21_600, async {
+        let rig = setup(21_600).await;
+        let st = rig.st.clone();
+        let save = AtCall::new(CrashPoint::BeforeSwap, 1, move || {
+            st.user_write(Path::new("/folder/d/b.md"), b"MINE", false)
+                .unwrap();
+        });
+        let answers = rig
+            .write_together(replace_items(&TOGETHER), Some(&save))
+            .await;
+        assert!(matches!(
+            answers[1],
+            Ok(SwapOutcome::ReplacedWithConflict { .. })
+        ));
+        assert_eq!(
+            [0, 2, 3].map(|i| is_applied(&answers[i])),
+            [true, true, true]
+        );
+        assert!(rig.holds(Path::new(FOLDER), b"MINE"));
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+    });
+
+    // 2. Replace: folder takes one path mid-group -> swapped back (`UnexpectedDir`), siblings ok.
+    block_on(21_601, async {
+        let rig = setup(21_601).await;
+        let st = rig.st.clone();
+        let take = AtCall::new(CrashPoint::BeforeSwap, 1, move || {
+            st.user_remove(Path::new("/folder/d/b.md")).unwrap();
+            st.user_mkdir(Path::new("/folder/d/b.md")).unwrap();
+            st.user_write(Path::new("/folder/d/b.md/child.md"), b"CHILD", false)
+                .unwrap();
+        });
+        let answers = rig
+            .write_together(replace_items(&TOGETHER), Some(&take))
+            .await;
+        assert!(matches!(answers[1], Ok(SwapOutcome::UnexpectedDir)));
+        assert_eq!(
+            [0, 2, 3].map(|i| is_applied(&answers[i])),
+            [true, true, true]
+        );
+        assert!(rig.holds(Path::new(FOLDER), b"CHILD"));
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+    });
+
+    // 3. Delete: person edits one file mid-group -> put back (`TargetChanged`), siblings deleted.
+    block_on(21_602, async {
+        let rig = setup(21_602).await;
+        let st = rig.st.clone();
+        let save = AtCall::new(CrashPoint::BeforeDeleteRename, 1, move || {
+            st.user_write(Path::new("/folder/d/b.md"), b"KEEP ME", false)
+                .unwrap();
+        });
+        let answers = rig
+            .write_together(delete_items(&TOGETHER), Some(&save))
+            .await;
+        assert!(matches!(
+            answers[1],
+            Ok(SwapOutcome::TargetChanged {
+                restored_as_conflict: None
+            })
+        ));
+        assert_eq!(
+            [0, 2, 3].map(|i| is_applied(&answers[i])),
+            [true, true, true]
+        );
+        assert!(rig.holds(Path::new(FOLDER), b"KEEP ME"));
+        assert!(rig.store.list_intents().await.unwrap().is_empty());
+    });
+
+    // 4. Refused note in replace & delete groups falls back so siblings succeed.
+    for is_delete in [false, true] {
+        block_on(21_603 + u64::from(is_delete), async {
+            let rig = setup(21_603 + u64::from(is_delete)).await;
+            let mut items = if is_delete {
+                delete_items(&TOGETHER)
+            } else {
+                replace_items(&TOGETHER)
+            };
+            let bad = Some(AgreedStamp {
+                term: String::new(),
+                counter: 1,
+            });
+            match &mut items[2] {
+                WriteItem::Replace { meta, .. } | WriteItem::Delete { meta, .. } => {
+                    meta.agreed = bad;
+                }
+                WriteItem::Create(_) => unreachable!(),
+            }
+            let answers = rig.write_together(items, None).await;
+            assert_eq!(applied(&answers), [true, true, false, true]);
+            assert!(rig.store.list_intents().await.unwrap().is_empty());
+        });
+    }
+
+    // 5. Failed parent sync (/folder/d) leaves only d/'s intents unsettled; recovery finishes them.
+    for is_delete in [false, true] {
+        block_on(21_605 + u64::from(is_delete), async {
+            let rig = setup(21_605 + u64::from(is_delete)).await;
+            let st = rig.st.clone();
+            let point = if is_delete {
+                CrashPoint::AfterDeleteRenameBeforeDispose
+            } else {
+                CrashPoint::AfterSwapBeforeDispose
+            };
+            let fail = AtCall::new(point, TOGETHER.len(), move || fails_under(&st, "/folder/d"));
+            let items = if is_delete {
+                delete_items(&TOGETHER)
+            } else {
+                replace_items(&TOGETHER)
+            };
+            let answers = rig.write_together(items, Some(&fail)).await;
+            assert_eq!(applied(&answers), [true, false, false, true]);
+            assert_eq!(rig.store.list_intents().await.unwrap().len(), 2);
+            rig.st.disarm();
+            rig.recover().await.unwrap();
+            assert!(rig.store.list_intents().await.unwrap().is_empty());
+            for i in 0..TOGETHER.len() {
+                assert!(rig.is_accepted(i).await);
+            }
+        });
+    }
+
+    // 6. Failed trash parent sync (/trash/d) after rename leaves only d/'s intents unsettled;
+    //    recovery finishes them. (Write #0 under /trash/d is make_dir in prepare_trash_dir;
+    //    rename_noreplace checks its source path in stage; #1 is sync_dir(/trash/d).)
+    for is_delete in [false, true] {
+        block_on(21_607 + u64::from(is_delete), async {
+            let rig = setup(21_607 + u64::from(is_delete)).await;
+            rig.st.user_mkdir(Path::new("/trash/d")).unwrap();
+            let st = rig.st.clone();
+            let point = if is_delete {
+                CrashPoint::AfterDeleteRenameBeforeDispose
+            } else {
+                CrashPoint::AfterSwapBeforeDispose
+            };
+            let fail = AtCall::new(point, TOGETHER.len(), move || {
+                st.arm(Fault {
+                    after: 1,
+                    kind: FaultKind::Fail,
+                    under: Some("/trash/d".into()),
+                });
+            });
+            let items = if is_delete {
+                delete_items(&TOGETHER)
+            } else {
+                replace_items(&TOGETHER)
+            };
+            let answers = rig.write_together(items, Some(&fail)).await;
+            assert_eq!(rig.st.fired().failed_writes, 1);
+            assert_eq!(applied(&answers), [true, false, false, true]);
+            assert_eq!(rig.store.list_intents().await.unwrap().len(), 2);
+            rig.st.disarm();
+            rig.recover().await.unwrap();
+            assert!(rig.store.list_intents().await.unwrap().is_empty());
+            for i in 0..TOGETHER.len() {
+                assert!(rig.is_accepted(i).await);
+            }
+        });
+    }
+
+    // 7. Read-only parent splits out and runs alone while siblings batch; RO bit is restored.
+    block_on(21_609, async {
+        let rig = setup(21_609).await;
+        rig.st.user_set_mode(Path::new("/folder/d"), 0o555).unwrap();
+        let mut items = VecDeque::from(delete_items(&TOGETHER));
+        let parts = (IgnoreList::new(vec![]), MachineTag::parse("mac").unwrap());
+        let alloc = StageAllocator::new(1);
+        let ctx = rig.context(&parts, &alloc, None);
+        let clock = rig.st.clock();
+        let mut all = Vec::new();
+        while !items.is_empty() {
+            all.extend(apply_writes(&rig.disk, &clock, &rig.store, &ctx, &mut items).await);
+        }
+        assert_eq!(applied(&all), [true; 4]);
+        let mode = rig.disk.lstat(Path::new("/folder/d")).await.unwrap().mode;
+        assert_eq!(mode & 0o200, 0, "read-only bit was not restored");
+    });
+
+    // 8. A 60-day-old file deleted in a group keeps a fresh trash mtime across power loss so
+    //    `prune_trash` (30-day retention) does not immediately delete it.
+    block_on(21_610, async {
+        let rig = setup(21_610).await;
+        let old_time = rig.st.clock().now() - Duration::from_secs(60 * 86_400);
+        for path in TOGETHER {
+            rig.disk
+                .set_mtime(Path::new(&format!("{FOLDER}/{path}")), old_time)
+                .await
+                .unwrap();
+            rig.disk
+                .open(Path::new(&format!("{FOLDER}/{path}")))
+                .await
+                .unwrap()
+                .sync()
+                .await
+                .unwrap();
+        }
+        let answers = rig.write_together(delete_items(&TOGETHER), None).await;
+        assert_eq!(applied(&answers), [true; 4]);
+        // Simulate sudden power loss right after completion.
+        rig.st.arm(Fault {
+            after: 0,
+            kind: FaultKind::CrashBefore {
+                lose_unsynced: true,
+            },
+            under: None,
+        });
+        let _ = rig.disk.make_dir(Path::new("/probe")).await;
+        rig.st.disarm();
+        let rig = rig.restart().await;
+        let pruned = prune_trash(
+            &rig.disk,
+            Path::new(TRASH),
+            rig.st.clock().now(),
+            Duration::from_secs(30 * 86_400),
+            &NEVER,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pruned, 0,
+            "freshly trashed files were pruned after power loss"
+        );
+        for path in TOGETHER {
+            assert!(rig.holds(Path::new(TRASH), &old_bytes(path)));
+        }
+    });
+
+    // 9. A sibling trash subdirectory created unsynced concurrently (e.g. by another folder
+    //    sharing `trash_dir`) between preparing two items in the same group is still synced in
+    //    its parent before completion, so neither trashed file vanishes on power loss.
+    for step in 0..20u64 {
+        block_on(21_611 + step, async {
+            let cfg = StorageConfig {
+                max_latency_us: 200,
+                ..StorageConfig::default()
+            };
+            let rig = Rig::new(&cfg, 21_611 + step).await;
+            rig.st.user_mkdir(Path::new("/folder/a/x")).unwrap();
+            rig.st.user_mkdir(Path::new("/folder/a/y")).unwrap();
+            rig.st.user_mkdir(Path::new("/trash/a")).unwrap();
+            let paths = ["a/x/f1.md", "a/y/f2.md"];
+            for path in paths {
+                rig.write(&format!("{FOLDER}/{path}"), &old_bytes(path));
+            }
+            let disk = rig.disk.clone();
+            let clock = rig.st.clock();
+            let delay = Duration::from_micros(step * 200);
+            // Sweep concurrent unsynced `make_dir("/trash/a/y")` across the batch window so it
+            // lands between preparing `a/x` and `a/y` on a shared trash root.
+            let (answers, _) =
+                tokio::join!(rig.write_together(delete_items(&paths), None), async {
+                    clock.sleep_until(clock.instant() + delay).await;
+                    let _ = disk.make_dir(Path::new("/trash/a/y")).await;
+                });
+            assert_eq!(applied(&answers), [true, true]);
+            // Power loss immediately after completion: both trashed files must survive.
+            rig.st.arm(Fault {
+                after: 0,
+                kind: FaultKind::CrashBefore {
+                    lose_unsynced: true,
+                },
+                under: None,
+            });
+            let _ = rig.disk.make_dir(Path::new("/probe")).await;
+            rig.st.disarm();
+            let rig = rig.restart().await;
+            for path in paths {
+                assert!(
+                    rig.holds(Path::new(TRASH), &old_bytes(path)),
+                    "step {step}: trashed {path} vanished on power loss"
+                );
+            }
+        });
+    }
+
+    // 10. Folder items are rejected by `apply_writes` with `InvalidArgument`.
+    block_on(21_640, async {
+        let rig = setup(21_640).await;
+        let answers = rig
+            .write_together(
+                vec![WriteItem::Delete {
+                    path: NfcPath::parse("d").unwrap(),
+                    expected: EntryKind::Folder,
+                    meta: ApplyMeta::default(),
+                }],
+                None,
+            )
+            .await;
+        assert!(matches!(
+            answers.as_slice(),
+            [Err(SwapError::InvalidArgument(_))]
+        ));
+    });
 }

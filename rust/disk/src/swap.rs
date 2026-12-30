@@ -4,8 +4,9 @@
 //! follows. [`crate::recover_intents`] calls the same `settle` after a crash.
 //!
 //! Applies run one by one, and never beside a scan. Each has one intent, and
-//! the next one waits until that is gone. New files are the exception: those of
-//! one call of [`apply_creates`] go together. Staging may run in parallel.
+//! the next one waits until that is gone. Leaf writes of the same kind
+//! (creates, replaces, or deletes) are the exception: those of one call of
+//! [`apply_writes`] go together. Staging may run in parallel.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -23,9 +24,9 @@ use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::entry::{
-    check_exact_spelling, collect_deletable_junk, folder_meta, is_deterministic_non_mutating_io,
-    is_exists_or_is_dir, is_missing_or_not_dir, is_unreadable_err, join_rel_to_root,
-    parent_of_target, read_entry_kind, row_is_of,
+    EntryState, check_exact_spelling, classify_entry, collect_deletable_junk, folder_meta,
+    is_deterministic_non_mutating_io, is_exists_or_is_dir, is_missing_or_not_dir,
+    is_unreadable_err, join_rel_to_root, parent_of_target, read_entry_kind, row_is_of,
 };
 use crate::ignore::IgnoreList;
 use crate::scan::{ScanError, check_folder_health, conflict_fields};
@@ -33,6 +34,7 @@ use crate::settle::{Change, Displaced, Env};
 use crate::stage::{
     PreparedStage, StageAllocator, StagedContent, find_free_stage_name, keep_mode_of, prepare_stage,
 };
+use crate::trash::TrashGroup;
 use crate::{Disk, FileType, FsBehavior, Meta, is_special_file_error, is_swap_unsupported};
 
 /// Deterministic hook points for C420 real-disk race and `kill -9` tests.
@@ -201,27 +203,10 @@ pub async fn apply_replace<D: Disk, C: Clock>(
         Ok(ready) => ready,
         Err(refused) => return Ok(refused),
     };
-    let target_abs = join_rel_to_root(ctx.root, &path);
-    let intent = NewIntent {
-        stage_path: staged.stage_name,
-        stage_inode: staged.inode,
-        parent_was_ro,
-        expected: Some(expected),
-        new_entry: Some(staged.kind),
-        written: Some(staged.written),
-        ..new_intent(IntentOp::Replace, path, meta)
-    };
-    env.carry_out(intent, Some(&staged.stage_abs), async {
-        env.fire(CrashPoint::BeforeSwap).await;
-        match disk.swap(&staged.stage_abs, &target_abs).await {
-            Ok(()) => {
-                env.fire(CrashPoint::AfterSwapBeforeDispose).await;
-                Ok(Change::Made)
-            }
-            Err(e) if is_missing_or_not_dir(&e) => Ok(Change::NotMade(SwapOutcome::TargetMissing)),
-            Err(e) => Err(e),
-        }
-    })
+    env.run_one(
+        WriteKind::Replace,
+        PreparedWrite::replace(path, expected, staged, parent_was_ro, meta),
+    )
     .await
 }
 
@@ -244,11 +229,14 @@ pub async fn apply_create<D: Disk, C: Clock>(
         Ok(ready) => ready,
         Err(refused) => return Ok(refused),
     };
-    env.create(Create::new(path, staged, parent_was_ro, meta))
-        .await
+    env.run_one(
+        WriteKind::Create,
+        PreparedWrite::create(path, staged, parent_was_ro, meta),
+    )
+    .await
 }
 
-/// A new file or symlink for [`apply_creates`].
+/// A new file or symlink for [`WriteItem::Create`].
 #[derive(Debug)]
 pub struct NewFile {
     pub path: NfcPath,
@@ -256,79 +244,252 @@ pub struct NewFile {
     pub meta: ApplyMeta,
 }
 
-/// [`apply_create`] for as many of `files` as can go together, from the first one on. Takes
-/// those out, and returns an answer for each. After an error in one of them, the folder must
-/// settle what is left before it goes on with the others.
-///
-/// They share their commits and the syncs of their folders. Otherwise each is on its own: it
-/// has its own intent, and what stops one does not stop the others.
-pub async fn apply_creates<D: Disk, C: Clock>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteKind {
+    Create,
+    Replace,
+    Delete,
+}
+
+/// One leaf write for [`apply_writes`]: a create, a replace, or a delete of a
+/// file or symlink. Folders go alone.
+#[derive(Debug)]
+pub enum WriteItem {
+    Create(NewFile),
+    Replace {
+        path: NfcPath,
+        expected: EntryKind,
+        content: StagedContent,
+        meta: ApplyMeta,
+    },
+    Delete {
+        path: NfcPath,
+        expected: EntryKind,
+        meta: ApplyMeta,
+    },
+}
+
+impl WriteItem {
+    pub(crate) fn kind(&self) -> WriteKind {
+        match self {
+            WriteItem::Create(_) => WriteKind::Create,
+            WriteItem::Replace { .. } => WriteKind::Replace,
+            WriteItem::Delete { .. } => WriteKind::Delete,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &NfcPath {
+        match self {
+            WriteItem::Create(file) => &file.path,
+            WriteItem::Replace { path, .. } | WriteItem::Delete { path, .. } => path,
+        }
+    }
+
+    fn is_folder_op(&self) -> bool {
+        match self {
+            WriteItem::Create(file) => matches!(file.content, StagedContent::Folder),
+            WriteItem::Replace {
+                expected, content, ..
+            } => *expected == EntryKind::Folder || matches!(content, StagedContent::Folder),
+            WriteItem::Delete { expected, .. } => *expected == EntryKind::Folder,
+        }
+    }
+}
+
+/// Applies as many leading items of `items` as can go together: one kind only
+/// (creates, replaces, or deletes of files or symlinks), no colliding or
+/// overlapping paths, and no read-only parents. Folder items are rejected with
+/// [`SwapError::InvalidArgument`]. Takes those out and returns one answer per
+/// taken item. After an error in any item, the folder must settle pending
+/// intents before continuing.
+pub async fn apply_writes<D: Disk, C: Clock>(
     disk: &D,
     clock: &C,
     store: &Store,
     ctx: &SwapContext<'_>,
-    files: &mut VecDeque<NewFile>,
+    items: &mut VecDeque<WriteItem>,
 ) -> Vec<Result<SwapOutcome, SwapError>> {
+    let Some(kind) = items.front().map(WriteItem::kind) else {
+        return Vec::new();
+    };
     let env = Env {
         disk,
         clock,
         store,
         ctx,
     };
+    let mut check_cache = BatchCheckCache::default();
     let mut done = Vec::new();
     let mut ready = Vec::new();
-    let mut names = BTreeSet::new();
-    while let Some(file) = files.front() {
-        // The check looks at the disk, where neither of two spellings is yet.
-        if !names.insert(attnsync_kernel::fold_key(file.path.as_str())) {
+    let mut seen_keys = BTreeSet::new();
+    let mut seen_ancestors = BTreeSet::new();
+    while let Some(front) = items.front() {
+        if front.kind() != kind {
             break;
         }
-        let checked = env.check_new_name(&file.path).await;
-        // [`Env::create_all`] makes no folder writable.
+        if front.is_folder_op() {
+            let _ = items.pop_front();
+            done.push(Some(Err(SwapError::InvalidArgument(
+                "apply_writes accepts files and symlinks only; folders go alone".into(),
+            ))));
+            continue;
+        }
+        let path_key = attnsync_kernel::fold_key(front.path().as_str());
+        let ancs = ancestors_folded(front.path());
+        // Never put colliding spellings or ancestor/descendant paths in one group.
+        if seen_keys.contains(&path_key)
+            || seen_ancestors.contains(&path_key)
+            || ancs.iter().any(|a| seen_keys.contains(a))
+        {
+            break;
+        }
+        let checked = match front {
+            WriteItem::Create(file) => {
+                env.check_new_name_cached(&file.path, &mut check_cache)
+                    .await
+            }
+            WriteItem::Replace { path, .. } | WriteItem::Delete { path, .. } => {
+                env.check_cached(path, &mut check_cache).await
+            }
+        };
+        // A group makes no folder writable.
         let is_alone = matches!(checked, Ok(Ok(true)));
         if is_alone && !ready.is_empty() {
             break;
         }
-        let Some(NewFile {
-            path,
-            content,
-            meta,
-        }) = files.pop_front()
-        else {
+        let Some(item) = items.pop_front() else {
             break;
         };
-        let checked = match checked {
-            Ok(Ok(parent_was_ro)) => Ok(Ok((parent_was_ro, None))),
-            Ok(Err(refused)) => Ok(Err(refused)),
-            Err(e) => Err(e),
-        };
-        done.push(match env.stage(&path, content, checked).await {
-            Ok(Ok((parent_was_ro, staged))) => {
-                ready.push((done.len(), Create::new(path, staged, parent_was_ro, meta)));
-                None
+        seen_keys.insert(path_key);
+        seen_ancestors.extend(ancs);
+        match item {
+            WriteItem::Create(NewFile {
+                path,
+                content,
+                meta,
+            }) => {
+                let checked = match checked {
+                    Ok(Ok(parent_was_ro)) => Ok(Ok((parent_was_ro, None))),
+                    Ok(Err(refused)) => Ok(Err(refused)),
+                    Err(e) => Err(e),
+                };
+                done.push(match env.stage(&path, content, checked).await {
+                    Ok(Ok((parent_was_ro, staged))) => {
+                        ready.push((
+                            done.len(),
+                            PreparedWrite::create(path, staged, parent_was_ro, meta),
+                        ));
+                        None
+                    }
+                    Ok(Err(refused)) => Some(Ok(refused)),
+                    Err(e) => Some(Err(e)),
+                });
             }
-            Ok(Err(refused)) => Some(Ok(refused)),
-            Err(e) => Some(Err(e)),
-        });
+            WriteItem::Replace {
+                path,
+                expected,
+                content,
+                meta,
+            } => {
+                let checked = match checked {
+                    Ok(Ok(parent_was_ro)) => match env.check_expected(&path, &expected).await {
+                        Ok(Ok(found)) => Ok(Ok((parent_was_ro, Some(found)))),
+                        Ok(Err(refused)) => Ok(Err(refused)),
+                        Err(e) => Err(e),
+                    },
+                    Ok(Err(refused)) => Ok(Err(refused)),
+                    Err(e) => Err(e),
+                };
+                done.push(match env.stage(&path, content, checked).await {
+                    Ok(Ok((parent_was_ro, staged))) => {
+                        ready.push((
+                            done.len(),
+                            PreparedWrite::replace(path, expected, staged, parent_was_ro, meta),
+                        ));
+                        None
+                    }
+                    Ok(Err(refused)) => Some(Ok(refused)),
+                    Err(e) => Some(Err(e)),
+                });
+            }
+            WriteItem::Delete {
+                path,
+                expected,
+                meta,
+            } => {
+                let changed = SwapOutcome::TargetChanged {
+                    restored_as_conflict: None,
+                };
+                let prepared = match checked {
+                    Ok(Ok(parent_was_ro)) => match env.check_expected(&path, &expected).await {
+                        Ok(Ok(found)) if found.file_type == FileType::Dir => Ok(Err(changed)),
+                        Ok(Ok(found)) => {
+                            match find_free_stage_name(disk, ctx.stage_dir, ctx.stage_alloc).await {
+                                Ok((stage_path, stage_abs)) => Ok(Ok(PreparedWrite::delete(
+                                    path,
+                                    expected,
+                                    stage_path,
+                                    stage_abs,
+                                    found.inode,
+                                    parent_was_ro,
+                                    meta,
+                                ))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Ok(Err(refused)) => Ok(Err(refused)),
+                        Err(e) => Err(e),
+                    },
+                    Ok(Err(refused)) => Ok(Err(refused)),
+                    Err(e) => Err(e),
+                };
+                done.push(match prepared {
+                    Ok(Ok(prepared)) => {
+                        ready.push((done.len(), prepared));
+                        None
+                    }
+                    Ok(Err(refused)) => Some(Ok(refused)),
+                    Err(e) => Some(Err(e)),
+                });
+            }
+        }
         if is_alone {
             break;
         }
     }
-    let (places, creates): (Vec<usize>, Vec<Create>) = ready.into_iter().unzip();
-    for (place, answer) in places.into_iter().zip(env.create_all(creates).await) {
+    let (places, writes): (Vec<usize>, Vec<PreparedWrite>) = ready.into_iter().unzip();
+    for (place, answer) in places.into_iter().zip(env.write_all(kind, writes).await) {
         done[place] = Some(answer);
     }
     done.into_iter().flatten().collect()
 }
 
-/// A create whose content is in the stage.
-struct Create {
+/// Pre-check results shared across items in a single [`apply_writes`] group.
+#[derive(Default)]
+struct BatchCheckCache {
+    health_ok: bool,
+    parent_ro: BTreeMap<PathBuf, Option<bool>>,
+    parent_spelling: BTreeMap<NfcPath, Result<Option<()>, String>>,
+}
+
+fn ancestors_folded(path: &NfcPath) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        out.push(attnsync_kernel::fold_key(p.as_str()));
+        cur = p.parent();
+    }
+    out
+}
+
+/// A leaf write ready to enter Step 2a/2b.
+struct PreparedWrite {
     intent: NewIntent,
     stage_abs: PathBuf,
 }
 
-impl Create {
-    fn new(path: NfcPath, staged: PreparedStage, parent_was_ro: bool, meta: ApplyMeta) -> Self {
+impl PreparedWrite {
+    fn create(path: NfcPath, staged: PreparedStage, parent_was_ro: bool, meta: ApplyMeta) -> Self {
         Self {
             intent: NewIntent {
                 stage_path: staged.stage_name,
@@ -339,6 +500,48 @@ impl Create {
                 ..new_intent(IntentOp::Create, path, meta)
             },
             stage_abs: staged.stage_abs,
+        }
+    }
+
+    fn replace(
+        path: NfcPath,
+        expected: EntryKind,
+        staged: PreparedStage,
+        parent_was_ro: bool,
+        meta: ApplyMeta,
+    ) -> Self {
+        Self {
+            intent: NewIntent {
+                stage_path: staged.stage_name,
+                stage_inode: staged.inode,
+                parent_was_ro,
+                expected: Some(expected),
+                new_entry: Some(staged.kind),
+                written: Some(staged.written),
+                ..new_intent(IntentOp::Replace, path, meta)
+            },
+            stage_abs: staged.stage_abs,
+        }
+    }
+
+    fn delete(
+        path: NfcPath,
+        expected: EntryKind,
+        stage_path: String,
+        stage_abs: PathBuf,
+        stage_inode: u64,
+        parent_was_ro: bool,
+        meta: ApplyMeta,
+    ) -> Self {
+        Self {
+            intent: NewIntent {
+                stage_path,
+                stage_inode,
+                parent_was_ro,
+                expected: Some(expected),
+                ..new_intent(IntentOp::Delete, path, meta)
+            },
+            stage_abs,
         }
     }
 }
@@ -396,7 +599,6 @@ pub async fn apply_delete<D: Disk, C: Clock>(
         Ok(ro) => ro,
         Err(refused) => return Ok(refused),
     };
-    let target_abs = join_rel_to_root(ctx.root, &path);
     let changed = SwapOutcome::TargetChanged {
         restored_as_conflict: None,
     };
@@ -407,24 +609,18 @@ pub async fn apply_delete<D: Disk, C: Clock>(
     };
     let (stage_path, stage_abs) =
         find_free_stage_name(disk, ctx.stage_dir, ctx.stage_alloc).await?;
-    let intent = NewIntent {
-        stage_path,
-        stage_inode: found.inode,
-        parent_was_ro,
-        expected: Some(expected),
-        ..new_intent(IntentOp::Delete, path, meta)
-    };
-    env.carry_out(intent, None, async {
-        env.fire(CrashPoint::BeforeDeleteRename).await;
-        match disk.rename_noreplace(&target_abs, &stage_abs).await {
-            Ok(()) => {
-                env.fire(CrashPoint::AfterDeleteRenameBeforeDispose).await;
-                Ok(Change::Made)
-            }
-            Err(e) if is_missing_or_not_dir(&e) => Ok(Change::NotMade(SwapOutcome::TargetMissing)),
-            Err(e) => Err(e),
-        }
-    })
+    env.run_one(
+        WriteKind::Delete,
+        PreparedWrite::delete(
+            path,
+            expected,
+            stage_path,
+            stage_abs,
+            found.inode,
+            parent_was_ro,
+            meta,
+        ),
+    )
     .await
 }
 
@@ -717,6 +913,92 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
             .ok_or(SwapOutcome::TargetMissing))
     }
 
+    /// [`Self::check`], sharing folder health, parent metadata and parent spelling
+    /// across items in one [`apply_writes`] group.
+    async fn check_cached(
+        &self,
+        path: &NfcPath,
+        cache: &mut BatchCheckCache,
+    ) -> Result<Result<bool, SwapOutcome>, SwapError> {
+        let ctx = self.ctx;
+        reject_reserved_attn(path)?;
+        if !cache.health_ok {
+            check_folder_health(self.disk, ctx.root, ctx.marker_abs).await?;
+            cache.health_ok = true;
+        }
+        if !(ctx.fs_behavior.case_sensitive && ctx.fs_behavior.normalization_sensitive) {
+            let parent_present = match path.parent() {
+                Some(parent_rel) => {
+                    let cached = if let Some(res) = cache.parent_spelling.get(&parent_rel) {
+                        res.clone()
+                    } else {
+                        let res = check_exact_spelling(
+                            self.disk,
+                            ctx.root,
+                            &parent_rel,
+                            ctx.fs_behavior,
+                            true,
+                        )
+                        .await?;
+                        cache
+                            .parent_spelling
+                            .insert(parent_rel.clone(), res.clone());
+                        res
+                    };
+                    match cached {
+                        Ok(Some(())) => true,
+                        Ok(None) => false,
+                        Err(existing) => return Ok(Err(SwapOutcome::CaseConflict { existing })),
+                    }
+                }
+                None => true,
+            };
+            if parent_present {
+                let leaf_abs = join_rel_to_root(ctx.root, path);
+                match self.disk.exact_name(&leaf_abs).await {
+                    Ok(actual) => {
+                        let actual_nfc: String = actual.to_string_lossy().nfc().collect();
+                        if actual_nfc != path.file_name() {
+                            let existing = match path.parent() {
+                                Some(dir) => format!("{dir}/{actual_nfc}"),
+                                None => actual_nfc,
+                            };
+                            return Ok(Err(SwapOutcome::CaseConflict { existing }));
+                        }
+                    }
+                    Err(e) if is_missing_or_not_dir(&e) => {}
+                    Err(e) => return Err(SwapError::Io(e)),
+                }
+            }
+        }
+        let parent_abs = parent_of_target(ctx.root, path);
+        let parent_ro = if let Some(&ro) = cache.parent_ro.get(&parent_abs) {
+            ro
+        } else {
+            let ro = folder_meta(self.disk, &parent_abs)
+                .await?
+                .map(|m| !m.owner_writable);
+            cache.parent_ro.insert(parent_abs, ro);
+            ro
+        };
+        Ok(parent_ro.ok_or(SwapOutcome::TargetMissing))
+    }
+
+    /// [`Self::check_new_name`] using `cache`.
+    async fn check_new_name_cached(
+        &self,
+        path: &NfcPath,
+        cache: &mut BatchCheckCache,
+    ) -> Result<Result<bool, SwapOutcome>, SwapError> {
+        let checked = self.check_cached(path, cache).await?;
+        if checked.is_ok()
+            && let Some(existing) = self.sibling_spelled_otherwise(path, None).await?
+        {
+            return Ok(Err(SwapOutcome::CaseConflict { existing }));
+        }
+        Ok(checked)
+    }
+
     /// [`Self::check`], and that the new name is free in every spelling.
     async fn check_new_name(&self, path: &NfcPath) -> Result<Result<bool, SwapOutcome>, SwapError> {
         let checked = self.check(path).await?;
@@ -893,11 +1175,27 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         Ok(synced?)
     }
 
-    async fn create(&self, create: Create) -> Result<SwapOutcome, SwapError> {
-        let Create { intent, stage_abs } = create;
+    async fn run_one(
+        &self,
+        kind: WriteKind,
+        write: PreparedWrite,
+    ) -> Result<SwapOutcome, SwapError> {
+        let PreparedWrite { intent, stage_abs } = write;
         let path = intent.path.clone();
-        let change = self.move_in(&stage_abs, &path);
-        self.carry_out(intent, Some(&stage_abs), change).await
+        match kind {
+            WriteKind::Create => {
+                let change = self.move_in(&stage_abs, &path);
+                self.carry_out(intent, Some(&stage_abs), change).await
+            }
+            WriteKind::Replace => {
+                let change = self.swap_in(&stage_abs, &path);
+                self.carry_out(intent, Some(&stage_abs), change).await
+            }
+            WriteKind::Delete => {
+                let change = self.move_out(&path, &stage_abs);
+                self.carry_out(intent, None, change).await
+            }
+        }
     }
 
     /// The one change of a create.
@@ -915,88 +1213,312 @@ impl<D: Disk, C: Clock> Env<'_, D, C> {
         }
     }
 
-    /// [`Self::create`] for each. What is durable, and when, is the same for every file: its
-    /// name in the stage before its intent, that before its rename, and both folders before it
-    /// is recorded as done.
-    async fn create_all(&self, creates: Vec<Create>) -> Vec<Result<SwapOutcome, SwapError>> {
-        let mut done = Vec::new();
-        if creates.len() < 2 {
-            for create in creates {
-                done.push(self.create(create).await);
+    /// The one change of a replace.
+    async fn swap_in(&self, stage_abs: &Path, path: &NfcPath) -> io::Result<Change> {
+        self.fire(CrashPoint::BeforeSwap).await;
+        let target_abs = join_rel_to_root(self.ctx.root, path);
+        match self.disk.swap(stage_abs, &target_abs).await {
+            Ok(()) => {
+                self.fire(CrashPoint::AfterSwapBeforeDispose).await;
+                Ok(Change::Made)
+            }
+            Err(e) if is_missing_or_not_dir(&e) => Ok(Change::NotMade(SwapOutcome::TargetMissing)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The one change of a leaf delete.
+    async fn move_out(&self, path: &NfcPath, stage_abs: &Path) -> io::Result<Change> {
+        self.fire(CrashPoint::BeforeDeleteRename).await;
+        let target_abs = join_rel_to_root(self.ctx.root, path);
+        match self.disk.rename_noreplace(&target_abs, stage_abs).await {
+            Ok(()) => {
+                self.fire(CrashPoint::AfterDeleteRenameBeforeDispose).await;
+                Ok(Change::Made)
+            }
+            Err(e) if is_missing_or_not_dir(&e) => Ok(Change::NotMade(SwapOutcome::TargetMissing)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs a homogeneous group of creates, replaces, or deletes together. What is durable,
+    /// and when, is the same for every file: its content and name in the stage before its
+    /// intent (for creates and replaces), its intent before its rename/swap, source folder
+    /// before destination folder, and both folders durable before it is recorded as done.
+    async fn write_all(
+        &self,
+        kind: WriteKind,
+        writes: Vec<PreparedWrite>,
+    ) -> Vec<Result<SwapOutcome, SwapError>> {
+        if writes.len() < 2 {
+            let mut done = Vec::with_capacity(writes.len());
+            for write in writes {
+                done.push(self.run_one(kind, write).await);
             }
             return done;
         }
-        let staged = creates
-            .iter()
-            .map(|c| (c.stage_abs.as_path(), &c.intent.path));
-        if let Err(e) = self.keep_in_stage(&staged.collect::<Vec<_>>()).await {
-            return creates.iter().map(|_| Err(same(&e))).collect();
+        if kind != WriteKind::Delete {
+            let staged: Vec<(&Path, &NfcPath)> = writes
+                .iter()
+                .map(|w| (w.stage_abs.as_path(), &w.intent.path))
+                .collect();
+            if let Err(e) = self.keep_in_stage(&staged).await {
+                return writes.iter().map(|_| Err(same(&e))).collect();
+            }
         }
-        let new: Vec<NewIntent> = creates.iter().map(|c| c.intent.clone()).collect();
+        let new: Vec<NewIntent> = writes.iter().map(|w| w.intent.clone()).collect();
         let ids = match self.store.insert_intents(new).await {
             Ok(ids) => ids,
             // One of them is refused, and nothing has changed. Alone, the others are not.
             Err(StoreError::InvalidArgument(_)) => {
-                for create in creates {
-                    done.push(self.create(create).await);
+                let mut done = Vec::with_capacity(writes.len());
+                for write in writes {
+                    done.push(self.run_one(kind, write).await);
                 }
                 return done;
             }
             Err(e) => {
                 let e = SwapError::Store(e);
-                return creates.iter().map(|_| Err(same(&e))).collect();
+                return writes.iter().map(|_| Err(same(&e))).collect();
             }
         };
-        let mut changes = Vec::new();
-        for (id, Create { intent, stage_abs }) in ids.into_iter().zip(creates) {
-            let change = self.move_in(&stage_abs, &intent.path).await;
+        let mut changes = Vec::with_capacity(writes.len());
+        for (id, PreparedWrite { intent, stage_abs }) in ids.into_iter().zip(writes) {
+            let change = match kind {
+                WriteKind::Create => self.move_in(&stage_abs, &intent.path).await,
+                WriteKind::Replace => self.swap_in(&stage_abs, &intent.path).await,
+                WriteKind::Delete => self.move_out(&intent.path, &stage_abs).await,
+            };
             changes.push((noted(id, intent), change));
         }
-        // The stage first: the files came from there.
-        let left = self.sync_folder(self.ctx.stage_dir).await;
-        let mut parents = BTreeMap::new();
+
+        let mut done: Vec<Option<Result<SwapOutcome, SwapError>>> =
+            (0..changes.len()).map(|_| None).collect();
+        let mut completed_slots = Vec::new();
         let mut completions = Vec::new();
-        for (intent, change) in changes {
-            done.push(match (&left, change) {
-                (Err(e), _) => Err(same(e)),
-                (Ok(_), Err(e)) => Err(self.failed(&intent, e).await),
-                (Ok(_), Ok(Change::Made)) => {
-                    let parent_abs = parent_of_target(self.ctx.root, &intent.path);
-                    if !parents.contains_key(&parent_abs) {
-                        let synced = self.sync_folder(&parent_abs).await;
-                        parents.insert(parent_abs.clone(), synced);
-                    }
-                    let arrived = match &parents[&parent_abs] {
-                        Ok(usable) => {
-                            let nothing = &Displaced::Expected;
-                            self.arrived(&intent, &Change::Made, *usable, nothing).await
+
+        if kind == WriteKind::Create {
+            // The stage first: the files came from there.
+            let left = self.sync_folder(self.ctx.stage_dir).await;
+            let mut parents = BTreeMap::new();
+            for (slot, (intent, change)) in changes.into_iter().enumerate() {
+                done[slot] = Some(match (&left, change) {
+                    (Err(e), _) => Err(same(e)),
+                    (Ok(_), Err(e)) => Err(self.failed(&intent, e).await),
+                    (Ok(_), Ok(Change::Made)) => {
+                        let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+                        if !parents.contains_key(&parent_abs) {
+                            let synced = self.sync_folder(&parent_abs).await;
+                            parents.insert(parent_abs.clone(), synced);
                         }
-                        Err(e) => Err(same(e)),
-                    };
-                    arrived.map(|arrived| {
-                        let (completion, row) = arrived.expect("the change was made");
-                        completions.push((intent.id, completion));
-                        SwapOutcome::Applied { counter: 0, row }
-                    })
+                        let arrived = match &parents[&parent_abs] {
+                            Ok(usable) => {
+                                let nothing = &Displaced::Expected;
+                                self.arrived(&intent, &Change::Made, *usable, nothing).await
+                            }
+                            Err(e) => Err(same(e)),
+                        };
+                        arrived.map(|arrived| {
+                            let (completion, row) = arrived.expect("the change was made");
+                            completed_slots.push(slot);
+                            completions.push((intent.id, completion));
+                            SwapOutcome::Applied { counter: 0, row }
+                        })
+                    }
+                    (Ok(_), Ok(change)) => self.settle(&intent, change).await.map(|s| s.outcome),
+                });
+            }
+        } else {
+            // Source first: the displaced entries left their parents for the stage.
+            let mut parents: BTreeMap<PathBuf, Result<bool, SwapError>> = BTreeMap::new();
+            for (intent, change) in &changes {
+                if matches!(change, Ok(Change::Made)) {
+                    let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        parents.entry(parent_abs)
+                    {
+                        let synced = self.sync_folder(slot.key()).await;
+                        slot.insert(synced);
+                    }
                 }
-                (Ok(_), Ok(change)) => self.settle(&intent, change).await.map(|s| s.outcome),
-            });
-        }
-        if !completions.is_empty() {
-            let counters = self.store.complete_intents(completions).await;
-            let counters = counters.map_err(SwapError::Store);
-            let mut counters = counters.as_ref().map(|counters| counters.iter());
-            for answer in &mut done {
-                let Ok(SwapOutcome::Applied { counter, .. }) = answer else {
-                    continue;
+            }
+            let stage_synced = if parents.is_empty() {
+                Ok(true)
+            } else {
+                self.sync_folder(self.ctx.stage_dir).await
+            };
+            let mut made = Vec::new();
+            for (slot, (intent, change)) in changes.into_iter().enumerate() {
+                match (&stage_synced, change) {
+                    (Err(e), Ok(Change::Made)) => done[slot] = Some(Err(same(e))),
+                    (_, Err(e)) => done[slot] = Some(Err(self.failed(&intent, e).await)),
+                    (Ok(_), Ok(Change::Made)) => {
+                        let parent_abs = parent_of_target(self.ctx.root, &intent.path);
+                        match &parents[&parent_abs] {
+                            Ok(parent_usable) => made.push((slot, intent, *parent_usable)),
+                            Err(e) => done[slot] = Some(Err(same(e))),
+                        }
+                    }
+                    (_, Ok(change)) => {
+                        done[slot] = Some(self.settle(&intent, change).await.map(|s| s.outcome));
+                    }
+                }
+            }
+            // Pre-create and sync trash ancestor directories for this group BEFORE
+            // any rename into trash, so an ancestor sync on `trash_dir` can never
+            // flush a destination directory ahead of `stage_dir`, and every sibling
+            // ancestor observed in this group is synced after it exists.
+            let mut trash_group = TrashGroup::default();
+            let trash_paths: Vec<&NfcPath> = made.iter().map(|(_, i, _)| &i.path).collect();
+            self.prepare_trash_dirs(&trash_paths, &mut trash_group)
+                .await;
+            // Dispose each displaced entry right after classifying it (keeping the
+            // open-writer window to one file), then sync stage and trash folders once.
+            let mut trashed = Vec::new();
+            for (slot, intent, parent_usable) in made {
+                let stage_abs = self.ctx.stage_dir.join(&intent.stage_path);
+                let staged = match classify_entry(self.disk, &stage_abs).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        done[slot] = Some(Err(e));
+                        continue;
+                    }
                 };
-                match &mut counters {
-                    Ok(counters) => *counter = *counters.next().expect("one for each"),
-                    Err(e) => *answer = Err(same(e)),
+                let expected_displaced = match (&kind, &staged) {
+                    (WriteKind::Replace, EntryState::Readable { kind: found }) => {
+                        intent.expected.as_ref() == Some(found)
+                            || intent.new_entry.as_ref() == Some(found)
+                    }
+                    (WriteKind::Delete, EntryState::Readable { kind: found }) => {
+                        intent.expected.as_ref() == Some(found)
+                    }
+                    _ => false,
+                };
+                if expected_displaced {
+                    match self
+                        .trash_deferred(&stage_abs, &intent.path, &mut trash_group)
+                        .await
+                    {
+                        Ok(dst) => trashed.push((slot, intent, parent_usable, dst)),
+                        Err(e) => done[slot] = Some(Err(e)),
+                    }
+                } else {
+                    // Flush `stage_dir` first if earlier renames into trash are pending
+                    // so the slow path's own syncs never overtake `stage_dir`.
+                    if !trashed.is_empty() {
+                        if let Err(e) = self.disk.sync_dir(self.ctx.stage_dir).await {
+                            done[slot] = Some(Err(SwapError::Io(e)));
+                            continue;
+                        }
+                        trash_group.mark_source_synced();
+                    }
+                    let settled = match kind {
+                        WriteKind::Replace => {
+                            self.settle_replace_classified(
+                                &intent,
+                                Change::Made,
+                                parent_usable,
+                                staged,
+                            )
+                            .await
+                        }
+                        WriteKind::Delete => {
+                            self.settle_delete_classified(
+                                &intent,
+                                Change::Made,
+                                parent_usable,
+                                staged,
+                            )
+                            .await
+                        }
+                        WriteKind::Create => unreachable!(),
+                    };
+                    done[slot] = Some(settled.map(|s| s.outcome));
+                }
+            }
+            if !trashed.is_empty() {
+                // Source first: entries left the stage for trash.
+                let stage_ok = self
+                    .disk
+                    .sync_dir(self.ctx.stage_dir)
+                    .await
+                    .map_err(SwapError::Io);
+                if let Err(e) = stage_ok {
+                    for (slot, ..) in trashed {
+                        done[slot] = Some(Err(same(&e)));
+                    }
+                } else {
+                    let mut trash_parents: BTreeMap<PathBuf, Result<(), SwapError>> =
+                        BTreeMap::new();
+                    for (_, _, _, dst) in &trashed {
+                        if let Some(dir) = dst.parent()
+                            && !trash_parents.contains_key(dir)
+                        {
+                            let synced = self.disk.sync_dir(dir).await.map_err(SwapError::Io);
+                            trash_parents.insert(dir.to_path_buf(), synced);
+                        }
+                    }
+                    for (slot, intent, parent_usable, dst) in trashed {
+                        if let Some(Err(e)) = dst.parent().and_then(|d| trash_parents.get(d)) {
+                            done[slot] = Some(Err(same(e)));
+                            continue;
+                        }
+                        match kind {
+                            WriteKind::Replace => {
+                                let arrived = self
+                                    .arrived(
+                                        &intent,
+                                        &Change::Made,
+                                        parent_usable,
+                                        &Displaced::Expected,
+                                    )
+                                    .await;
+                                done[slot] = Some(arrived.map(|arrived| {
+                                    let (completion, row) = arrived.expect("the change was made");
+                                    completed_slots.push(slot);
+                                    completions.push((intent.id, completion));
+                                    SwapOutcome::Applied { counter: 0, row }
+                                }));
+                            }
+                            WriteKind::Delete => {
+                                completed_slots.push(slot);
+                                completions.push((intent.id, self.delete_completion(&intent)));
+                                done[slot] = Some(Ok(SwapOutcome::Applied {
+                                    counter: 0,
+                                    row: None,
+                                }));
+                            }
+                            WriteKind::Create => unreachable!(),
+                        }
+                    }
                 }
             }
         }
-        done
+
+        if !completions.is_empty() {
+            let counters = self
+                .store
+                .complete_intents(completions)
+                .await
+                .map_err(SwapError::Store);
+            match counters {
+                Ok(counters) => {
+                    for (slot, counter) in completed_slots.into_iter().zip(counters) {
+                        if let Some(Ok(SwapOutcome::Applied { counter: c, .. })) = &mut done[slot] {
+                            *c = counter;
+                        }
+                    }
+                }
+                Err(e) => {
+                    for slot in completed_slots {
+                        done[slot] = Some(Err(same(&e)));
+                    }
+                }
+            }
+        }
+        done.into_iter()
+            .map(|answer| answer.expect("one answer per write"))
+            .collect()
     }
 
     /// The entry beside `path` whose name differs from it only by case or Unicode

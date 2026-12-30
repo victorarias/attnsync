@@ -17,10 +17,8 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "syn
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-attnsync-sim.workspace = true
 blake3.workspace = true
 postcard.workspace = true
-rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

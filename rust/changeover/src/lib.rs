@@ -2,6 +2,9 @@
 //! both had, so that the first comparison of this engine can tell an edit from an old file.
 //!
 //! Only a private copy of the index is ever opened. The Go engine must have stopped.
+//!
+//! The Go engine is what attn 0.20.0 and older sync with. Its sources, such as
+//! `lib/model/folder_sendrecv.go`, are in this repository at the tag `v0.1.14`.
 
 mod device;
 

@@ -40,8 +40,8 @@ pub(crate) const READ_CHUNK: usize = 1 << 20;
 /// Fixed worker threads in the bounded disk-I/O pool.
 /// Receipt (2026-12-21, ai-sandbox btrfs): 64 KiB `fsync` p50 = 7.7 ms
 /// (p95 = 61.7 ms, max = 107.3 ms). 2 workers let fast reads/stats proceed
-/// while an `fsync` blocks the other worker, while staying well under the Go
-/// engine's 30-thread budget (`sync-engine-measurement.md` on `s-6pzyr1`, D6).
+/// while an `fsync` blocks the other worker, and the engine keeps few
+/// threads (D6).
 const POOL_WORKERS: usize = 2;
 
 /// Maximum pending + running disk-pool jobs, enforced asynchronously via a
@@ -55,8 +55,7 @@ const POOL_QUEUE_CAP: usize = 256;
 /// Maximum distinct queued watcher paths before collapsing to
 /// [`WatchEvent::Overflow`].
 /// Receipt: paths are deduplicated in a `BTreeSet` (a 500 MB write in 64 KiB
-/// chunks is 1 entry); 1,024 distinct paths is 2× Go's 512-file collapse
-/// threshold (`syncthing-invariants.md:1117`) and matches `MemDisk`'s default.
+/// chunks is 1 entry); 1,024 distinct paths matches `MemDisk`'s default.
 const WATCH_QUEUE_CAP: usize = 1_024;
 
 const BARRIER_PREFIX: &str = ".attnsync-watch-barrier-";

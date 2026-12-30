@@ -13,17 +13,6 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go test ./...
-      - run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./lib/attnsync
-      - run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./lib/attnsync
-
   # The full checks of rust/ on both systems the engine ships on. The land gate
   # ran the fast part before the push; this adds fresh simulation seeds drawn
   # from the commit and a large property budget.
@@ -35,10 +24,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # The differential test compares with the Go engine.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - name: Install the toolchain from rust/rust-toolchain.toml
         working-directory: rust
         run: rustup toolchain install

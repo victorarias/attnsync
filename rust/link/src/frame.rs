@@ -6,12 +6,17 @@ use std::time::SystemTime;
 use attnsync_kernel::{Hash, Kind, RelPath};
 use serde::{Deserialize, Serialize};
 
-/// The first bytes of a stream, both ways. A change to what a frame looks like
-/// on the stream needs a new version: machines are updated one after the other,
-/// and an older one would read a newer frame as something else. The kernel's
-/// `Kind`, `Hash` and `RelPath` are in frames too. A test holds the bytes of each
-/// kind of frame. Version 1 can still change until the first release: no machine
-/// that anybody uses speaks it yet.
+/// The first bytes of a stream, both ways. The last one is the version. Released
+/// versions of attn speak version 1, so every change to what a frame looks like
+/// on the stream needs a new one: machines are updated one after the other, and
+/// an older one would read a newer frame as something else. The kernel's `Kind`,
+/// `Hash` and `RelPath` are in frames too. A test holds the bytes of each kind of
+/// frame.
+///
+/// Where two versions meet, no file changes, and the connection ends as
+/// [`Ended::OtherVersion`](crate::Ended::OtherVersion), which tells the person to
+/// update the older machine. attn connects only machines of the same build, so
+/// its users see that notice instead.
 pub(crate) const PREAMBLE: [u8; 10] = *b"attnsync\x00\x01";
 
 /// A tripwire for a broken peer. The largest frames are a piece of a file

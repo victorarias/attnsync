@@ -4,21 +4,19 @@ use crate::path::{MAX_SEGMENT_BYTES, is_str_nfc};
 use crate::tree::{DirMap, Node};
 use crate::{Kind, MachineTag, RelPath, Segment, format_short_hex};
 
-/// Marker embedded in conflict copy names, matching `attnsync.IsConflict` and
-/// attn's `notebookConflictOriginal`.
+/// In the name of each conflict copy. attn, and the engine before this one, use the same.
 pub const CONFLICT_MARKER: &str = ".sync-conflict-";
 
 /// Returns whether a path's basename contains `.sync-conflict-`.
 ///
-/// Checks only the last segment, matching `attnsync.IsConflict`, so a
+/// Checks only the last segment, so a
 /// conflict-copy folder `"dir.sync-conflict-…"` is flagged once without
 /// flagging every child inside it.
 pub fn is_conflict_path(path: &RelPath) -> bool {
     path.file_name().contains(CONFLICT_MARKER)
 }
 
-/// Recovers the original path of a conflict copy, matching attn's
-/// `notebookConflictOriginal` (`internal/daemon/notebook_sync.go`).
+/// Recovers the original path of a conflict copy.
 ///
 /// Strips every `.sync-conflict-<tag>` segment (up to the next `.` or end of
 /// name). Returns `None` if `path` is not a conflict copy or if stripping the

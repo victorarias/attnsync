@@ -1,122 +1,73 @@
 # attn's sync engine
 
-This repository is attn's embedded file synchronization engine. It started at
-Syncthing v2.1.6, commit `4461a1ce354d3990660966ad70176e00246adb61`.
-The `main` and `attn` branches contain the engine; attn requires it as
-`github.com/victorarias/attnsync`. Tags before `v0.1.14` declare the module's old
-path, `github.com/victorarias/syncthing`, and resolve only under that path.
+attnsync keeps folders the same on several machines. It is a Rust library that
+[attn](https://github.com/SolenesInc/attn) builds into its daemon, to sync the
+Notebook between a home and its outposts.
 
-The embedder owns authentication and transport. The engine exchanges the file
-sync protocol over a `net.Conn` the embedder supplies. It opens no listener,
-dials no peers, and performs no TLS or certificate exchange.
+One machine is the home of a folder, and the others are its outposts. An outpost
+compares its folder with the home's and with what both had when they last agreed.
+Then it takes what the home has, or offers what it has itself. When both changed a
+file, the home's version keeps the name, and the outpost's stays beside it as
+`name.sync-conflict-….ext`. A file that the engine replaces or deletes goes to a
+trash folder first.
 
 ## Embed the engine
 
-Start with `attnsync.Configuration(localID)`. Add each authenticated peer to
-`cfg.Devices`, and add send-receive folders to `cfg.Folders`. Copy the device and
-folder defaults from `cfg.Defaults` when adding entries.
+The library is `attnsync-engine` in `rust/engine`. attn requires it by
+commit, with the crates whose types it takes: `disk`, `link`, `clock` and
+`kernel`.
 
-```go
-engine, err := attnsync.New(indexDirectory, cfg, localID, logger)
-if err != nil {
-    return err
-}
-stopped := make(chan error, 1)
-go func() { stopped <- engine.Serve(ctx) }()
-<-engine.Ready()
-
-subscription, err := engine.SubscribeContext(ctx, events.AllEvents)
-if err != nil {
-    return err
-}
-defer subscription.Unsubscribe()
-// Drain subscription.C() for this engine's lifetime.
-
-// The bridge has already authenticated peerID.
-err = engine.ServeConn(bridgeContext, conn, peerID)
+```toml
+attnsync-engine = { git = "https://github.com/victorarias/attnsync", rev = "…" }
 ```
 
-`New` takes an absolute index directory and a configuration value. `Serve` owns
-the engine until cancellation and closes its database before returning. Run it
-once per engine. `Ready` signals model initialization. Use `Snapshot` after engine events to assess folder convergence.
-Initial idle and 100% completion alone do not prove first sync. Each engine routes logs to its
-supplied `*slog.Logger`. Nil means discard. Importing the module starts no background goroutines and links no metrics
-library. It leaves the process's default logger and HTTP transport alone.
+`rust/attnsync-peer/src/main.rs` is a small program around one engine, for the
+tests. Read it as the example. The documentation of `Engine` has the details.
 
-Create the folder marker yourself, once when initializing a folder. The default
-marker is `.attn/notebook-sync`. The engine checks its presence and does not
-recreate it. Folder paths must be absolute, and markers must be relative paths under their folders. Syncthing's default
-`.stfolder` marker is refused.
+- `Engine::open` takes the folders, each with the role this machine has in it. The
+  folder must hold a marker file, which the embedder creates once. A folder
+  without its marker is taken for one that is not mounted, and nothing in it
+  changes.
+- `Engine::serve` carries all folders shared with one peer over one ordered byte
+  stream, until the stream ends. The embedder makes the connection, and is the
+  one that authenticates the peer and encrypts the stream. The engine opens no
+  listener and dials nobody.
+- `Engine::status` says whether a folder is in sync and what is wrong, and
+  `Engine::events` when to ask again.
+- `Engine::freeze` ends the home's role, so that another machine can take it.
 
-Set `FolderConfiguration.IgnorePatterns` in memory. The engine never reads or
-writes `.stignore`. Patterns support Syncthing's ignore syntax except `#include`,
-which is rejected before the configuration is applied. The defaults are
-`/.attn`, `.*.tmp.*` (atomic-write temporary files), `.seed-transfer-*`, and
-`(?d).DS_Store`.
+A change to what two machines say to each other needs a new version in
+`rust/link/src/frame.rs`. Machines with different versions do not sync.
 
-`Configure` replaces the in-memory configuration and waits for it to apply.
-Use it to add or remove peers and folders, or change ignore patterns. The
-embedder stores configuration; the engine writes no config.xml.
+## The crates
 
-`Snapshot(folder, peer)` returns a completed full-scan flag, the local and
-received-peer sequences, outstanding items, deletions and bytes on this side,
-and current per-file errors. A completed scan can have file errors, so check
-those too. Exchange post-scan sequences with the peer, require each received
-sequence to reach the other side's advertised sequence, and require zero
-outstanding items and deletions with no errors on each side before declaring first sync.
-Use the peer's own snapshot for its need counts.
-An empty folder has sequence zero after a completed scan.
+| In `rust/` | What it is |
+|---|---|
+| `engine` | The home, the outpost, and the transfer of files between them |
+| `kernel` | The comparison of three trees, with no disk, clock or network |
+| `disk`, `link`, `clock` | The engine's only ways to files, to a peer, and to time and random numbers |
+| `store` | The table of each folder, in SQLite |
+| `changeover` | Reads what the engine before this one knew, on a machine's first start |
+| `sim` | Runs the real engine on disks, links and clocks that fail, from one seed |
+| `corpus` | Seeds that once failed, which every check runs again |
+| `attnsync-peer` | One engine in a process of its own, for tests with two of them |
 
-`FolderState` returns sync state, outstanding files and bytes, and the folder
-health error. It omits per-file errors; use `Snapshot` for complete health. `Completion` reports a peer's progress. `SubscribeContext` allows cancellation while subscribing and exposes the engine's
-events, including state, index updates, file changes and disconnects.
-`Subscription.Overflow()` signals when delivery dropped an event, including a final drop with no later event. Treat the signal as invalidation and read current state again. Signals coalesce until received.
-`IsConflict` identifies `*.sync-conflict-*` file names from those events. The
-embedder owns conflict counts and notifications.
-
-## Build and verify
+## Check a change
 
 ```sh
-go test ./...
-GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./lib/attnsync
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./lib/attnsync
+scripts/rust-checks.sh gate
 ```
 
-Native cgo builds use SQLite through mattn/go-sqlite3. Builds without cgo use
-modernc.org/sqlite. Both keep SQLite temporary storage in memory. Index files
-stay in the supplied directory; pulled-file temporary files stay in the folder.
-No asset generation or build tag is required.
+It checks the format, runs clippy, and runs all tests with fixed seeds. CI runs the
+same on Linux and macOS with new seeds. [AGENTS.md](AGENTS.md) has the rules for
+changes.
 
-The two-process driver is in `script/attn/probe`. Give it a copied Notebook
-snapshot and a fresh run directory. The Linux run uses Landlock to confine
-writes to the supplied state and folder paths:
+## The engine before this one
 
-```sh
-go build -o /tmp/attnsync-probe ./script/attn/probe
-python3 script/attn/probe/verify.py --fixture /path/to/notebook-copy \
-  --root /path/to/new-run --probe /tmp/attnsync-probe --sandbox
-```
+Up to version 0.20.0, attn synced with a Go engine that was made from Syncthing
+v2.1.6. It lived in this repository. The tag `v0.1.14` is its last version, and all
+tags stay. `rust/changeover` still reads the index that it left on a machine, for
+updates from those versions of attn.
 
-It checks hashes, edits, reconnects, conflict preservation, disconnect latency
-and file leftovers, then stops its child processes. Its `events.json` diagnostic
-contains names from the snapshot; keep that file private.
-
-## Maintain the fork
-
-attn maintains this engine independently. The API evolves independently, and the branches do not rebase onto upstream. To take an upstream security fix, inspect its diff against
-the base commit above, port the affected engine code, and run the retained tests
-and the two-process sync probe above before tagging the next version.
-
-Removed code includes the applications and GUI, transport management, discovery,
-relays, NAT traversal, TLS utilities, upgrades, usage-reporting services, the
-legacy LevelDB database, packaging, and upstream system integration tests.
-`script/attn/trim.py` records the dependency-based trimming recipe. Protocol,
-model, scanner, filesystem, SQLite, configuration and ignore-matching tests stay
-with the engine.
-
-The patched glob matcher is kept in `internal/glob`, based on
-`github.com/calmh/glob` commit `1d823af5017b`. Keeping that patch here lets an
-embedder use a plain module requirement without copying upstream's `replace`
-directives. Its original MIT terms remain in `internal/glob/LICENSE`.
-
-Syncthing files and attn's changes retain MPL-2.0 headers. See [LICENSE](LICENSE).
+[LICENSE](LICENSE) is the Mozilla Public License 2.0. [AUTHORS](AUTHORS) names the
+authors of Syncthing, whose work is in the history of this repository.

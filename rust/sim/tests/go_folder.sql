@@ -1,4 +1,5 @@
--- The tables of the Go engine that the changeover reads, from internal/db/sqlite/sql/schema/.
+-- The tables of the Go engine that the changeover reads, from internal/db/sqlite/sql/schema/
+-- at the tag v0.1.14.
 
 CREATE TABLE IF NOT EXISTS devices (
     idx INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,

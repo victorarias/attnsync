@@ -1,18 +1,16 @@
-//! One engine in a process of its own, for tests. `lib/attnsync/INTEROP.md` has the
-//! interface: a file of settings, a command on each line of stdin, an answer on each line
-//! of stdout. A test holds the stream between two of these, so it can count the bytes on
-//! it, stop them, or cut it.
+//! One engine in a process of its own, for tests. Its argument is a file of settings, see
+//! [`Config`]. It reads a command on each line of stdin, see [`Command`], and writes a line
+//! of JSON to stdout for each answer and for each event. A test holds the stream between two
+//! of these, so it can count the bytes on it, stop them, or cut it.
 
 use std::io::{self, Write};
-use std::os::fd::{BorrowedFd, FromRawFd};
-use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 
 use attnsync_clock::{Random, RealClock};
 use attnsync_disk::{IgnoreRule, RealDisk};
 use attnsync_engine::{
-    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, GoEra, GoIndex, RESCAN_EVERY,
-    RoleSpec, SyncState, WaitRefused, Want,
+    AuditError, AuditFound, Engine, EngineConfig, FolderSpec, RESCAN_EVERY, RoleSpec, SyncState,
+    WaitRefused, Want,
 };
 use attnsync_kernel::{Hash, MachineTag, RelPath};
 use attnsync_link::Link;
@@ -24,12 +22,6 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-
-/// The first stream, if whoever started this program gave it one.
-const STREAM_FD: i32 = 3;
-
-/// No such descriptor, on Linux and on macOS.
-const EBADF: i32 = 9;
 
 /// attn writes it into each folder that it syncs.
 const MARKER: &str = ".attn/notebook-sync";
@@ -60,34 +52,6 @@ enum Role {
 struct Folder {
     folder_id: String,
     folder_path: PathBuf,
-    /// If the Go engine synced the folder before.
-    go: Option<Go>,
-}
-
-#[derive(Deserialize)]
-struct Go {
-    home: String,
-    index: Option<Index>,
-}
-
-#[derive(Deserialize)]
-struct Index {
-    dir: PathBuf,
-    folder: String,
-    home_device: String,
-}
-
-impl From<Go> for GoEra {
-    fn from(go: Go) -> Self {
-        Self {
-            home: go.home,
-            index: go.index.map(|index| GoIndex {
-                dir: index.dir,
-                folder: index.folder,
-                home_device: index.home_device,
-            }),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -141,15 +105,13 @@ impl Link for Stream {
 }
 
 fn main() -> Result<(), AnyError> {
-    // First of all, before this process opens anything that could get the number.
-    let stream = inherited_stream()?;
     let path = std::env::args_os().nth(1);
     let path = path.ok_or("usage: attnsync-peer CONFIG.json")?;
     #[expect(clippy::disallowed_methods, reason = "the engine does not run yet")]
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     let runtime = attnsync_engine::runtime()?;
     #[expect(clippy::disallowed_methods, reason = "this is the program")]
-    let done = runtime.block_on(run(config, stream));
+    let done = runtime.block_on(run(config));
     // `run` has waited for the engine. Nothing else keeps the program from its end.
     runtime.shutdown_background();
     done
@@ -167,33 +129,6 @@ fn commands() -> io::Result<mpsc::UnboundedReceiver<io::Result<String>>> {
             let _ = io::stdin().lines().try_for_each(|line| told.send(line));
         })?;
     Ok(lines)
-}
-
-/// None if there is no such descriptor. If it is anything but a socket, this program ends: to go
-/// on without a word would look like a connection that stands still.
-#[expect(clippy::disallowed_types, reason = "it is no file of the folder")]
-fn inherited_stream() -> Result<Option<std::os::unix::net::UnixStream>, AnyError> {
-    #[expect(
-        unsafe_code,
-        reason = "it is only copied, and a closed one is an error"
-    )]
-    let copy = unsafe { BorrowedFd::borrow_raw(STREAM_FD) }.try_clone_to_owned();
-    let copy = match copy {
-        Err(e) if e.raw_os_error() == Some(EBADF) => return Ok(None),
-        copy => copy.map_err(|e| format!("descriptor {STREAM_FD}: {e}"))?,
-    };
-    // Of the descriptor itself, not of a path such as /dev/fd/3.
-    let meta = std::fs::File::from(copy).metadata();
-    let kind = meta
-        .map_err(|e| format!("descriptor {STREAM_FD}: {e}"))?
-        .file_type();
-    if !kind.is_socket() {
-        return Err(format!("descriptor {STREAM_FD} is no socket: {kind:?}").into());
-    }
-    #[expect(unsafe_code, reason = "nothing else in this process owns the number")]
-    Ok(Some(unsafe {
-        std::os::unix::net::UnixStream::from_raw_fd(STREAM_FD)
-    }))
 }
 
 /// Writes a line for each audit error that is not in `told`. Returns those there are now.
@@ -251,10 +186,7 @@ struct Peer {
     serving: Option<Serving>,
 }
 
-async fn run(
-    config: Config,
-    stream: Option<std::os::unix::net::UnixStream>,
-) -> Result<(), AnyError> {
+async fn run(config: Config) -> Result<(), AnyError> {
     let tracker = TaskTracker::new();
     let ctx = CancellationToken::new();
     let _ends_with_this = ctx.clone().drop_guard();
@@ -278,9 +210,9 @@ async fn run(
         ],
         rescan_every: RESCAN_EVERY,
         role: role.clone(),
-        go: folder.go.map(GoEra::from),
+        go: None,
     });
-    // As in the names that the Go engine gives to conflict copies.
+    // The names of conflict copies have only this much of it.
     let tag: String = config.device_id.chars().take(7).collect();
     let engine = EngineConfig {
         data_dir: config.index_dir,
@@ -315,12 +247,7 @@ async fn run(
         streams: 0,
         serving: None,
     };
-    let has_stream = stream.is_some();
-    emit(&json!({"kind": "ready", "device_id": config.device_id, "has_stream": has_stream}));
-    if let Some(stream) = stream {
-        stream.set_nonblocking(true)?;
-        peer.serve(UnixStream::from_std(stream)?);
-    }
+    emit(&json!({"kind": "ready", "device_id": config.device_id}));
     let mut last = json!({"kind": "reply", "cmd": "shutdown"});
     let mut lines = commands()?;
     while let Some(line) = lines.recv().await {

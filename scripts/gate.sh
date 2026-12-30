@@ -10,7 +10,3 @@ changed=$(git diff --name-only origin/main...HEAD)
 if grep -qE '^(rust/|scripts/(gate|rust-checks)\.sh$)' <<<"$changed"; then
 	scripts/rust-checks.sh gate
 fi
-
-if grep -qE '(\.go|^go\.mod|^go\.sum)$' <<<"$changed"; then
-	go build ./...
-fi

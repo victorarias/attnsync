@@ -633,3 +633,114 @@ fn many_deletes_keep_the_plan_and_handle_follow_ups() {
         stop([home, outpost]).await;
     });
 }
+
+/// Files created across many folders in the same second stay grouped by parent folder so batches
+/// share directory syncs, instead of interleaving folders by sub-second mtime.
+#[test]
+fn files_saved_in_the_same_second_group_by_folder() {
+    block_on(1, async {
+        let [home, outpost] = machines();
+        for f in 0..20 {
+            home.storage
+                .user_mkdir(Path::new(&format!("/n/d{f:02}")))
+                .unwrap();
+        }
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+
+        // Round-robin across 20 folders, 1 ms apart within the same second (written without
+        // waiting past WATCH_DELAY so all 320 enter one comparison together).
+        let before = outpost.storage.syncs();
+        for i in 0..320 {
+            home.write(
+                &format!("n/d{:02}/{i}.md", i % 20),
+                format!("note {i}").as_bytes(),
+            );
+            if i % 4 == 0 {
+                home.pause(1).await;
+            }
+        }
+        home.pause(1_000).await;
+        in_sync(&home, &outpost).await;
+        let per_file = (outpost.storage.syncs() - before) as f64 / 320.0;
+        println!("{per_file:.2} syncs per file across 20 round-robin folders");
+        // Interleaved by sub-second mtime, each batch hits ~16 folders (~2.3 syncs/file).
+        // Grouped by folder, batches share parent syncs (~1.48 syncs/file).
+        assert!(
+            per_file <= 1.65,
+            "batches did not group by parent folder: {per_file:.2} syncs/file"
+        );
+        stop([home, outpost]).await;
+    });
+}
+
+/// Within the same whole second, edits of existing files run before new files (so a person's edit
+/// does not wait behind an unpacked archive) and both stay grouped by kind so `LocalFolder`
+/// batches are not chopped into tiny alternating groups.
+#[test]
+fn replaces_precede_creates_and_group_by_kind_within_the_same_second() {
+    block_on(1, async {
+        let [home, outpost] = machines();
+        for f in 0..10 {
+            home.storage
+                .user_mkdir(Path::new(&format!("/n/d{f:02}")))
+                .unwrap();
+        }
+        for i in 0..100 {
+            home.write(
+                &format!("n/d{:02}/old-{i:03}.md", i % 10),
+                format!("v0 {i}").as_bytes(),
+            );
+        }
+        join(&home, &outpost);
+        in_sync(&home, &outpost).await;
+        // Start right at a fresh second boundary so all 200 writes share one whole second.
+        home.pause(1_000).await;
+
+        let before = outpost.storage.syncs();
+        for i in 0..100 {
+            home.write(
+                &format!("n/d{:02}/new-{i:03}.md", i % 10),
+                format!("new {i}").as_bytes(),
+            );
+            home.write(
+                &format!("n/d{:02}/old-{i:03}.md", i % 10),
+                format!("v1 {i}").as_bytes(),
+            );
+        }
+        // Wait until all 100 replaces have arrived; most creates should still be behind them.
+        outpost
+            .until("all replaces arrived", || {
+                let tree = outpost.storage.tree(Path::new("/n"), &[".attn"]);
+                (0..100).all(|i| {
+                    let p = format!("d{:02}/old-{i:03}.md", i % 10);
+                    matches!(
+                        tree.get(&p),
+                        Some(attnsync_sim::Item::File { content, .. })
+                            if *content == format!("v1 {i}").as_bytes()
+                    )
+                })
+            })
+            .await;
+        let tree = outpost.storage.tree(Path::new("/n"), &[".attn"]);
+        let creates_when_replaces_done = (0..100)
+            .filter(|i| tree.contains_key(&format!("d{:02}/new-{i:03}.md", i % 10)))
+            .count();
+        println!(
+            "creates arrived when all 100 replaces finished: {creates_when_replaces_done}/100"
+        );
+        assert!(
+            creates_when_replaces_done < 50,
+            "replaces did not run ahead of creates in the same second: {creates_when_replaces_done}/100 creates already there"
+        );
+
+        in_sync(&home, &outpost).await;
+        let per_file = (outpost.storage.syncs() - before) as f64 / 200.0;
+        println!("{per_file:.2} syncs per file for 100 interleaved creates + 100 replaces");
+        assert!(
+            per_file <= 3.0,
+            "mixed creates/replaces did not stay grouped by kind: {per_file:.2} syncs/file"
+        );
+        stop([home, outpost]).await;
+    });
+}

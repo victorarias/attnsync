@@ -807,11 +807,26 @@ impl<'a, D: Disk, C: Clock> Work<'a, D, C> {
                 self.waiting.entry(lane).or_default().push(action);
             }
         }
-        // Folders and deletes first, and then the newest file: a note that was saved
-        // during a first copy does not wait for that copy.
+        // Folders first, then deletes, then the newest file (by whole second, then replaces
+        // before creates, then parent folder): a note saved during a first copy jumps ahead,
+        // within the same whole second a person's edit of an existing file does not wait behind
+        // thousands of newly unpacked files, and same-kind writes in the same folder stay
+        // together so batches share syncs without mixing kinds.
         for lane in self.waiting.values_mut() {
             lane.sort_by_cached_key(|a| {
-                file_time(a, &own, &self.home).map_or((1, None), |t| (0, Some(t)))
+                let parent = path_of(a).parent();
+                match file_time(a, &own, &self.home) {
+                    Some(t) => {
+                        let is_replace = match a {
+                            Action::Fetch { path, .. } => own.rows.contains_key(path),
+                            Action::Offer { base, .. } => base.is_some(),
+                            _ => false,
+                        };
+                        (0u8, Some(whole_second(t)), is_replace, parent)
+                    }
+                    None if matches!(a, Action::RemoveLocal { .. }) => (1u8, None, false, parent),
+                    None => (2u8, None, false, parent),
+                }
             });
         }
         if !record.upserts.is_empty() || !record.deletes.is_empty() {
@@ -1346,6 +1361,22 @@ fn has_come(action: &Action, own: &View) -> bool {
         return false;
     };
     own.rows.get(path).is_some_and(|row| row.kind == *kind)
+}
+
+/// Whole seconds since the Unix epoch (floor toward negative infinity).
+fn whole_second(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            if d.subsec_nanos() == 0 {
+                -secs
+            } else {
+                -secs - 1
+            }
+        }
+    }
 }
 
 /// When the file that the action moves was last written.

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "994249e6adecf730d62ba4e823325dfba7de6980",
+  "head": "d7bb55e006035cafa68e1590a21c76ef36eced0f",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 683.864,
+    "ranOn": "d7bb55e006035cafa68e1590a21c76ef36eced0f"
+  },
+  "recordings": []
+}
